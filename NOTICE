@@ -1,0 +1,61 @@
+ossys-riscos: which files are under which licence
+
+Everything here is OSSys's own work, under OSSys's BSD 3-Clause licence
+(LICENSE, and below): the program's sources (ports/riscos/src), the recipe
+(ports/riscos/build.sh), the tools (ports/riscos/tools), the manifest, the
+tests, component.json, this NOTICE and README.md. The notes that follow say
+what in it comes from, or was written by reading, other people's work.
+
+
+Others' code and data within these files
+
+ports/riscos/src/screen.c
+    The table of numbered screen modes is RISC OS 5's (its kernel's VWSTAB
+    table, from RISC OS Open Ltd's sources, Apache License 2.0). The
+    personality's kernel was written by reading RISC OS Open's sources for
+    behaviour, without copying them.
+
+
+Others' work fetched rather than kept
+
+The RISC OS add-on
+    RISC OS 5's modules and fonts (RISC OS Open's, under the Apache License
+    2.0, with their components' own notices) are fetched and packed by
+    ports/riscos/tools (fetch.ts, addon.ts) into an add-on that riscos
+    fetches at its first start, never kept in the tree or put in a release
+    image. The add-on carries the Apache License 2.0 in full, each notice
+    its components' licences ask to keep, and a manifest naming every
+    component's origin and licence. ports/riscos/addon.lock (ours) holds
+    only the archive's name, size and SHA-256.
+
+
+OSSys's licence
+
+BSD 3-Clause License
+
+Copyright (c) 2026, Nick Brown
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

@@ -1,0 +1,19 @@
+{
+  "name": "ossys-riscos",
+  "licence": "BSD-3-Clause",
+  "required": false,
+  "needs": [
+    "ossys"
+  ],
+  "ports": [
+    "riscos"
+  ],
+  "apps": [],
+  "bundles": [],
+  "iconsets": [],
+  "tests": [
+    "tests/addon.test.ts",
+    "tests/riscos.spec.ts",
+    "tests/riscos.test.ts"
+  ]
+}

@@ -1,0 +1,1032 @@
+/* The thin RISC OS kernel: SWI dispatch, errors and the environment handlers, calls into ARM code, exceptions,
+ * and the kernel's own SWIs (OS_Byte, OS_Word, OS_GetEnv, OS_Exit, OS_ChangeEnvironment, the conversions...).
+ * Written for OSSys from the Programmer's Reference Manuals; RISC OS 5's kernel sources (Apache-2.0) were read
+ * for the exact behaviour of a few calls.
+ * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
+#include "kernel.h"
+#include "screen.h"
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/time.h>
+
+Arm cpu;
+EnvHandler env[ENV_COUNT];
+uint32_t app_end = APP_END;
+char env_cmdline[1024];
+int verbose;
+int task_is26;                       /* the task runs in the 26-bit modes */
+int oneshot;                         /* started with a command: exit when it ends */
+static uint8_t start_time[5];
+static uint8_t osbyte_vars[256];
+
+/* Where the kernel's buffers lie in guest memory. */
+#define ERRRING   (KBUF_BASE + 0x0000)   /* 8 x 256 bytes */
+#define ERRBUF    (KBUF_BASE + 0x0800)   /* the default error handler's buffer */
+#define CBBUF     (KBUF_BASE + 0x0A00)
+#define EXCDUMP   (KBUF_BASE + 0x0C00)
+#define ENVSTR    (KBUF_BASE + 0x1000)   /* OS_GetEnv's command line */
+#define STARTTIME (KBUF_BASE + 0x1400)
+#define SCRATCH   (KBUF_BASE + 0x2000)   /* 8 KiB for answers */
+
+/* ------------------------------------------------------------------------------------------------ errors */
+
+err_t mkerr(uint32_t number, const char *fmt, ...) {
+  static int next;
+  uint32_t a = ERRRING + 256u * (uint32_t)(next++ & 7);
+  char msg[248];
+  va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof msg, fmt, ap); va_end(ap);
+  mem_wr32(a, number);
+  mem_write(a + 4, msg, (uint32_t)strlen(msg) + 1);
+  return a;
+}
+const char *errmsg(err_t e) {
+  static char buf[256];
+  mem_str(buf, sizeof buf, e + 4, 1);
+  return buf;
+}
+
+/* ------------------------------------------------------------------------------------------------ time */
+
+uint32_t monotonic_cs(void) {
+  static struct timespec t0; static int have;
+  struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+  if (!have) { t0 = t; have = 1; }
+  return (uint32_t)((t.tv_sec - t0.tv_sec) * 100 + (t.tv_nsec - t0.tv_nsec) / 10000000);
+}
+void time_5byte(uint8_t out[5]) {
+  struct timeval tv; gettimeofday(&tv, 0);
+  /* 1900 to 1970 is 2208988800 seconds. */
+  uint64_t cs = ((uint64_t)tv.tv_sec + 2208988800ull) * 100 + (uint64_t)tv.tv_usec / 10000;
+  for (int i = 0; i < 5; i++) out[i] = (uint8_t)(cs >> (8 * i));
+}
+
+/* ------------------------------------------------------------------------------------------------ handlers */
+
+void env_defaults(void) {
+  memset(env, 0, sizeof env);
+  env[ENV_MEMLIMIT].handler = app_end;
+  env[ENV_UNDEF].handler = TRAP_ADDR(TRAP_UNDEF);
+  env[ENV_PABORT].handler = TRAP_ADDR(TRAP_PABORT);
+  env[ENV_DABORT].handler = TRAP_ADDR(TRAP_DABORT);
+  env[ENV_ADDREX].handler = TRAP_ADDR(TRAP_ADDREX);
+  env[ENV_ERROR] = (EnvHandler){ TRAP_ADDR(TRAP_ERROR), 0, ERRBUF };
+  env[ENV_CALLBACK] = (EnvHandler){ TRAP_ADDR(TRAP_CALLBACK), 0, CBBUF };
+  env[ENV_BREAK] = (EnvHandler){ TRAP_ADDR(TRAP_BREAK), 0, CBBUF };
+  env[ENV_ESCAPE].handler = TRAP_ADDR(TRAP_ESCAPE);
+  env[ENV_EVENT].handler = TRAP_ADDR(TRAP_EVENT);
+  env[ENV_EXIT].handler = TRAP_ADDR(TRAP_EXIT);
+  env[ENV_UNUSEDSWI].handler = TRAP_ADDR(TRAP_UNUSEDSWI);
+  env[ENV_EXCDUMP].handler = EXCDUMP;
+  env[ENV_APPSPACE].handler = app_end;
+  env[ENV_UPCALL].handler = TRAP_ADDR(TRAP_UPCALL);
+}
+static EnvHandler env_default(int n) {
+  EnvHandler save[ENV_COUNT]; memcpy(save, env, sizeof env);
+  env_defaults(); EnvHandler d = env[n];
+  memcpy(env, save, sizeof env);
+  return d;
+}
+
+/* ------------------------------------------------------------------------------------------------ control flow */
+
+enum { TOP_START = 0, TOP_RUN = 1, TOP_SUPERVISOR = 2 };
+static jmp_buf top_jb;
+static int top_status, top_by_exit;
+
+static void reset_stacks(void) {
+  uint32_t mode = cpu.cpsr & 0x1F;
+  arm_set_mode(&cpu, MODE_SVC); cpu.r[13] = SVC_STACK_TOP;
+  arm_set_mode(&cpu, MODE_UND); cpu.r[13] = UND_STACK_TOP;
+  arm_set_mode(&cpu, MODE_ABT); cpu.r[13] = ABT_STACK_TOP;
+  arm_set_mode(&cpu, MODE_IRQ); cpu.r[13] = IRQ_STACK_TOP;
+  arm_set_mode(&cpu, mode);
+}
+
+void enter_user(uint32_t pc, uint32_t mode) {
+  reset_stacks();
+  arm_set_mode(&cpu, mode);
+  cpu.cpsr &= ~(PSR_I | PSR_F);
+  cpu.r[15] = pc;
+  cpu.abort_jmp = 0;
+  longjmp(top_jb, TOP_RUN);
+}
+
+__attribute__((noreturn)) static void to_supervisor(int status) {
+  top_status = status;
+  cpu.abort_jmp = 0;
+  longjmp(top_jb, TOP_SUPERVISOR);
+}
+
+static uint32_t user_mode(void) { return task_is26 ? MODE_USR26 : MODE_USR; }
+
+void raise_error(err_t e, uint32_t pc) {
+  /* Copy first: the error may lie in the buffer it is copied to. */
+  uint8_t blk[256]; memset(blk, 0, sizeof blk);
+  mem_read(blk, e, 4); mem_str((char *)blk + 4, 252, e + 4, 1);
+  uint32_t buf = env[ENV_ERROR].buffer;
+  mem_wr32(buf, pc);
+  mem_write(buf + 4, blk, 256 - 4);
+  cpu.r[0] = env[ENV_ERROR].r12;
+  enter_user(env[ENV_ERROR].handler, user_mode());
+}
+
+uint32_t call_arm(uint32_t addr, uint32_t mode) {
+  uint32_t saved_pc = cpu.r[15], saved_mode = cpu.cpsr & 0x1F;
+  arm_set_mode(&cpu, mode);
+  uint32_t saved_r14 = cpu.r[14];
+  cpu.r[14] = TRAP_ADDR(TRAP_RETURN);
+  cpu.r[15] = addr;
+  arm_run(&cpu);
+  uint32_t psr = cpu.cpsr;
+  cpu.r[14] = saved_r14;
+  arm_set_mode(&cpu, saved_mode);
+  cpu.r[15] = saved_pc;
+  return psr;
+}
+
+/* Callbacks added by OS_AddCallBack, run when a SWI returns to a user mode. */
+static struct { uint32_t addr, r12; } callbacks[32];
+static int ncallbacks;
+
+static void run_callbacks(void) {
+  while (ncallbacks) {
+    uint32_t a = callbacks[0].addr, w = callbacks[0].r12;
+    memmove(callbacks, callbacks + 1, sizeof callbacks[0] * (size_t)--ncallbacks);
+    uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs); uint32_t flags = cpu.cpsr & 0xF0000000u;
+    cpu.r[12] = w;
+    call_arm(a, MODE_SVC);
+    memcpy(cpu.r, regs, sizeof regs); arm_set_flags(&cpu, flags);
+  }
+}
+
+/* ------------------------------------------------------------------------------------------------ the SWI entry */
+
+static int vec_claimed;
+
+static void trap(uint32_t n) {
+  switch (n) {
+    case TRAP_RETURN: cpu.stop = 1; return;
+    case TRAP_VENEER_RET: shim26_return(); return;
+    case TRAP_HLINE: screen_entry(); return;
+    case TRAP_VEC_PASS: vec_claimed = 0; cpu.stop = 1; return;
+    case TRAP_VEC_CLAIM: vec_claimed = 1; cpu.stop = 1; return;
+    case TRAP_ESCAPE: case TRAP_EVENT: case TRAP_UPCALL: case TRAP_CALLBACK:
+      cpu.r[15] = cpu.r[14] & (arm_is26(&cpu) ? PC26_MASK : ~3u); return;
+    case TRAP_ERROR: {
+      /* The default error handler: report the error from its buffer and go back to the supervisor. */
+      uint32_t buf = ERRBUF; char msg[256];
+      mem_str(msg, sizeof msg, buf + 8, 1);
+      vdu_flush();
+      uint32_t num = mem_rd32(buf + 4);
+      if (verbose) fprintf(stderr, "[riscos] error &%X at &%08X\n", num, mem_rd32(buf));
+      obey_abandon(0);
+      if (oneshot) { fflush(stdout); fprintf(stderr, "%s\n", msg); to_supervisor(1); }
+      for (const char *p = msg; *p; p++) vdu_wrch((uint8_t)*p);
+      vdu_wrch(10); vdu_wrch(13);
+      to_supervisor(1);
+    }
+    case TRAP_EXIT: {
+      const char *rc = vars_get("Sys$ReturnCode", 0);
+      top_by_exit = 1;
+      to_supervisor(rc ? atoi(rc) : 0);
+    }
+    default: {
+      err_t e = mkerr(0x1E6, "Internal error: no handler (trap %u)", n);
+      raise_error(e, cpu.r[15]);
+    }
+  }
+}
+
+void kernel_swi(Arm *s, uint32_t n) {
+  uint32_t num = n & ~0x20000u;
+  if (num >= TRAP_SWI_BASE && num < TRAP_SWI_BASE + TRAP_COUNT) { trap(num - TRAP_SWI_BASE); return; }
+  if (shim26_is_veneer(num)) { shim26_call(num); return; }
+  uint32_t ret = s->r[15];
+  uint32_t mode = s->cpsr & 0x1F;
+  if (verbose > 1) { char b[64]; fprintf(stderr, "[swi] %s r0=%08X r1=%08X r2=%08X r3=%08X @%08X\n", swi_name(n, b, sizeof b), s->r[0], s->r[1], s->r[2], s->r[3], ret - 4); }
+  err_t e = swi_call(n);
+  if (e) {
+    s->r[0] = e; s->cpsr |= PSR_V;
+    if (verbose > 1) { char b[64]; fprintf(stderr, "[swi] %s -> error &%X %s\n", swi_name(n, b, sizeof b), mem_rd32(e), errmsg(e)); }
+    if (!(n & 0x20000)) raise_error(e, ret);
+  } else s->cpsr &= ~PSR_V;
+  if (ncallbacks && (mode == MODE_USR || mode == MODE_USR26)) run_callbacks();
+}
+
+/* ------------------------------------------------------------------------------------------------ exceptions */
+
+static const char *fp_names[] = { "invalid operation", "division by zero", "overflow", "underflow", "inexact operation" };
+static const uint32_t fp_numbers[] = { 0, 2, 1, 3, 4 };
+
+void kernel_exception(Arm *s, int kind, uint32_t pc, uint32_t addr) {
+  /* The registers at the time, for handlers that read them (the C library's). */
+  uint32_t dump = env[ENV_EXCDUMP].handler;
+  for (int i = 0; i < 15; i++) mem_wr32(dump + 4u * (uint32_t)i, s->r[i]);
+  mem_wr32(dump + 60, pc + 8);
+  if (kind == 4) {
+    err_t e = mkerr(0x80000200u + fp_numbers[addr], "Floating point exception: %s", fp_names[addr]);
+    raise_error(e, pc + 4);
+  }
+  int envn = kind == 0 ? ENV_DABORT : kind == 1 ? ENV_PABORT : kind == 2 ? ENV_UNDEF : ENV_ADDREX;
+  uint32_t h = env[envn].handler;
+  if (h == env_default(envn).handler || !h) {
+    err_t e;
+    if (kind == 0) e = mkerr(0x80000002u, "Internal error: abort on data transfer at &%08X", pc);
+    else if (kind == 1) e = mkerr(0x80000001u, "Internal error: abort on instruction fetch at &%08X", pc);
+    else if (kind == 2) e = mkerr(0x80000000u, "Internal error: undefined instruction at &%08X", pc);
+    else e = mkerr(0x80000003u, "Internal error: address exception at &%08X", pc);
+    if (verbose) {
+      fprintf(stderr, "[riscos] %s (address &%08X), mode %02X\n", errmsg(e), addr, s->cpsr & 0x1F);
+      for (int i = 0; i < 16; i++) fprintf(stderr, "  r%-2d=%08X%s", i, s->r[i], i % 4 == 3 ? "\n" : "");
+      for (uint32_t a = pc - 32; a <= pc + 8; a += 4) fprintf(stderr, "  %08X: %08X%s\n", a, mem_rd32(a), a == pc ? " <" : "");
+#ifdef ARM_TRACE
+      /* The jumps that led here: each instruction not at the one before's address + 4. */
+      fprintf(stderr, "  came by:");
+      for (unsigned i = arm_trace_pos - 65535, prev = 0; i != arm_trace_pos; i++) {
+        uint32_t a = arm_trace_ring[i & 65535];
+        if (prev && a != prev + 4) fprintf(stderr, " %08X>%08X", prev, a);
+        prev = a;
+      }
+      fprintf(stderr, "\n  last:");
+      for (unsigned i = arm_trace_pos - 16; i != arm_trace_pos; i++) fprintf(stderr, " %08X", arm_trace_ring[i & 65535]);
+      fprintf(stderr, "\n");
+#endif
+    }
+    raise_error(e, pc + 4);
+  }
+  /* An application's handler: enter it as the processor would, in the exception's mode. */
+  uint32_t old = s->cpsr;
+  uint32_t mode = kind == 2 ? MODE_UND : MODE_ABT;
+  if (arm_is26(s)) mode = MODE_SVC26;
+  arm_set_mode(s, mode);
+  s->spsr = old;
+  s->r[14] = (kind == 0 ? pc + 8 : pc + 4);
+  if (mode == MODE_SVC26) s->r[14] = arm_r15_26(s, s->r[14]) ;
+  s->cpsr |= PSR_I;
+  s->r[15] = h;
+}
+
+volatile int escape_pending;
+int escape_enabled = 1;
+static int escape_flag;
+
+static void escape_event(void) {
+  escape_pending = 0;
+  if (!escape_enabled) return;
+  escape_flag = 1;
+  uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs); uint32_t flags = cpu.cpsr & 0xF0000000u;
+  cpu.r[11] = 0x40; cpu.r[12] = env[ENV_ESCAPE].r12;
+  call_arm(env[ENV_ESCAPE].handler, MODE_SVC);
+  memcpy(cpu.r, regs, sizeof regs); arm_set_flags(&cpu, flags);
+}
+
+void kernel_note_escape(void) { escape_event(); }
+
+void kernel_poll(Arm *s) {
+  (void)s;
+  /* With the screen up: show what was drawn, and hear the keyboard (Escape, INKEY's scans), every 20 ms or so. */
+  if (screen_on) {
+    static uint32_t last;
+    uint32_t now = monotonic_cs();
+    if (now - last >= 2) { last = now; screen_present(0); win_poll(0); }
+  }
+  if (escape_pending) escape_event();
+}
+
+/* ------------------------------------------------------------------------------------------------ OS_Byte, OS_Word */
+
+/* CMOS RAM as RISC OS 5 resets it, where it matters to a module run here: the font cache (FontSize &86, 64 pages
+ * of 4K; FontMax &C8 to &CB, stored as the kernel's table has them). */
+static uint8_t cmos[256] = { [0x86] = 64, [0xC8] = 64, [0xCA] = 36 ^ 12, [0xCB] = 36 ^ 24, [0xCC] = 16 };
+
+static err_t os_byte(void) {
+  uint32_t a = cpu.r[0] & 0xFF, x = cpu.r[1], y = cpu.r[2];
+  int handled; err_t se = screen_osbyte(a, x & 0xFF, y & 0xFF, &handled);
+  if (handled) return se;
+  switch (a) {
+    case 0:
+      if (x == 0) return mkerr(0xF7, "RISC OS 5.30 (OSSys)");
+      cpu.r[1] = 6; return 0;
+    case 4: case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 21: case 19: case 106: case 112: case 113:
+    case 114: case 118: case 120: case 138: case 145: case 153: case 202: case 225: case 226: case 227: case 228:
+      cpu.r[1] = 0; return 0;
+    case 124: escape_flag = 0; return 0;
+    case 125: escape_flag = 1; return 0;
+    case 126: cpu.r[1] = escape_flag ? 0xFF : 0; escape_flag = 0; return 0;
+    case 127: {                                           /* end of file on a handle: OS_Args 5 */
+      uint32_t r0 = cpu.r[0], r2 = cpu.r[2];
+      cpu.r[0] = 5; cpu.r[1] = x;
+      err_t e = swi_files(0x09);
+      uint32_t eof = cpu.r[2];
+      cpu.r[0] = r0; cpu.r[2] = r2; cpu.r[1] = eof ? 0xFF : 0;
+      return e;
+    }
+    case 129: {
+      if (y == 0xFF && x == 0) { cpu.r[1] = 0xAA; cpu.r[2] = 0; return 0; }       /* INKEY(-256): RISC OS 5 */
+      if (y >= 0x80) { cpu.r[1] = 0; cpu.r[2] = 0; return 0; }                    /* a key scan: none pressed */
+      if (wimp_task_active()) { cpu.r[1] = 0xFF; cpu.r[2] = 0xFF; cpu.cpsr |= PSR_C; return 0; }   /* typed ahead: nothing */
+      vdu_flush();
+      int c = vdu_rdch((int)((y << 8) | (x & 0xFF)));
+      if (c < 0) { cpu.r[1] = 0xFF; cpu.r[2] = 0xFF; cpu.cpsr |= PSR_C; return 0; }
+      if (c == 27 && escape_enabled) { escape_flag = 1; cpu.r[1] = 27; cpu.r[2] = 0x1B; cpu.cpsr |= PSR_C; return 0; }
+      cpu.r[1] = (uint32_t)c; cpu.r[2] = 0; cpu.cpsr &= ~PSR_C; return 0;
+    }
+    case 130: cpu.r[1] = 0xFF; cpu.r[2] = 0xFF; return 0;    /* high word of user addresses */
+    case 131: cpu.r[1] = 0; cpu.r[2] = 0; return 0;          /* OSHWM */
+    case 132: { uint32_t t = app_end; cpu.r[1] = t & 0xFF; cpu.r[2] = (t >> 8) & 0xFF; return 0; }
+    case 133: cpu.r[1] = 0; cpu.r[2] = 0x80; return 0;
+    case 134: { int px, py; vdu_pos(&px, &py); cpu.r[1] = (uint32_t)px; cpu.r[2] = (uint32_t)py; return 0; }
+    case 135: cpu.r[1] = 0; cpu.r[2] = 28; return 0;         /* the character at the cursor, and the mode */
+    case 160: cpu.r[1] = 0; cpu.r[2] = 0; return 0;
+    case 161: cpu.r[2] = cmos[x & 0xFF]; return 0;            /* CMOS RAM: a task's own, from RISC OS 5's defaults */
+    case 162: cmos[x & 0xFF] = (uint8_t)y; return 0;
+    case 200: case 229: {
+      uint32_t old = osbyte_vars[a];
+      osbyte_vars[a] = (uint8_t)((old & y) ^ x);
+      if (a == 229) escape_enabled = osbyte_vars[a] == 0;
+      cpu.r[1] = old; cpu.r[2] = osbyte_vars[a + 1]; return 0;
+    }
+    case 218: cpu.r[1] = 0; cpu.r[2] = 0; return 0;          /* the VDU queue is always empty */
+    case 220: cpu.r[1] = 27; return 0;
+    default:
+      if (a >= 166) {
+        uint32_t old = osbyte_vars[a];
+        osbyte_vars[a] = (uint8_t)((old & y) ^ x);
+        cpu.r[1] = old; cpu.r[2] = osbyte_vars[(a + 1) & 0xFF]; return 0;
+      }
+      return 0;
+  }
+}
+
+static uint8_t clock_base[5];      /* OS_Word 2's TIME origin */
+static uint32_t clock_mono;
+
+static err_t os_word(void) {
+  uint32_t a = cpu.r[0] & 0xFF, b = cpu.r[1];
+  int handled; err_t se = screen_osword(a, b, &handled);
+  if (handled) return se;
+  switch (a) {
+    case 0: {                                         /* read a line, old style */
+      uint32_t buf = mem_rd32(b); uint32_t max = mem_rd8(b + 4);
+      cpu.r[0] = buf; cpu.r[1] = max; cpu.r[2] = mem_rd8(b + 5); cpu.r[3] = mem_rd8(b + 6);
+      err_t e = swi_call(0x0E);
+      return e;
+    }
+    case 1: {                                         /* read TIME */
+      uint64_t base = 0; for (int i = 0; i < 5; i++) base |= (uint64_t)clock_base[i] << (8 * i);
+      uint64_t t = base + (monotonic_cs() - clock_mono);
+      for (int i = 0; i < 5; i++) mem_wr8(b + (uint32_t)i, (uint8_t)(t >> (8 * i)));
+      return 0;
+    }
+    case 2: for (int i = 0; i < 5; i++) clock_base[i] = mem_rd8(b + (uint32_t)i); clock_mono = monotonic_cs(); return 0;
+    case 14: {
+      uint32_t r = mem_rd8(b);
+      if (r == 0) {                                   /* the date as a string: "Wed,08 Dec 2026.15:42:24" */
+        time_t t = time(0); struct tm tm; localtime_r(&t, &tm);
+        char s[32]; strftime(s, sizeof s, "%a,%d %b %Y.%H:%M:%S", &tm);
+        mem_write(b, s, (uint32_t)strlen(s)); mem_wr8(b + (uint32_t)strlen(s), 13);
+        return 0;
+      }
+      if (r == 3) { uint8_t t[5]; time_5byte(t); mem_write(b, t, 5); return 0; }
+      if (r == 1 || r == 2) { /* BCD forms: rare */ uint8_t z[7] = { 0 }; mem_write(b, z, 7); return 0; }
+      return 0;
+    }
+    case 15: return 0;                                /* setting the clock is refused quietly */
+    case 10: { uint8_t z[8] = { 0 }; mem_write(b + 1, z, 8); return 0; }   /* character definitions */
+    case 11: { mem_wr32(b + 1, 0); return 0; }
+    case 21: return 0;                                /* the pointer: not yet */
+    default: return 0;
+  }
+}
+
+/* ------------------------------------------------------------------------------------------------ conversions */
+
+static err_t put_answer(const char *s) {
+  uint32_t buf = cpu.r[1], size = cpu.r[2];
+  uint32_t n = (uint32_t)strlen(s);
+  if (n + 1 > size) return mkerr(0x1E4, "Buffer overflow");
+  mem_write(buf, s, n + 1);
+  cpu.r[0] = buf; cpu.r[1] = buf + n; cpu.r[2] = size - n;
+  return 0;
+}
+
+static err_t convert(uint32_t n) {
+  char s[64]; uint32_t v = cpu.r[0];
+  switch (n) {
+    case 0xD0: snprintf(s, sizeof s, "%01X", v & 0xF); break;
+    case 0xD1: snprintf(s, sizeof s, "%02X", v & 0xFF); break;
+    case 0xD2: snprintf(s, sizeof s, "%04X", v & 0xFFFF); break;
+    case 0xD3: snprintf(s, sizeof s, "%06X", v & 0xFFFFFF); break;
+    case 0xD4: snprintf(s, sizeof s, "%08X", v); break;
+    case 0xD5: snprintf(s, sizeof s, "%u", v & 0xFF); break;
+    case 0xD6: snprintf(s, sizeof s, "%u", v & 0xFFFF); break;
+    case 0xD7: snprintf(s, sizeof s, "%u", v & 0xFFFFFF); break;
+    case 0xD8: snprintf(s, sizeof s, "%u", v); break;
+    case 0xD9: snprintf(s, sizeof s, "%d", (int8_t)v); break;
+    case 0xDA: snprintf(s, sizeof s, "%d", (int16_t)v); break;
+    case 0xDB: snprintf(s, sizeof s, "%d", ((int32_t)(v << 8)) >> 8); break;
+    case 0xDC: snprintf(s, sizeof s, "%d", (int32_t)v); break;
+    case 0xDD: case 0xDE: case 0xDF: case 0xE0: {
+      int bits = (int)(n - 0xDC) * 8; for (int i = 0; i < bits; i++) s[i] = (char)('0' + ((v >> (bits - 1 - i)) & 1)); s[bits] = 0; break;
+    }
+    case 0xE1: case 0xE2: case 0xE3: case 0xE4: case 0xE5: case 0xE6: case 0xE7: case 0xE8: {
+      int sz = (int)((n - 0xE1) & 3) + 1; int sign = n >= 0xE5;
+      uint64_t mag; int neg = 0;
+      if (sign) { int32_t sv = (int32_t)(v << (32 - 8 * sz)) >> (32 - 8 * sz); neg = sv < 0; mag = (uint64_t)(neg ? -(int64_t)sv : sv); }
+      else mag = sz == 4 ? v : v & ((1u << (8 * sz)) - 1);
+      char d[32]; snprintf(d, sizeof d, "%llu", (unsigned long long)mag);
+      int len = (int)strlen(d), o = 0; if (neg) s[o++] = '-';
+      for (int i = 0; i < len; i++) { s[o++] = d[i]; if ((len - 1 - i) % 3 == 0 && i != len - 1) s[o++] = ' '; }
+      s[o] = 0; break;
+    }
+    case 0xEB: case 0xEC: {
+      const char *u = "bytes"; uint32_t q = v;
+      if (q >= 4096) { q /= 1024; u = "Kbytes"; if (q >= 4096) { q /= 1024; u = "Mbytes"; } }
+      if (n == 0xEB) snprintf(s, sizeof s, "%4u %s", q, u); else snprintf(s, sizeof s, "%u %s", q, u);
+      if (q == 1 && !strcmp(u, "bytes")) snprintf(s, sizeof s, n == 0xEB ? "%4u byte " : "%u byte", q);
+      break;
+    }
+    case 0xE9: case 0xEA: snprintf(s, sizeof s, "%u.%u", mem_rd32(v + 4), mem_rd32(v)); break;
+    default: return mkerr(0x1E6, "SWI &%X not known", n);
+  }
+  return put_answer(s);
+}
+
+/* OS_ConvertStandardDateAndTime / OS_ConvertDateAndTime: a five-byte time through a format. */
+static err_t convert_time(int standard) {
+  uint8_t t[5]; mem_read(t, cpu.r[0], 5);
+  uint64_t cs = 0; for (int i = 0; i < 5; i++) cs |= (uint64_t)t[i] << (8 * i);
+  time_t secs = (time_t)(cs / 100) - (time_t)2208988800ll;
+  struct tm tm; localtime_r(&secs, &tm);
+  char fmt[256];
+  if (standard) { const char *f = vars_get("Sys$DateFormat", 0); snprintf(fmt, sizeof fmt, "%s", f ? f : "%24:%mi:%se %dy-%m3-%ce%yr"); }
+  else mem_str(fmt, sizeof fmt, cpu.r[3], 0);
+  char out[256]; int o = 0;
+  static const char *days[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+  static const char *months[] = { "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+  for (const char *p = fmt; *p && o < 200; p++) {
+    if (*p != '%') { out[o++] = *p; continue; }
+    char a = (char)tolower(p[1]), b2 = p[1] ? (char)tolower(p[2]) : 0;
+    char tmp[32]; tmp[0] = 0;
+    if (a == 'z') { p++; continue; }
+    if (a == 'c' && b2 == 's') snprintf(tmp, sizeof tmp, "%02d", (int)(cs % 100));
+    else if (a == 's' && b2 == 'e') snprintf(tmp, sizeof tmp, "%02d", tm.tm_sec);
+    else if (a == 'm' && b2 == 'i') snprintf(tmp, sizeof tmp, "%02d", tm.tm_min);
+    else if (a == '1' && b2 == '2') snprintf(tmp, sizeof tmp, "%02d", tm.tm_hour % 12 ? tm.tm_hour % 12 : 12);
+    else if (a == '2' && b2 == '4') snprintf(tmp, sizeof tmp, "%02d", tm.tm_hour);
+    else if (a == 'a' && b2 == 'm') snprintf(tmp, sizeof tmp, "%s", tm.tm_hour < 12 ? "am" : "pm");
+    else if (a == 'p' && b2 == 'm') snprintf(tmp, sizeof tmp, "%s", tm.tm_hour < 12 ? "am" : "pm");
+    else if (a == 'w' && b2 == 'e') snprintf(tmp, sizeof tmp, "%s", days[tm.tm_wday]);
+    else if (a == 'w' && b2 == '3') snprintf(tmp, sizeof tmp, "%.3s", days[tm.tm_wday]);
+    else if (a == 'w' && b2 == 'n') snprintf(tmp, sizeof tmp, "%d", tm.tm_wday + 1);
+    else if (a == 'd' && b2 == 'y') snprintf(tmp, sizeof tmp, "%02d", tm.tm_mday);
+    else if (a == 's' && b2 == 't') { int d = tm.tm_mday; snprintf(tmp, sizeof tmp, "%s", (d % 10 == 1 && d != 11) ? "st" : (d % 10 == 2 && d != 12) ? "nd" : (d % 10 == 3 && d != 13) ? "rd" : "th"); }
+    else if (a == 'm' && b2 == 'o') snprintf(tmp, sizeof tmp, "%s", months[tm.tm_mon]);
+    else if (a == 'm' && b2 == '3') snprintf(tmp, sizeof tmp, "%.3s", months[tm.tm_mon]);
+    else if (a == 'm' && b2 == 'n') snprintf(tmp, sizeof tmp, "%02d", tm.tm_mon + 1);
+    else if (a == 'c' && b2 == 'e') snprintf(tmp, sizeof tmp, "%02d", (tm.tm_year + 1900) / 100);
+    else if (a == 'y' && b2 == 'r') snprintf(tmp, sizeof tmp, "%02d", tm.tm_year % 100);
+    else if (a == 'w' && b2 == 'k') snprintf(tmp, sizeof tmp, "%02d", tm.tm_yday / 7 + 1);
+    else if (a == 'd' && b2 == 'n') snprintf(tmp, sizeof tmp, "%03d", tm.tm_yday + 1);
+    else if (a == '0') { out[o++] = 0; break; }
+    else if (a == '%') { out[o++] = '%'; p++; continue; }
+    else { out[o++] = '%'; continue; }
+    /* Upper-case words when the format's letters are. */
+    if (isupper((unsigned char)p[1])) for (char *q = tmp; *q; q++) *q = (char)toupper((unsigned char)*q);
+    for (char *q = tmp; *q && o < 250; q++) out[o++] = *q;
+    p += 2;
+  }
+  out[o] = 0;
+  return put_answer(out);
+}
+
+/* ------------------------------------------------------------------------------------------------ the rest */
+
+static err_t os_read_unsigned(void) {
+  uint32_t flags = cpu.r[0], p = cpu.r[1];
+  int base = (int)(flags & 0x7F); if (base < 2 || base > 36) base = 10;
+  char s[64]; mem_str(s, sizeof s, p, 1);
+  const char *q = s;
+  /* A base prefix: &hex, base_digits. */
+  if (*q == '&') { base = 16; q++; }
+  else { const char *u = strchr(q, '_'); if (u && u - q <= 2 && isdigit((unsigned char)*q)) { base = atoi(q); q = u + 1; } }
+  uint64_t v = 0; int any = 0;
+  for (;; q++) {
+    int d = isdigit((unsigned char)*q) ? *q - '0' : isalpha((unsigned char)*q) ? tolower((unsigned char)*q) - 'a' + 10 : 99;
+    if (d >= base) break;
+    v = v * (uint64_t)base + (uint64_t)d; any = 1;
+    if (v > 0xFFFFFFFFull) return mkerr(0x16B, "Number too big");
+  }
+  if (!any) return mkerr(0x16A, "Bad number");
+  if ((flags & 0x40000000) && v > 0xFF) return mkerr(0x16B, "Number too big");        /* bit 30: a byte */
+  if ((flags & 0x20000000) && v > cpu.r[2]) return mkerr(0x16B, "Number too big");    /* bit 29: up to r2 */
+  if ((flags & 0x80000000) && *q > ' ') return mkerr(0x16A, "Bad number");
+  cpu.r[1] = p + (uint32_t)(q - s); cpu.r[2] = (uint32_t)v;
+  return 0;
+}
+
+/* OS_ReadArgs: keywords /A /K /S /E /G, with an output vector of pointers. */
+static err_t os_read_args(void) {
+  char keys[512], in[1024];
+  mem_str(keys, sizeof keys, cpu.r[0], 0);
+  mem_str(in, sizeof in, cpu.r[1], 0);
+  uint32_t out = cpu.r[2], size = cpu.r[3];
+  struct { char names[4][32]; int n, a, k, s, e, g; char val[512]; int set; } k[32];
+  int nk = 0;
+  for (char *p = keys; *p && nk < 32;) {
+    memset(&k[nk], 0, sizeof k[nk]);
+    char *end = strchr(p, ','); if (end) *end = 0;
+    char *sl = strchr(p, '/');
+    char *names = p;
+    if (sl) { for (char *q = sl; *q; q++) if (*q == '/') { char f = (char)toupper((unsigned char)q[1]); if (f == 'A') k[nk].a = 1; if (f == 'K') k[nk].k = 1; if (f == 'S') k[nk].s = 1; if (f == 'E') k[nk].e = 1; if (f == 'G') k[nk].g = 1; } *sl = 0; }
+    for (char *q = strtok(names, "="); q && k[nk].n < 4; q = strtok(0, "=")) snprintf(k[nk].names[k[nk].n++], 32, "%s", q);
+    nk++;
+    if (!end) break;
+    p = end + 1;
+  }
+  /* Split the input into words (quotes kept together). */
+  char words[64][256]; int nw = 0;
+  for (char *p = in; *p && nw < 64;) {
+    while (*p == ' ') p++;
+    if (!*p) break;
+    int o = 0;
+    if (*p == '"') { p++; while (*p && *p != '"' && o < 255) words[nw][o++] = *p++; if (*p) p++; }
+    else while (*p && *p != ' ' && o < 255) words[nw][o++] = *p++;
+    words[nw++][o] = 0;
+  }
+  int pos = 0;
+  for (int w = 0; w < nw; w++) {
+    char *word = words[w];
+    int matched = -1;
+    if (word[0] == '-') {
+      for (int i = 0; i < nk && matched < 0; i++) for (int j = 0; j < k[i].n; j++) if (!strcasecmp(k[i].names[j], word + 1)) { matched = i; break; }
+      if (matched >= 0) {
+        if (k[matched].s) { k[matched].set = 1; continue; }
+        if (w + 1 < nw) { snprintf(k[matched].val, 512, "%s", words[++w]); k[matched].set = 1; continue; }
+        return mkerr(0xFD, "Syntax: %s", keys);
+      }
+    }
+    for (int i = 0; i < nk && matched < 0; i++) for (int j = 0; j < k[i].n; j++)
+      if (!strcasecmp(k[i].names[j], word) && !k[i].set) { matched = i; break; }
+    if (matched >= 0 && !k[matched].s && w + 1 < nw && k[matched].k) { snprintf(k[matched].val, 512, "%s", words[++w]); k[matched].set = 1; continue; }
+    if (matched >= 0 && k[matched].s) { k[matched].set = 1; continue; }
+    /* Positional: the next unset keyword that is not /K or /S. */
+    for (; pos < nk; pos++) if (!k[pos].set && !k[pos].k && !k[pos].s) break;
+    if (pos >= nk) return mkerr(0xFD, "Bad parameters");
+    snprintf(k[pos].val, 512, "%s", word); k[pos].set = 1; pos++;
+  }
+  uint32_t free_at = out + 4u * (uint32_t)nk, end = out + size;
+  for (int i = 0; i < nk; i++) {
+    if (k[i].a && !k[i].set) return mkerr(0xFD, "Syntax error");
+    if (!k[i].set) { mem_wr32(out + 4u * (uint32_t)i, 0); continue; }
+    if (k[i].s) { mem_wr32(out + 4u * (uint32_t)i, 1); continue; }
+    if (k[i].e) {
+      int is_str; int32_t v; char sv[256];
+      err_t e = eval_expression(k[i].val, &is_str, &v, sv, sizeof sv); if (e) return e;
+      if (free_at + 6 > end) return mkerr(0x1E4, "Buffer overflow");
+      mem_write(free_at, is_str ? "\x01" : "\x00", 1);
+      if (is_str) { int n = (int)strlen(sv); mem_wr8(free_at + 1, (uint8_t)n); mem_write(free_at + 2, sv, (uint32_t)n); mem_wr32(out + 4u * (uint32_t)i, free_at); free_at += (uint32_t)n + 2; }
+      else { mem_write(free_at + 1, &v, 4); mem_wr32(out + 4u * (uint32_t)i, free_at); free_at += 5; }
+      continue;
+    }
+    char v[512];
+    if (k[i].g) { int len; err_t e = gstrans(k[i].val, v, sizeof v, 0, &len); if (e) return e;
+      if (free_at + 2 + (uint32_t)len > end) return mkerr(0x1E4, "Buffer overflow");
+      mem_wr8(free_at, (uint8_t)len); mem_wr8(free_at + 1, (uint8_t)(len >> 8)); mem_write(free_at + 2, v, (uint32_t)len);
+      mem_wr32(out + 4u * (uint32_t)i, free_at); free_at += 2 + (uint32_t)len; continue; }
+    uint32_t n = (uint32_t)strlen(k[i].val);
+    if (free_at + n + 1 > end) return mkerr(0x1E4, "Buffer overflow");
+    mem_write(free_at, k[i].val, n + 1); mem_wr32(out + 4u * (uint32_t)i, free_at); free_at += n + 1;
+  }
+  cpu.r[3] = end - free_at;
+  return 0;
+}
+
+/* Dynamic areas: a simple list, each given address space from DA_BASE. */
+static struct { int number; uint32_t base, size, max, handler, ws; char name[32]; } areas[32];
+static int nareas;
+static uint32_t da_next = DA_BASE;
+
+static err_t os_dynamic_area(void) {
+  switch (cpu.r[0]) {
+    case 0: {
+      if (nareas >= 32) return mkerr(0x1E5, "Too many dynamic areas");
+      uint32_t max = cpu.r[5]; if ((int32_t)max < 0 || max > 0x4000000) max = 0x1000000;
+      max = (max + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+      int num = (int32_t)cpu.r[1] > 0 ? (int)cpu.r[1] : 256 + nareas;
+      uint32_t base = cpu.r[3] != 0xFFFFFFFFu ? cpu.r[3] : da_next;
+      if (cpu.r[3] == 0xFFFFFFFFu) da_next += max;
+      areas[nareas].number = num; areas[nareas].base = base; areas[nareas].size = cpu.r[2]; areas[nareas].max = max;
+      areas[nareas].handler = cpu.r[6]; areas[nareas].ws = cpu.r[7] == 0xFFFFFFFFu ? base : cpu.r[7];
+      mem_str(areas[nareas].name, 32, cpu.r[8], 1);
+      mem_map(base, max);
+      nareas++;
+      cpu.r[1] = (uint32_t)num; cpu.r[3] = base; cpu.r[5] = max;
+      return 0;
+    }
+    case 1: for (int i = 0; i < nareas; i++) if (areas[i].number == (int)cpu.r[1]) { areas[i] = areas[--nareas]; return 0; } return mkerr(0x1E5, "Unknown dynamic area");
+    case 2: {
+      for (int i = 0; i < nareas; i++) if (areas[i].number == (int)cpu.r[1]) {
+        cpu.r[2] = areas[i].base; cpu.r[3] = 0; cpu.r[4] = 0; cpu.r[5] = areas[i].max; cpu.r[6] = areas[i].handler; cpu.r[7] = areas[i].ws;
+        cpu.r[8] = KBUF_BASE + 0x1800; mem_write(cpu.r[8], areas[i].name, 32);
+        return 0;
+      }
+      return mkerr(0x1E5, "Unknown dynamic area");
+    }
+    case 3: {                                  /* enumerate */
+      int next = (int32_t)cpu.r[1] == -1 ? 0 : -1;
+      if (next < 0) for (int i = 0; i < nareas; i++) if (areas[i].number == (int)cpu.r[1]) { next = i + 1; break; }
+      cpu.r[1] = next >= 0 && next < nareas ? (uint32_t)areas[next].number : 0xFFFFFFFFu;
+      return 0;
+    }
+    default: return 0;
+  }
+}
+
+/* Calls an area's handler (PreGrow 0, PostGrow 1, PreShrink 2, PostShrink 3): the error from a Pre call refuses
+ * the change; PreShrink may lessen it (r3). There are no physical pages: the page block is empty. */
+static err_t area_handler(int i, uint32_t reason, uint32_t *change, uint32_t size) {
+  if (!areas[i].handler) return 0;
+  uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs);
+  cpu.r[0] = reason; cpu.r[1] = KBUF_BASE + 0x1800; cpu.r[2] = 0; cpu.r[3] = *change; cpu.r[4] = size; cpu.r[5] = 4096u;
+  cpu.r[12] = areas[i].ws;
+  uint32_t psr = call_arm(areas[i].handler, MODE_SVC);
+  err_t e = (psr & PSR_V) && (reason == 0 || reason == 2) ? cpu.r[0] : 0;
+  if (reason == 2 && !e) *change = cpu.r[3];
+  memcpy(cpu.r, regs, sizeof regs);
+  return e;
+}
+
+static err_t os_change_dynamic_area(void) {
+  int32_t delta = (int32_t)cpu.r[1];
+  for (int i = 0; i < nareas; i++) if (areas[i].number == (int)cpu.r[0]) {
+    uint32_t change = (uint32_t)(delta < 0 ? -delta : delta);
+    change = (change + 4096u - 1) & ~(4096u - 1);
+    if (delta >= 0) {
+      if ((uint64_t)areas[i].size + change > areas[i].max) return mkerr(0x1E5, "Can't extend dynamic area");
+      if (!change) { cpu.r[1] = 0; return 0; }
+      err_t e = area_handler(i, 0, &change, areas[i].size); if (e) return e;
+      areas[i].size += change;
+      area_handler(i, 1, &change, areas[i].size);
+    } else {
+      if (change > areas[i].size) change = areas[i].size;
+      err_t e = area_handler(i, 2, &change, areas[i].size); if (e) return e;
+      areas[i].size -= change;
+      area_handler(i, 3, &change, areas[i].size);
+    }
+    cpu.r[1] = change;
+    return 0;
+  }
+  if (cpu.r[0] == 1) { cpu.r[1] = (uint32_t)(delta < 0 ? -delta : delta); return 0; }   /* the RMA: it has room */
+  return mkerr(0x1E5, "Can't change that dynamic area");
+}
+
+static err_t os_read_dynamic_area(void) {
+  uint32_t n = cpu.r[0] & 0x7FFFFFFF;
+  if (n >= 0x80 && n < 0x100) n -= 0x80;     /* bit 7 on a system area's number: the maximum size in R2 too (RISC OS 5) */
+  switch (n) {
+    case 0: cpu.r[0] = SYSHEAP_BASE; cpu.r[1] = SYSHEAP_SIZE; cpu.r[2] = SYSHEAP_SIZE; return 0;
+    case 1: cpu.r[0] = RMA_BASE; cpu.r[1] = RMA_SIZE; cpu.r[2] = RMA_SIZE; return 0;
+    case 0x7FFFFFFF: cpu.r[0] = APP_BASE; cpu.r[1] = app_end - APP_BASE; cpu.r[2] = APP_MAX - APP_BASE; return 0;
+  }
+  for (int i = 0; i < nareas; i++) if ((uint32_t)areas[i].number == n) { cpu.r[0] = areas[i].base; cpu.r[1] = areas[i].size; cpu.r[2] = areas[i].max; return 0; }
+  if (cpu.r[0] == 0xFFFFFFFFu) { cpu.r[0] = APP_BASE; cpu.r[1] = app_end - APP_BASE; cpu.r[2] = APP_MAX - APP_BASE; return 0; }
+  return mkerr(0x1E5, "Unknown dynamic area");
+}
+
+/* Sets the end of application space (a WimpSlot), mapping or unmapping. */
+void set_app_end(uint32_t end) {
+  if (end < APP_BASE + 0x8000) end = APP_BASE + 0x8000;
+  if (end > APP_MAX) end = APP_MAX;
+  mem_map(0, end);
+  app_end = end;
+  env[ENV_MEMLIMIT].handler = end;
+  env[ENV_APPSPACE].handler = end;
+}
+
+static err_t os_change_environment(void) {
+  uint32_t n = cpu.r[0];
+  if (n >= ENV_COUNT) return mkerr(0x1E5, "Bad environment number");
+  EnvHandler *h = &env[n];
+  uint32_t r1 = cpu.r[1], r2 = cpu.r[2], r3 = cpu.r[3];
+  int has_r12 = n == ENV_ERROR || n == ENV_CALLBACK || n == ENV_BREAK || n == ENV_ESCAPE || n == ENV_EVENT || n == ENV_EXIT || n == ENV_UNUSEDSWI || n == ENV_UPCALL;
+  int has_buf = n == ENV_ERROR || n == ENV_CALLBACK || n == ENV_BREAK;
+  if (n != ENV_OTHER) { cpu.r[1] = h->handler; if (r1) h->handler = r1; }
+  if (has_r12) { cpu.r[2] = h->r12; if (r2) h->r12 = r2; }
+  if (has_buf) { cpu.r[3] = h->buffer; if (r3) h->buffer = r3; }
+  if (n == ENV_MEMLIMIT && r1) app_end = r1;
+  if (n == ENV_APPSPACE && r1) { /* the application space's size is the kernel's to set */ }
+  return 0;
+}
+
+/* Vectors: each a chain of claimants, the newest (OS_Claim) first and those OS_AddToVector added last. A claimant
+ * is called in SVC mode with r14 the way on to the next; it claims the call by pulling the address the kernel
+ * pushed. Nothing of the machine calls through them (there are no interrupts): only OS_CallAVector, and the
+ * modules that offer their SWIs through a vector, as ColourTrans does through ColourV. */
+static struct { uint32_t vec, code, r12; } claims[64];   /* the last is called first */
+static int nclaims;
+
+static err_t os_vector(uint32_t n) {
+  uint32_t v = cpu.r[0], c = cpu.r[1], w = cpu.r[2];
+  for (int i = nclaims - 1; i >= 0; i--)
+    if (claims[i].vec == v && claims[i].code == c && claims[i].r12 == w) {
+      memmove(claims + i, claims + i + 1, sizeof claims[0] * (size_t)(nclaims - i - 1)); nclaims--;
+      if (n == 0x20) return 0;
+      break;
+    }
+  if (n == 0x20) return mkerr(0x1A1, "Bad vector release");
+  if (nclaims == 64) return mkerr(0x1A1, "No room for another vector claim");
+  if (n == 0x47) { memmove(claims + 1, claims, sizeof claims[0] * (size_t)nclaims); claims[0].vec = v; claims[0].code = c; claims[0].r12 = w; }
+  else { claims[nclaims].vec = v; claims[nclaims].code = c; claims[nclaims].r12 = w; }
+  nclaims++;
+  return 0;
+}
+
+int call_vector(uint32_t vec) {
+  uint32_t saved_pc = cpu.r[15], saved_mode = cpu.cpsr & 0x1F, saved_r12 = cpu.r[12];
+  arm_set_mode(&cpu, MODE_SVC);
+  uint32_t saved_r14 = cpu.r[14];
+  int claimed = 0;
+  for (int i = nclaims - 1; i >= 0 && !claimed; i--) {
+    if (claims[i].vec != vec) continue;
+    cpu.r[13] -= 4; mem_wr32(cpu.r[13], TRAP_ADDR(TRAP_VEC_CLAIM));
+    cpu.r[12] = claims[i].r12; cpu.r[14] = TRAP_ADDR(TRAP_VEC_PASS); cpu.r[15] = claims[i].code;
+    vec_claimed = 0;
+    arm_run(&cpu);
+    if (vec_claimed) claimed = 1; else cpu.r[13] += 4;
+    if (i > nclaims) i = nclaims;
+  }
+  cpu.r[14] = saved_r14;
+  arm_set_mode(&cpu, saved_mode);
+  cpu.r[15] = saved_pc; cpu.r[12] = saved_r12;
+  return claimed;
+}
+
+/* OS_ReadSysInfo 6: the kernel's words that others share (the C library's, the IRQ semaphore, the
+ * monotonic time's) live in a page of ours; the rest are none. */
+static uint32_t sysinfo6(uint32_t item) {
+  switch (item) {
+    case 15: return UND_STACK_TOP - 0x8000;
+    case 16: return SVC_STACK_TOP - 0x10000;
+    case 67: case 25: return IRQ_STACK_TOP - 0x8000;
+    case 88: return ABT_STACK_TOP - 0x8000;
+    case 71: return KWORDS + 0x400;                        /* OS_Byte's variables */
+    case 23: case 69: case 70: case 74: case 76: case 77: case 78: case 79: case 80: case 81: case 82: case 85:
+      if (item == 77) mem_wr32(KWORDS + 4 * 77, monotonic_cs());
+      return KWORDS + 4 * item;
+    default: return 0;
+  }
+}
+
+static err_t os_read_sys_info(void) {
+  switch (cpu.r[0]) {
+    case 0: cpu.r[0] = 0x200000; return 0;
+    case 1: cpu.r[0] = 28; cpu.r[1] = 0; cpu.r[2] = 0; return 0;
+    case 2: cpu.r[0] = 0x00000101; cpu.r[1] = 0; cpu.r[2] = 0; return 0;
+    case 3: cpu.r[0] = 0; cpu.r[1] = 0; cpu.r[2] = 0; return 0;
+    case 4: cpu.r[0] = 0; cpu.r[1] = 0; return 0;
+    case 6: {
+      if (cpu.r[1] == 0) { cpu.r[2] = sysinfo6(cpu.r[2]); return 0; }
+      uint32_t in = cpu.r[1], out = cpu.r[2];
+      for (;; in += 4, out += 4) { uint32_t idx = mem_rd32(in); if (idx == 0xFFFFFFFFu) break; mem_wr32(out, sysinfo6(idx)); }
+      return 0;
+    }
+    case 7: cpu.r[1] = 0; cpu.r[2] = 0; cpu.r[3] = 0; return 0;
+    case 8: cpu.r[0] = 0; cpu.r[1] = 0; cpu.r[2] = 0; return 0;
+    case 9: {
+      uint32_t a = KBUF_BASE + 0x1C00;
+      const char *s = cpu.r[1] == 0 ? "RISC OS 5.30 (OSSys)" : cpu.r[1] == 1 ? "OSSys" : "";
+      mem_write(a, s, (uint32_t)strlen(s) + 1); cpu.r[0] = a; return 0;
+    }
+    default: return mkerr(0x1E6, "OS_ReadSysInfo %u not supported", cpu.r[0]);
+  }
+}
+
+err_t kernel_mode_variable(uint32_t var, uint32_t *out) {
+  err_t e = mode_variable(0xFFFFFFFFu, var, out);
+  if (!screen_on && var == 1) *out = (uint32_t)vdu_cols() - 1;
+  if (!screen_on && var == 2) *out = (uint32_t)vdu_rows() - 1;
+  return e;
+}
+
+static err_t os_platform_features(void) {
+  if (cpu.r[0] == 0) { cpu.r[0] = 0; cpu.r[1] = 0; return 0; }
+  if (cpu.r[0] == 34) { cpu.r[0] = 0; return 0; }
+  return mkerr(0x1E6, "OS_PlatformFeatures %u not supported", cpu.r[0]);
+}
+
+static err_t os_exit(void) {
+  char rc[16];
+  if (cpu.r[1] == 0x58454241u) { snprintf(rc, sizeof rc, "%d", (int32_t)cpu.r[2]); vars_set("Sys$ReturnCode", rc, 1); }
+  else vars_set("Sys$ReturnCode", "0", 1);
+  vdu_flush();
+  cpu.r[12] = env[ENV_EXIT].r12;
+  enter_user(env[ENV_EXIT].handler, user_mode());
+}
+
+/* The kernel's own SWIs. */
+static err_t swi_os(uint32_t n) {
+  if (n >= 0x100) { vdu_wrch((uint8_t)n); return 0; }   /* OS_WriteI */
+  switch (n) {
+    case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x0E: case 0x31: case 0x36: case 0x37: case 0x44:
+    case 0x45: case 0x46: case 0x7D: case 0x2F: case 0x32: case 0x2E: case 0x61: case 0x65: case 0x64: case 0x1C:
+    case 0x56: case 0x3F: case 0x5A: case 0x5D:
+      return swi_vdu(n);
+    case 0x05: {                                            /* OS_CLI keeps the caller's registers */
+      char s[1024]; mem_str(s, sizeof s, cpu.r[0], 0);
+      uint32_t regs[13]; memcpy(regs, cpu.r, sizeof regs);
+      err_t e = os_cli(s);
+      memcpy(cpu.r, regs, sizeof regs);
+      return e;
+    }
+    case 0x06: return os_byte();
+    case 0x07: return os_word();
+    case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x29:
+      return swi_files(n);
+    case 0x10:
+      mem_write(ENVSTR, env_cmdline, (uint32_t)strlen(env_cmdline) + 1);
+      mem_write(STARTTIME, start_time, 5);
+      cpu.r[0] = ENVSTR; cpu.r[1] = app_end; cpu.r[2] = STARTTIME;
+      return 0;
+    case 0x11: case 0x50: return os_exit();
+    case 0x12: return 0;                                     /* OS_SetEnv: obsolete */
+    case 0x13: cpu.cpsr &= ~PSR_I; return 0;
+    case 0x14: cpu.cpsr |= PSR_I; return 0;
+    case 0x15: case 0x1B: return 0;                          /* OS_CallBack, OS_SetCallBack: no transient work */
+    case 0x16: arm_set_mode(&cpu, arm_is26(&cpu) ? MODE_SVC26 : MODE_SVC); return 0;
+    case 0x7C: arm_set_mode(&cpu, arm_is26(&cpu) ? MODE_USR26 : MODE_USR); return 0;
+    case 0x73: arm_set_mode(&cpu, MODE_USR); return 0;
+    case 0x74: arm_set_mode(&cpu, MODE_USR26); return 0;
+    case 0x17: case 0x18: case 0x19: case 0x1A: return 0;
+    case 0x1D: return swi_heap();
+    case 0x1E: return swi_modules(n);
+    case 0x1F: case 0x47: case 0x20: return os_vector(n);
+    case 0x34:                                               /* OS_CallAVector: an error comes back as V set */
+      call_vector(cpu.r[9]);
+      return (cpu.cpsr & PSR_V) ? cpu.r[0] : 0;
+    case 0x21: return os_read_unsigned();
+    case 0x22: return 0;                                     /* OS_GenerateEvent */
+    case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: case 0x2D: return swi_vars(n);
+    case 0x28: { char s[16]; snprintf(s, sizeof s, "%d", (int32_t)cpu.r[0]); uint32_t len = (uint32_t)strlen(s);
+      if (len > cpu.r[2]) return mkerr(0x1E4, "Buffer overflow");
+      mem_write(cpu.r[1], s, len); cpu.r[2] = len; return 0; }
+    case 0x2A: return os_change_dynamic_area();
+    case 0x2B: return cpu.r[0];                              /* OS_GenerateError: as an error from this SWI */
+    case 0x2C: if (escape_flag) cpu.cpsr |= PSR_C; else cpu.cpsr &= ~PSR_C; return 0;
+    case 0x30: service_call(cpu.r[1]); return 0;
+    case 0x33: return 0;                                     /* OS_UpCall */
+    case 0x35: return swi_screen(n);
+    case 0x38: { char b[128]; swi_name(cpu.r[0], b, sizeof b); uint32_t l = (uint32_t)strlen(b);
+      if (l + 1 > cpu.r[2]) return mkerr(0x1E4, "Buffer overflow");
+      mem_write(cpu.r[1], b, l + 1); cpu.r[2] = l + 1; return 0; }
+    case 0x39: {
+      char b[128]; mem_str(b, sizeof b, cpu.r[1], 0); int k = swi_number(b);
+      if (k < 0) return mkerr(0x1E6, "SWI name not known");
+      cpu.r[0] = (uint32_t)k; return 0;
+    }
+    case 0x3A: if (mem_mapped(cpu.r[0], cpu.r[1] > cpu.r[0] ? cpu.r[1] - cpu.r[0] : 1)) cpu.cpsr &= ~PSR_C; else cpu.cpsr |= PSR_C; return 0;
+    case 0x3B: case 0x3C: case 0x3D: return 0;              /* tickers: not yet */
+    case 0x3E: cpu.r[0] = 0; return 0;
+    case 0x40: return os_change_environment();
+    case 0x42: cpu.r[0] = monotonic_cs(); return 0;
+    case 0x43: case 0x7E: return swi_vars(n);
+    case 0x48: { char s[1024]; mem_str(s, sizeof s, cpu.r[0], 0); snprintf(env_cmdline, sizeof env_cmdline, "%s", s); return 0; }
+    case 0x49: return os_read_args();
+    case 0x4A: cpu.r[0] = 0; cpu.r[1] = 0; return 0;
+    case 0x4B: case 0x4C: return 0;
+    case 0x4D: cpu.r[0] = 0; cpu.r[1] = 0; return 0;         /* DelinkApplication: nothing linked */
+    case 0x4E: return 0;
+    case 0x4F: case 0x7F: return swi_heap_sort(n);
+    case 0x51: cpu.r[0] = 4096; cpu.r[1] = 16384; return 0;
+    case 0x54: if (ncallbacks < 32) { callbacks[ncallbacks].addr = cpu.r[0]; callbacks[ncallbacks].r12 = cpu.r[1]; ncallbacks++; } return 0;
+    case 0x5F: for (int i = 0; i < ncallbacks; i++) if (callbacks[i].addr == cpu.r[0] && callbacks[i].r12 == cpu.r[1]) { memmove(callbacks + i, callbacks + i + 1, sizeof callbacks[0] * (size_t)(ncallbacks - i - 1)); ncallbacks--; break; } return 0;
+    case 0x55: { if (cpu.r[0] >= ENV_COUNT) return mkerr(0x1E5, "Bad environment number");
+      EnvHandler d = env_default((int)cpu.r[0]); cpu.r[1] = d.handler; cpu.r[2] = d.r12; cpu.r[3] = d.buffer; return 0; }
+    case 0x58: return os_read_sys_info();
+    case 0x5B: {                                              /* OS_CRC */
+      uint32_t crc = cpu.r[0] & 0xFFFF, step = cpu.r[3] ? cpu.r[3] : 1;
+      for (uint32_t a = cpu.r[1]; a < cpu.r[2]; a += step) {
+        crc ^= mem_rd8(a);
+        for (int i = 0; i < 8; i++) crc = (crc & 1) ? (crc >> 1) ^ 0xA001 : crc >> 1;
+      }
+      cpu.r[0] = crc; return 0;
+    }
+    case 0x5C: return os_read_dynamic_area();
+    case 0x5E: cpu.r[0] = 0; cpu.r[1] = 0; return 0;
+    case 0x66: return os_dynamic_area();
+    case 0x68: {                                              /* OS_Memory */
+      uint32_t r = cpu.r[0] & 0xFF;
+      if (r == 24) { cpu.r[1] = mem_mapped(cpu.r[1], cpu.r[2] - cpu.r[1]) ? 0x0F : 0; return 0; }
+      if (r == 6 || r == 7 || r == 8) { cpu.r[1] = 0; cpu.r[2] = 0; return 0; }
+      return mkerr(0x1E6, "OS_Memory %u not supported", r);
+    }
+    case 0x6C: return 0;
+    case 0x6D: return os_platform_features();
+    case 0x6E: return 0;                                      /* OS_SynchroniseCodeAreas: no code is cached */
+    case 0x6F: case 0x71: {                                  /* OS_CallASWI, OS_CallASWIR12 */
+      uint32_t num = n == 0x6F ? cpu.r[10] : cpu.r[12];
+      if (verbose > 1) { char b[64]; fprintf(stderr, "[swi]  = %s\n", swi_name(num, b, sizeof b)); }
+      return swi_call(num);
+    }
+    case 0x76: cpu.r[1] = 0; return 0;
+    case 0xC0: return convert_time(1);
+    case 0xC1: return convert_time(0);
+    default:
+      if (n >= 0xD0 && n <= 0xEC) return convert(n);
+      return mkerr(0x1E6, "SWI &%X not known", n);
+  }
+}
+
+/* SWIs of modules this kernel provides itself, in place of RISC OS's: ResourceFS (its files are kept in place). */
+static err_t swi_native(uint32_t num, int *found) {
+  *found = 1;
+  switch (num) {
+    case 0x41B40: resfs_register(cpu.r[0]); return 0;           /* ResourceFS_RegisterFiles */
+    case 0x41B41: resfs_deregister(cpu.r[0]); return 0;         /* ResourceFS_DeregisterFiles */
+    case 0x41B42: case 0x41B43: return 0;                       /* ResourceFS_(De)RegisterFilesExternal... */
+    case 0x40480: cpu.r[0] = 0x430; return 0;                   /* FPEmulator_Version: the FPA is the interpreter's */
+    case 0x80681: return shim26_lib_init();                     /* SharedCLibrary_LibInitAPCS_R: the 26-bit shim */
+  }
+  if ((num & ~63u) == 0x400C0u) return swi_wimp(num);           /* the Wimp is ours (wimp.c): never RISC OS's WindowManager */
+  if ((num & ~63u) == 0x42680u && wimp_task_active()) return swi_taskmanager(num);  /* TaskManager's, from the task list */
+  if ((num & ~63u) == 0x406C0u && wimp_task_active()) return swi_hourglass(num);  /* Hourglass: the desktop's busy pointer */
+  if (num == 0x43380u) { cpu.r[0] = 0; return 0; }               /* TaskWindow_TaskInfo: a task is never in a task window */
+  *found = 0;
+  return 0;
+}
+
+err_t swi_call(uint32_t n) {
+  uint32_t num = n & ~0x20000u;
+  if (num < 0x200) return swi_os(num);
+  int native;
+  err_t ne = swi_native(num, &native);
+  if (native) return ne;
+  int found = 0;
+  err_t e = module_swi(num, &found);
+  if (found) return e;
+  return mkerr(0x1E6, "SWI &%X not known", num);
+}
+
+/* ------------------------------------------------------------------------------------------------ start */
+
+void kernel_init(void) {
+  arm_reset(&cpu);
+  mem_map(0, app_end);
+  mem_map(RMA_BASE, RMA_SIZE);
+  mem_map(SYSHEAP_BASE, SYSHEAP_SIZE);
+  mem_map(KBUF_BASE, PAGE_SIZE);
+  mem_map(STACK_BASE, 2 * PAGE_SIZE);
+  mem_map(KPAGE, PAGE_SIZE);
+  for (uint32_t i = 0; i < TRAP_COUNT; i++) mem_wr32(TRAP_ADDR(i), 0xEF000000u | (TRAP_SWI_BASE + i));
+  heap_init(RMA_BASE, RMA_SIZE);
+  heap_init(SYSHEAP_BASE, SYSHEAP_SIZE);
+  env_defaults();
+  reset_stacks();
+  arm_set_mode(&cpu, MODE_SVC);
+  time_5byte(start_time);
+  memcpy(clock_base, (uint8_t[5]){ 0 }, 5); clock_mono = monotonic_cs();
+  osbyte_vars[229] = 0;
+}
+
+/* The top level: runs a command (oneshot) or the supervisor's prompt, and whatever they start. */
+int kernel_main(const char *command) {
+  int k = setjmp(top_jb);
+  if (k == TOP_RUN) { arm_run(&cpu); fprintf(stderr, "riscos: internal error: the top level returned\n"); return 70; }
+  if (k == TOP_SUPERVISOR && top_by_exit && obey_pending()) {
+    /* An application that an Obey file started has ended: the Obey file goes on. */
+    top_by_exit = 0; ncallbacks = 0;
+    env_defaults(); task_is26 = 0;
+    arm_set_mode(&cpu, MODE_SVC); reset_stacks();
+    err_t e = obey_continue();
+    vdu_flush();
+    if (oneshot) { if (e) { fprintf(stderr, "%s\n", errmsg(e)); return 1; } return 0; }
+    if (e) { const char *m = errmsg(e); for (const char *p = m; *p; p++) vdu_wrch((uint8_t)*p); vdu_wrch(10); vdu_wrch(13); }
+    cli_supervisor();
+    return 0;
+  }
+  top_by_exit = 0;
+  if (k == TOP_SUPERVISOR) {
+    obey_abandon(0);
+    fs_close_all();
+    ncallbacks = 0;
+    if (oneshot) { vdu_flush(); return top_status; }
+    env_defaults();
+  }
+  if (k == TOP_START && command) {
+    oneshot = 1;
+    snprintf(env_cmdline, sizeof env_cmdline, "%s", command);
+    err_t e = os_cli(command);
+    vdu_flush();
+    if (e) { fprintf(stderr, "%s\n", errmsg(e)); return 1; }
+    return 0;
+  }
+  task_is26 = 0;
+  arm_set_mode(&cpu, MODE_SVC);
+  cli_supervisor();
+  return 0;
+}

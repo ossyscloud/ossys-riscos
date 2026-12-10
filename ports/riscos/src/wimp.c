@@ -1,0 +1,1508 @@
+/* The Wimp proper, kept by the personality: RISC OS's own WindowManager is never run (it owns a whole screen); its
+ * SWIs come here. Windows and their icons (validation strings, indirected data), templates, the redraw rectangle
+ * list, the caret, menus as RISC OS blocks, Wimp_Poll's queue with its mask and idle time, and messages, within the
+ * task and to other tasks through the channel (wimp_tasks.c). What shows the windows and brings input is a back end
+ * (wimp.h): the recording one (a log and a script, for tests), the single-screen one (every window of the task in
+ * one OSSys window), or OSSys's own windows, one a RISC OS window (wimp_ossys.c). Every call is written to a log:
+ *   RISCOS_WIMP         the back end: "record", "screen" or "ossys" (by default ossys when a desktop is there and no
+ *                       script, else screen, else record)
+ *   RISCOS_WIMP_LOG     where the log goes: a host file, or "-" for standard error
+ *   RISCOS_WIMP_SCRIPT  a host file of events, one a line (wimp_record.c)
+ * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
+#include "wimp.h"
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#define WIMP_VERSION 585u               /* what Wimp_Initialise answers: RISC OS 5.30's WindowManager is 5.85 */
+
+static const char *const names[64] = {
+  "Initialise", "CreateWindow", "CreateIcon", "DeleteWindow", "DeleteIcon", "OpenWindow", "CloseWindow", "Poll",
+  "RedrawWindow", "UpdateWindow", "GetRectangle", "GetWindowState", "GetWindowInfo", "SetIconState", "GetIconState",
+  "GetPointerInfo", "DragBox", "ForceRedraw", "SetCaretPosition", "GetCaretPosition", "CreateMenu", "DecodeMenu",
+  "WhichIcon", "SetExtent", "SetPointerShape", "OpenTemplate", "CloseTemplate", "LoadTemplate", "ProcessKey",
+  "CloseDown", "StartTask", "ReportError", "GetWindowOutline", "PollIdle", "PlotIcon", "SetMode", "SetPalette",
+  "ReadPalette", "SetColour", "SendMessage", "CreateSubMenu", "SpriteOp", "BaseOfSprites", "BlockCopy", "SlotSize",
+  "ReadPixTrans", "ClaimFreeMemory", "CommandWindow", "TextColour", "TransferBlock", "ReadSysInfo", "SetFontColours",
+  "GetMenuState", "RegisterFilter", "AddMessages", "RemoveMessages", "SetColourMapping", "TextOp", "SetWatchdogState",
+  "Extend", "ResizeIcon", "AutoScroll", 0, 0,
+};
+
+/* The Wimp's sixteen colours, as RISC OS 3 to 5 set them (&BBGGRR00). */
+const uint32_t wimp_palette[16] = {
+  0xFFFFFF00, 0xDDDDDD00, 0xBBBBBB00, 0x99999900, 0x77777700, 0x55555500, 0x33333300, 0x00000000,
+  0x99440000, 0x00EEEE00, 0x00CC0000, 0x0000DD00, 0xBBEEEE00, 0x00885500, 0x00BBFF00, 0xFFBB0000,
+};
+
+Win wins[MAXWIN];
+int nwins;
+int stack[MAXWIN], nstack;
+uint8_t baricons[MAXBAR][36];
+int nbaricons;
+int wimp_inited;
+uint32_t task_handle = 0x00010001u;
+char task_name[64];
+int menu_win = -1;
+uint32_t menu_tree;
+uint32_t pool, rompool;
+const WimpBackend *be = &wimp_record_backend;
+
+static FILE *logf;
+static struct { uint32_t code, r12; } filters[8][8];   /* by type: pre (0), post (1), ... */
+static int nfilters[8];
+static uint32_t msgs[64]; static int nmsgs; static int all_msgs;
+static uint32_t next_ref = 0x100;
+
+/* Events waiting: the redraws the Wimp makes itself, input, messages. */
+typedef struct { uint32_t reason; uint8_t block[256]; } Event;
+static Event queue[64]; static int nqueue;
+static int quit_sent;
+
+/* ------------------------------------------------------------------------------------------------ the log */
+
+void wlog(const char *fmt, ...) {
+  if (!logf) return;
+  va_list ap; va_start(ap, fmt); vfprintf(logf, fmt, ap); va_end(ap);
+  fputc('\n', logf); fflush(logf);
+}
+
+static void wimp_setup(void) {
+  static int done;
+  if (done) return;
+  done = 1;
+  const char *l = getenv("RISCOS_WIMP_LOG");
+  if (l && !strcmp(l, "-")) logf = stderr;
+  else if (l && *l) logf = fopen(l, "w");
+  const char *b = getenv("RISCOS_WIMP");
+  if (b && !strcasecmp(b, "screen")) be = &wimp_screen_backend;
+  else if (b && !strcasecmp(b, "record")) be = &wimp_record_backend;
+  else if (b && !strcasecmp(b, "ossys")) be = &wimp_ossys_backend;
+  else if (!script_active()) {
+#ifdef __wasm__
+    be = &wimp_ossys_backend;
+#endif
+  }
+}
+
+/* The back end starts with the task (Wimp_Initialise), not at a Wimp SWI of a program that is not one (the
+ * SharedCLibrary asks Wimp_ReadSysInfo 0 whether the desktop is running). */
+static void wimp_start(void) {
+  static int started;
+  if (started) return;
+  started = 1;
+  wimp_setup();
+  /* OSSys's windows need a desktop; without one, the single screen (which needs a desktop too), then none. */
+  if (be == &wimp_ossys_backend && be->start()) be = &wimp_screen_backend;
+  if (be->start()) { be = &wimp_record_backend; be->start(); }
+}
+
+static char *str_at(uint32_t a, char *buf, int size) { if (!a || a == 0xFFFFFFFFu) snprintf(buf, (size_t)size, "-"); else mem_str(buf, size, a, 0); return buf; }
+
+/* An icon's text, for the log: indirected or not. */
+static void icon_desc(const uint8_t *ic, char *out, int size) {
+  uint32_t flags = (uint32_t)rdw(ic, 16);
+  out[0] = 0;
+  if (!(flags & 1) && !(flags & 2)) return;
+  if (flags & 0x100) {
+    char t[128], v[128]; str_at((uint32_t)rdw(ic, 20), t, sizeof t); str_at((uint32_t)rdw(ic, 24), v, sizeof v);
+    if (flags & 1) snprintf(out, (size_t)size, "\"%s\"%s%s", t, (uint32_t)rdw(ic, 24) + 1 > 1 ? " valid=" : "", (uint32_t)rdw(ic, 24) + 1 > 1 ? v : "");
+    else snprintf(out, (size_t)size, "sprite \"%s\"", t);
+  } else {
+    char t[13]; int i = 0; for (; i < 12 && ic[20 + i] >= 32; i++) t[i] = (char)ic[20 + i]; t[i] = 0;
+    snprintf(out, (size_t)size, (flags & 1) ? "\"%s\"" : "sprite \"%s\"", t);
+  }
+}
+
+/* ------------------------------------------------------------------------------------------------ boxes */
+
+int box_minus(Box a, Box b, Box out[4]) {
+  Box i = box_and(a, b);
+  if (box_empty(&i)) { out[0] = a; return 1; }
+  int n = 0;
+  if (a.y1 > i.y1) out[n++] = (Box){ a.x0, i.y1, a.x1, a.y1 };
+  if (i.y0 > a.y0) out[n++] = (Box){ a.x0, a.y0, a.x1, i.y0 };
+  if (i.x0 > a.x0) out[n++] = (Box){ a.x0, i.y0, i.x0, i.y1 };
+  if (a.x1 > i.x1) out[n++] = (Box){ i.x1, i.y0, a.x1, i.y1 };
+  return n;
+}
+
+/* ------------------------------------------------------------------------------------------------ windows */
+
+int wimp_by_handle(uint32_t h) {
+  for (int i = 0; i < nwins; i++) if (wins[i].used && wins[i].handle == h) return i;
+  return -1;
+}
+uint32_t wimp_handle_of(int i) { return ((uint32_t)tasks_slot() << 20) + 1u + 0x100u * (uint32_t)i; }
+
+static err_t bad_window(uint32_t h) { return mkerr(0x288, "Illegal window handle (&%X)", h); }
+
+void wimp_invalidate(int i, Box b) {
+  Win *w = &wins[i];
+  if (!w->open) return;
+  b = box_and(b, win_visible(w));
+  if (box_empty(&b)) return;
+  for (int k = 0; k < w->ninval; k++) {                /* within one already there: nothing new */
+    Box *o = &w->inval[k];
+    if (b.x0 >= o->x0 && b.y0 >= o->y0 && b.x1 <= o->x1 && b.y1 <= o->y1) return;
+  }
+  if (w->ninval == MAXINVAL) {                          /* too many: one box round them all */
+    Box u = b;
+    for (int k = 0; k < w->ninval; k++) {
+      Box *o = &w->inval[k];
+      if (o->x0 < u.x0) u.x0 = o->x0;
+      if (o->y0 < u.y0) u.y0 = o->y0;
+      if (o->x1 > u.x1) u.x1 = o->x1;
+      if (o->y1 > u.y1) u.y1 = o->y1;
+    }
+    w->inval[0] = u; w->ninval = 1;
+    return;
+  }
+  w->inval[w->ninval++] = b;
+}
+static void invalidate_all(int i) { wimp_invalidate(i, (Box){ -0x7FFFFFF, -0x7FFFFFF, 0x7FFFFFF, 0x7FFFFFF }); }
+
+void wimp_expose(Box b) { for (int k = nstack - 1; k >= 0; k--) wimp_invalidate(stack[k], b); }
+
+Box wimp_outline(int i) {
+  Win *w = &wins[i];
+  Box o = win_visible(w);
+  uint32_t f = win_flags(w);
+  int newfmt = (f & 0x80000000u) != 0;
+  int title = newfmt ? (f & (1u << 26)) != 0 : (f & 1) != 0;
+  int vs = newfmt ? (f & (1u << 28)) != 0 : (f & 4) != 0;
+  int hs = newfmt ? (f & (1u << 30)) != 0 : (f & 8) != 0;
+  int border = !(f & 0x20) || title || vs || hs;       /* panes without furniture have none */
+  if (border) { o.x0 -= 2; o.y0 -= 2; o.x1 += 2; o.y1 += 2; }
+  if (title) o.y1 += 40;
+  if (vs) o.x1 += 40;
+  if (hs) o.y0 -= 40;
+  return o;
+}
+
+int wimp_window_at(int32_t x, int32_t y) {
+  for (int k = 0; k < nstack; k++) {
+    Box o = wimp_outline(stack[k]);
+    if (x >= o.x0 && x < o.x1 && y >= o.y0 && y < o.y1) return stack[k];
+  }
+  return -1;
+}
+
+static void stack_remove(int i) {
+  for (int k = 0; k < nstack; k++) if (stack[k] == i) { memmove(stack + k, stack + k + 1, sizeof stack[0] * (size_t)(nstack - k - 1)); nstack--; return; }
+}
+/* Places a window in the stack as "behind" says: -1 the top, -2 the bottom, -3 where it is, else under that window. */
+static void stack_place(int i, int32_t behind) {
+  int was = 0; for (int k = 0; k < nstack; k++) if (stack[k] == i) was = 1;
+  if (was && behind == -3) return;
+  stack_remove(i);
+  int at = 0;
+  if (behind == -2) at = nstack;
+  else if (behind == -3) at = 0;
+  else if (behind != -1) { int j = wimp_by_handle((uint32_t)behind); for (int k = 0; k < nstack; k++) if (stack[k] == j) at = k + 1; }
+  memmove(stack + at + 1, stack + at, sizeof stack[0] * (size_t)(nstack - at));
+  stack[at] = i; nstack++;
+}
+static int stack_pos(int i) { for (int k = 0; k < nstack; k++) if (stack[k] == i) return k; return -1; }
+
+/* The pieces of a box of window i that show: within its visible area, below nothing above it (on a shared screen),
+ * and under no overlay of the back end's. */
+static int visible_pieces(int i, const Box *from, int nfrom, Box *out, int max) {
+  static Box a[512], b[512];
+  int na = 0;
+  Box vis = win_visible(&wins[i]);
+  for (int k = 0; k < nfrom && na < 512; k++) { Box x = box_and(from[k], vis); if (!box_empty(&x)) a[na++] = x; }
+  Box occ[MAXWIN + 32]; int nocc = 0;
+  if (be->shared_screen) { int p = stack_pos(i); for (int k = 0; k < p; k++) occ[nocc++] = wimp_outline(stack[k]); }
+  if (be->overlays) nocc += be->overlays(occ + nocc, 32);
+  for (int o = 0; o < nocc; o++) {
+    int nb = 0;
+    for (int k = 0; k < na; k++) {
+      Box p[4]; int n = box_minus(a[k], occ[o], p);
+      for (int j = 0; j < n && nb < 512; j++) b[nb++] = p[j];
+    }
+    memcpy(a, b, sizeof a[0] * (size_t)nb); na = nb;
+  }
+  if (na > max) na = max;
+  memcpy(out, a, sizeof a[0] * (size_t)na);
+  return na;
+}
+
+int wimp_pieces(int i, const Box *from, int nfrom, Box *out, int max) { return visible_pieces(i, from, nfrom, out, max); }
+
+/* The program's screen, opened at the first redraw: a 16-million-colour "desktop" of 1024 by 768 pixels at two OS
+ * units a pixel (OSSys's windows: the desktop's size), which is what the program is told it runs in. */
+int wimp_scr_w = 1024, wimp_scr_h = 768;
+void ensure_screen(void) {
+  if (screen_on) return;
+  uint32_t b = KBUF_BASE + 0x5000;
+  uint32_t sel[] = { 1, (uint32_t)wimp_scr_w, (uint32_t)wimp_scr_h, 5, 0xFFFFFFFFu, 4, 1, 5, 1, 0xFFFFFFFFu };
+  mem_write(b, sel, sizeof sel);
+  uint32_t r[16]; memcpy(r, cpu.r, sizeof r);
+  cpu.r[0] = 0; cpu.r[1] = b; swi_call(0x65);
+  memcpy(cpu.r, r, sizeof r);
+  /* As RISC OS's Wimp sets it: VDU 5 characters 16 by 32 OS units, whatever the mode's eigen factors. */
+  static const uint8_t size[] = { 23, 17, 7, 6, 0, 0, 0, 0, 0, 0 };
+  uint8_t q[10]; memcpy(q, size, sizeof q);
+  int px = 16 >> cur_mode.xeig, py = 32 >> cur_mode.yeig;
+  q[4] = (uint8_t)px; q[6] = (uint8_t)py;
+  for (int k = 0; k < 10; k++) vdu_wrch(q[k]);
+}
+
+static void vdu_word(uint8_t code, int n, const int32_t *v) {
+  vdu_wrch(code);
+  for (int i = 0; i < n; i++) { vdu_wrch((uint8_t)v[i]); vdu_wrch((uint8_t)(v[i] >> 8)); }
+}
+
+static err_t set_wimp_colour(uint32_t c) {
+  uint32_t r[16]; memcpy(r, cpu.r, sizeof r);
+  cpu.r[0] = wimp_palette[c & 15]; cpu.r[3] = (c & 128) ? 0x80 : 0; cpu.r[4] = (c >> 4) & 7;
+  err_t e = swi_call(0x40743);                                  /* ColourTrans_SetGCOL */
+  memcpy(cpu.r, r, sizeof r);
+  return e;
+}
+
+/* The redraw (or update) under way: its rectangles, handed out one at a time. */
+static Box rlist[256]; static int rn, rpos, rwin = -1, rfill;
+static Box rcur; static int rhave;
+
+static void redraw_begin(int i, const Box *from, int nfrom, int fill) {
+  caret_hide();
+  rn = visible_pieces(i, from, nfrom, rlist, 256); rpos = 0; rwin = i; rfill = fill; rhave = 0;
+  if (rn) { ensure_screen(); if (be->fetch) be->fetch(i); }
+}
+
+static void draw_icons_in(int i, Box r) {
+  Win *w = &wins[i];
+  clip = r;
+  for (int k = 0; k < w->nicons; k++) {
+    const uint8_t *ic = w->icons[k];
+    if ((uint32_t)rdw(ic, 16) & 0x800000) continue;
+    Box ib = { rdw(ic, 0) + win_wx(w), rdw(ic, 4) + win_wy(w), rdw(ic, 8) + win_wx(w), rdw(ic, 12) + win_wy(w) };
+    Box x = box_and(ib, r);
+    if (!box_empty(&x)) draw_icon(w, k, ic, win_wx(w), win_wy(w));
+  }
+}
+
+/* Hands out the next rectangle: the graphics window set to it, the background filled and the icons drawn (a redraw,
+ * not an update). 0 when there are no more. */
+static int redraw_next(uint32_t blk) {
+  if (rhave && be->present) be->present(rwin, &rcur);
+  rhave = 0;
+  if (rwin < 0 || rpos >= rn) { vdu_wrch(26); rwin = -1; return 0; }
+  Win *w = &wins[rwin];
+  Box r = rlist[rpos++];
+  int32_t g[4] = { r.x0, r.y0, r.x1 - 1, r.y1 - 1 };
+  vdu_wrch(26);
+  vdu_word(24, 4, g);
+  uint8_t bg = w->def[35];
+  if (rfill && bg != 255) { set_wimp_colour(128u | bg); vdu_wrch(16); }
+  if (rfill) draw_icons_in(rwin, r);
+  if (blk) {
+    mem_write(blk + 4, w->def, 24);
+    mem_wr32(blk + 28, (uint32_t)r.x0); mem_wr32(blk + 32, (uint32_t)r.y0); mem_wr32(blk + 36, (uint32_t)r.x1); mem_wr32(blk + 40, (uint32_t)r.y1);
+  }
+  wlog("  rectangle %d,%d,%d,%d", r.x0, r.y0, r.x1, r.y1);
+  rcur = r; rhave = 1;
+  return 1;
+}
+
+static void state_block(int i, uint32_t blk) {
+  Win *w = &wins[i];
+  mem_wr32(blk, w->handle);
+  mem_write(blk + 4, w->def, 28);
+  /* Behind: the task's own window above it, or -1 at the top. */
+  int p = stack_pos(i);
+  mem_wr32(blk + 28, p > 0 ? wins[stack[p - 1]].handle : 0xFFFFFFFFu);
+  uint32_t flags = win_flags(w);
+  if (w->open) flags |= 0x10000u; else flags &= ~0x30000u;
+  if (w->open && p == 0) flags |= 0x20000u; else flags &= ~0x20000u;
+  mem_wr32(blk + 32, flags);
+}
+
+/* Moves what shows of a window by dx, dy (scrolling), and asks for what comes into view. */
+static void scroll_by(int i, int32_t dx, int32_t dy) {
+  Win *w = &wins[i];
+  Box vis = win_visible(w);
+  for (int k = 0; k < w->ninval; k++) { Box *o = &w->inval[k]; o->x0 += dx; o->x1 += dx; o->y0 += dy; o->y1 += dy; *o = box_and(*o, vis); }
+  Box src = box_and(vis, (Box){ vis.x0 - dx, vis.y0 - dy, vis.x1 - dx, vis.y1 - dy });
+  Box pieces[4]; int ok = 0;
+  if (!box_empty(&src)) {
+    int n = visible_pieces(i, &src, 1, pieces, 4);
+    Box dst = { src.x0 + dx, src.y0 + dy, src.x1 + dx, src.y1 + dy };
+    Box dp[4]; int nd = visible_pieces(i, &dst, 1, dp, 4);
+    if (n == 1 && nd == 1 && !memcmp(&pieces[0], &src, sizeof src) && !memcmp(&dp[0], &dst, sizeof dst)) {
+      ensure_screen();
+      if (be->fetch) be->fetch(i);
+      draw_copy(src, dx, dy);
+      if (be->present) be->present(i, &dst);
+      Box rest[4]; int nr = box_minus(vis, dst, rest);
+      for (int k = 0; k < nr; k++) wimp_invalidate(i, rest[k]);
+      ok = 1;
+    }
+  }
+  if (!ok) invalidate_all(i);
+}
+
+/* Wimp_OpenWindow's work: the visible area kept within the extent, as the Wimp does; what has to be drawn again (on a
+ * screen of its own, a window moved or resized with its work area where it was at the top left keeps its picture,
+ * and only what is new is asked for); the back end told. */
+static void open_window(int i, uint8_t nb[28]) {
+  Win *w = &wins[i];
+  int32_t ex0 = rdw(w->def, 40), ey0 = rdw(w->def, 44), ex1 = rdw(w->def, 48), ey1 = rdw(w->def, 52);
+  int32_t vw = rdw(nb, 8) - rdw(nb, 0), vh = rdw(nb, 12) - rdw(nb, 4);
+  if (ex1 > ex0 && vw > ex1 - ex0) wrw(nb, 8, (uint32_t)(rdw(nb, 0) + (ex1 - ex0)));
+  if (ey1 > ey0 && vh > ey1 - ey0) wrw(nb, 4, (uint32_t)(rdw(nb, 12) - (ey1 - ey0)));
+  vw = rdw(nb, 8) - rdw(nb, 0); vh = rdw(nb, 12) - rdw(nb, 4);
+  int32_t sx = rdw(nb, 16), sy = rdw(nb, 20);
+  if (ex1 > ex0) { if (sx > ex1 - vw) sx = ex1 - vw; if (sx < ex0) sx = ex0; }
+  if (ey1 > ey0) { if (sy < ey0 + vh) sy = ey0 + vh; if (sy > ey1) sy = ey1; }
+  wrw(nb, 16, (uint32_t)sx); wrw(nb, 20, (uint32_t)sy);
+  int first = !w->open;
+  Box oldo = wimp_outline(i), oldv = win_visible(w);
+  int same_place = !first && !memcmp(nb, w->def, 16);
+  int32_t dsx = sx - rdw(w->def, 16), dsy = sy - rdw(w->def, 20);
+  int oldpos = stack_pos(i);
+  memcpy(w->def, nb, 24);
+  w->open = 1;
+  stack_place(i, rdw(nb, 24));
+  int raised = stack_pos(i) < oldpos;
+  if (first) invalidate_all(i);
+  else if (same_place) { if (dsx || dsy) scroll_by(i, -dsx, -dsy); }
+  else if (!be->shared_screen && !dsx && !dsy) {
+    Box nv = win_visible(w);
+    int32_t mx = nv.x0 - oldv.x0, my = nv.y1 - oldv.y1;
+    for (int k = 0; k < w->ninval; k++) { Box *o = &w->inval[k]; o->x0 += mx; o->x1 += mx; o->y0 += my; o->y1 += my; *o = box_and(*o, nv); }
+    Box kept = box_and(nv, (Box){ nv.x0, nv.y1 - (oldv.y1 - oldv.y0), nv.x0 + (oldv.x1 - oldv.x0), nv.y1 });
+    Box rest[4]; int n = box_empty(&kept) ? (rest[0] = nv, 1) : box_minus(nv, kept, rest);
+    for (int k = 0; k < n; k++) wimp_invalidate(i, rest[k]);
+  } else invalidate_all(i);
+  if (be->shared_screen && !first && (!same_place || raised)) { if (!same_place) wimp_expose(oldo); if (raised) invalidate_all(i); }
+  if (be->opened) be->opened(i, first);
+  tasks_publish();
+}
+
+/* A window the back end has moved, sized or scrolled already (OSSys moves first): the Wimp
+ * takes the new place, and the task hears of it afterwards as an Open_Window_Request; an answer that differs is
+ * applied by the back end as a correction. g: visible x0, y0, x1, y1, scroll x, y, behind. */
+void wimp_reopen(int i, const int32_t g[7]) {
+  if (i < 0 || !wins[i].used || !wins[i].open) return;
+  uint8_t nb[28]; for (int k = 0; k < 7; k++) wrw(nb, 4 * k, (uint32_t)g[k]);
+  wlog("  (the desktop moved &%X to %d,%d,%d,%d scroll %d,%d)", wins[i].handle, g[0], g[1], g[2], g[3], g[4], g[5]);
+  open_window(i, nb);
+  wins[i].held = 1;
+  BeEvent e; memset(&e, 0, sizeof e); e.kind = BE_OPEN; e.win = i;
+  for (int k = 0; k < 6; k++) e.geom[k] = rdw(wins[i].def, 4 * k);
+  e.geom[6] = g[6];
+  wimp_input(&e);
+}
+
+/* A window the user brought to the front on the desktop, at the top of the Wimp's stack too. */
+void wimp_stack_top(int i) { if (i >= 0 && wins[i].used && wins[i].open) stack_place(i, -1); }
+
+/* ------------------------------------------------------------------------------------------------ templates */
+
+static uint8_t *tfile; static uint32_t tlen; static char tname[1024];
+
+static err_t open_template(uint32_t name) {
+  char n[256]; mem_str(n, sizeof n, name, 0);
+  free(tfile); tfile = 0;
+  err_t e = fs_read_all(n, &tfile, &tlen);
+  wlog("Wimp_OpenTemplate \"%s\"%s", n, e ? " (not found)" : "");
+  if (e) return e;
+  snprintf(tname, sizeof tname, "%s", n);
+  return 0;
+}
+
+static int wild_match(const char *pat, const char *s) {
+  for (; *pat; pat++, s++) {
+    if (*pat == '*') { for (;; s++) { if (wild_match(pat + 1, s)) return 1; if (!*s) return 0; } }
+    if (!*s) return 0;
+    if (*pat != '#' && tolower((unsigned char)*pat) != tolower((unsigned char)*s)) return 0;
+  }
+  return !*s;
+}
+
+/* Wimp_LoadTemplate: R1 the buffer (<= 0 to ask the sizes), R2 and R3 the indirected data's workspace, R4 the font
+ * array, R5 the name (wildcarded), R6 where to start in the index. */
+static err_t load_template(void) {
+  if (!tfile) return mkerr(0x2A2, "Template file not open");
+  char pat[16]; mem_str(pat, sizeof pat, cpu.r[5], 0);
+  uint32_t start = cpu.r[6];
+  if (tlen < 20) return mkerr(0x2A2, "Bad template file");
+  for (uint32_t k = 0, off = 16;; k++, off += 24) {
+    if (off + 4 > tlen || !rdw(tfile, (int)off)) { cpu.r[6] = 0; wlog("Wimp_LoadTemplate \"%s\" -> not found", pat); return 0; }
+    if (off + 24 > tlen) break;
+    const uint8_t *ent = tfile + off;
+    char nm[13]; int i = 0; for (; i < 12 && ent[12 + i] >= 32; i++) nm[i] = (char)ent[12 + i]; nm[i] = 0;
+    if (k < start || rdw(ent, 8) != 1 || !wild_match(pat, nm)) continue;
+    uint32_t doff = (uint32_t)rdw(ent, 0), size = (uint32_t)rdw(ent, 4);
+    if (doff > tlen || size > tlen - doff || size < 88) return mkerr(0x2A2, "Bad template file");
+    uint8_t *d = malloc(size); memcpy(d, tfile + doff, size);
+    uint32_t nicons = (uint32_t)rdw(d, 84), fixed = 88 + 32 * nicons;
+    if (nicons > MAXICON || fixed > size) { free(d); return mkerr(0x2A2, "Bad template file"); }
+    /* As the Wimp does: each indirected buffer gets the length its icon gives (more than the file holds, often:
+     * a program writes a sprite's name into "icn"'s), each validation string its own length. */
+    uint32_t items[1 + MAXICON]; int nitems = 0;                  /* offsets of the 12-byte data, flags at -4 */
+    items[nitems++] = 72;
+    for (uint32_t c = 0; c < nicons && c < MAXICON; c++) items[nitems++] = 88 + 32 * c + 20;
+    uint32_t ind = 0;
+    for (int t = 0; t < nitems; t++) {
+      uint32_t o = items[t], f = (uint32_t)rdw(d, (int)(t ? o - 4 : 56));
+      if (!(f & 0x100)) continue;
+      int32_t len = rdw(d, (int)o + 8), v = rdw(d, (int)o + 4);
+      if (len > 0) ind += (uint32_t)len;
+      if (v > 87 && (uint32_t)v < size) { uint32_t q = (uint32_t)v; while (q < size && d[q] >= 32) q++; ind += q - (uint32_t)v + 1; }
+    }
+    if ((int32_t)cpu.r[1] <= 0) {
+      cpu.r[1] = fixed; cpu.r[2] = ind; cpu.r[6] = k + 1; free(d);
+      wlog("Wimp_LoadTemplate \"%s\" (sizes) -> %u, %u", nm, fixed, ind);
+      return 0;
+    }
+    uint32_t ws = cpu.r[2], wsend = cpu.r[3];
+    if (ws + ind > wsend) { free(d); return mkerr(0x2A3, "Template buffer too small"); }
+    for (int t = 0; t < nitems; t++) {
+      uint32_t o = items[t], f = (uint32_t)rdw(d, (int)(t ? o - 4 : 56));
+      if (!(f & 0x100)) continue;
+      int32_t len = rdw(d, (int)o + 8), v = rdw(d, (int)o + 4), ptr = rdw(d, (int)o);
+      if (len > 0) {
+        uint8_t buf[1024]; uint32_t n = 0;
+        if (ptr >= 0 && (uint32_t)ptr < size) for (uint32_t q = (uint32_t)ptr; q < size && n < (uint32_t)len && n < sizeof buf; q++) { buf[n++] = d[q]; if (d[q] < 32) break; }
+        if (n == 0 || (buf[n - 1] >= 32 && n < (uint32_t)len)) buf[n++] = 13;
+        mem_write(ws, buf, n); wrw(d, (int)o, ws); ws += (uint32_t)len;
+      }
+      if (v > 87 && (uint32_t)v < size) {
+        uint32_t q = (uint32_t)v; while (q < size && d[q] >= 32) q++;
+        uint32_t n = q - (uint32_t)v + 1;
+        mem_write(ws, d + v, q < size ? n : n - 1); if (q >= size) mem_wr8(ws + n - 1, 13);
+        wrw(d, (int)o + 4, ws); ws += n;
+      }
+    }
+    mem_write(cpu.r[1], d, fixed);
+    free(d);
+    cpu.r[2] = ws;
+    if (strpbrk(pat, "*#") && !(cpu.r[5] & 3)) { uint8_t nb[12]; memset(nb, 0, 12); memcpy(nb, nm, strlen(nm) < 12 ? strlen(nm) + 1 : 12); mem_write(cpu.r[5], nb, 12); }
+    cpu.r[6] = k + 1;
+    wlog("Wimp_LoadTemplate \"%s\" from %s -> \"%s\": %u icons, %u bytes indirected", pat, tname, nm, nicons, ind);
+    return 0;
+  }
+  cpu.r[6] = 0;
+  return 0;
+}
+
+/* ------------------------------------------------------------------------------------------------ menus */
+
+static void log_menu(uint32_t m, int depth) {
+  if (depth > 6 || m < 0x8000 || (m & 3) || !mem_mapped(m, 28)) { wlog("%*s(window &%X)", 2 * depth + 2, "", m); return; }
+  char t[64];
+  uint32_t first = mem_rd32(m + 28);
+  if (first & 0x100) str_at(mem_rd32(m), t, sizeof t); else { int i = 0; for (; i < 12 && mem_rd8(m + (uint32_t)i) >= 32; i++) t[i] = (char)mem_rd8(m + (uint32_t)i); t[i] = 0; }
+  wlog("%*smenu \"%s\" width %u", 2 * depth + 2, "", t, mem_rd32(m + 16));
+  for (uint32_t e = m + 28, k = 0; k < 64; e += 24, k++) {
+    uint32_t f = mem_rd32(e), sub = mem_rd32(e + 4), iflags = mem_rd32(e + 8);
+    uint8_t ic[32]; memset(ic, 0, sizeof ic); wrw(ic, 16, iflags); mem_read(ic + 20, e + 12, 12);
+    char txt[160]; icon_desc(ic, txt, sizeof txt);
+    wlog("%*s%u %s%s%s%s%s%s", 2 * depth + 4, "", k, txt, f & 1 ? " ticked" : "", f & 2 ? " separator" : "", f & 4 ? " writable" : "",
+         f & 8 ? " warning" : "", iflags & 0x400000 ? " shaded" : "");
+    if (sub != 0xFFFFFFFFu && !(f & 8)) log_menu(sub, depth + 2);   /* (a warning's is the task's to make: the Toolbox's points anywhere) */
+    if (f & 0x80) break;
+  }
+}
+
+/* Closes the menu tree and the dialogue boxes it opened. */
+void wimp_close_menus_window_only(void) {
+  if (menu_win < 0) return;
+  int mw = menu_win; Win *w = &wins[mw];
+  menu_win = -1;
+  if (w->open) { Box o = wimp_outline(mw); w->open = 0; w->ninval = 0; stack_remove(mw); if (be->closed) be->closed(mw); if (be->shared_screen) wimp_expose(o); }
+}
+
+void wimp_close_menus(void) {
+  wimp_close_menus_window_only();
+  if (menu_tree && be->menu) be->menu(0, 0, 0);
+  menu_tree = 0;
+}
+
+/* A dialogue box opened as a menu (or a menu's submenu), its top left at x, y: it closes with the menu tree. */
+void wimp_open_menu_window(int i, int32_t x, int32_t y) {
+  Win *w = &wins[i];
+  Box oldo = wimp_outline(i); int was = w->open;
+  int32_t wd = rdw(w->def, 8) - rdw(w->def, 0), ht = rdw(w->def, 12) - rdw(w->def, 4);
+  wrw(w->def, 0, (uint32_t)x); wrw(w->def, 12, (uint32_t)y); wrw(w->def, 8, (uint32_t)(x + wd)); wrw(w->def, 4, (uint32_t)(y - ht));
+  w->open = 1; w->as_menu = 1; menu_win = i;
+  stack_place(i, -1);
+  if (was && be->shared_screen) wimp_expose(oldo);
+  invalidate_all(i);
+  if (be->opened) be->opened(i, !was);
+}
+
+/* ------------------------------------------------------------------------------------------------ events */
+
+void wimp_push(uint32_t reason, const void *b, int n) {
+  if (nqueue == 64) { wlog("  (the queue is full: event %u lost)", reason); return; }
+  queue[nqueue].reason = reason; memset(queue[nqueue].block, 0, 256); memcpy(queue[nqueue].block, b, (size_t)(n > 256 ? 256 : n));
+  nqueue++;
+}
+
+int wimp_which_icon(int i, int32_t x, int32_t y) {
+  Win *w = &wins[i];
+  int32_t lx = x - win_wx(w), ly = y - win_wy(w);
+  for (int k = w->nicons - 1; k >= 0; k--) {
+    const uint8_t *ic = w->icons[k];
+    if ((uint32_t)rdw(ic, 16) & 0x800000) continue;                  /* deleted */
+    if (lx >= rdw(ic, 0) && lx < rdw(ic, 8) && ly >= rdw(ic, 4) && ly < rdw(ic, 12)) return k;
+  }
+  return -1;
+}
+
+static void invalidate_icon(int i, int k) {
+  Win *w = &wins[i]; const uint8_t *x = w->icons[k];
+  wimp_invalidate(i, (Box){ rdw(x, 0) + win_wx(w), rdw(x, 4) + win_wy(w), rdw(x, 8) + win_wx(w), rdw(x, 12) + win_wy(w) });
+}
+
+static int writable(const uint8_t *ic) { uint32_t f = (uint32_t)rdw(ic, 16); return (f & 0x100) && (f & 1) && ((f >> 12) & 15) >= 14; }
+
+/* Gives the caret to a place, as Wimp_SetCaretPosition does: Lose_Caret to the window that had it, Gain_Caret to
+ * the one that gets it. */
+static void caret_to(int i, int icon, int32_t x, int32_t y, int32_t h, int32_t index, int notify) {
+  caret_hide();
+  if (notify && i != caret_win) {
+    uint8_t b[24];
+    if (caret_win >= 0) { wrw(b, 0, wins[caret_win].handle); wrw(b, 4, (uint32_t)caret_icon); wrw(b, 8, (uint32_t)caret_x); wrw(b, 12, (uint32_t)caret_y); wrw(b, 16, (uint32_t)caret_h); wrw(b, 20, (uint32_t)caret_index); wimp_push(11, b, 24); }
+    if (i >= 0) { wrw(b, 0, wins[i].handle); wrw(b, 4, (uint32_t)icon); wrw(b, 8, (uint32_t)x); wrw(b, 12, (uint32_t)y); wrw(b, 16, (uint32_t)h); wrw(b, 20, (uint32_t)index); wimp_push(12, b, 24); }
+  }
+  int was = caret_win;
+  caret_win = i; caret_icon = icon; caret_x = x; caret_y = y; caret_h = h; caret_index = index;
+  if (i >= 0 && icon >= 0 && icon < wins[i].nicons) {
+    char t[256]; int n = icon_text_of(wins[i].icons[icon], t, sizeof t);
+    if (caret_index < 0 || caret_index > n) caret_index = n;
+  }
+  if (i != was && be->focus) be->focus(i);
+}
+void wimp_set_caret(int i, int icon, int32_t x, int32_t y, int32_t h, int32_t index) { caret_to(i, icon, x, y, h, index, 1); }
+
+/* A key: in a writable icon the Wimp edits the text itself; Return, the cursor keys up and down, Escape, the function
+ * keys and the rest go to the task. */
+void wimp_key(int code) {
+  if (caret_win >= 0 && caret_icon >= 0 && caret_icon < wins[caret_win].nicons && writable(wins[caret_win].icons[caret_icon])) {
+    uint8_t *ic = wins[caret_win].icons[caret_icon];
+    uint32_t buf = (uint32_t)rdw(ic, 20), len = (uint32_t)rdw(ic, 28);
+    char t[256]; int n = icon_text_of(ic, t, sizeof t);
+    int at = caret_index < 0 || caret_index > n ? n : caret_index, done = 1;
+    char v[256]; icon_validation(ic, v, sizeof v);
+    char allowed[128];
+    if ((code >= 32 && code < 127) || (code >= 160 && code < 256)) {
+      int ok = 1;
+      if (valid_command(v, 'A', allowed, sizeof allowed)) {
+        /* A~ excludes what follows, a-z a range, \ escapes. */
+        int in = 0, want = 1; ok = 0;
+        for (const char *p = allowed; *p; p++) {
+          if (*p == '~') { want = !want; if (p == allowed) ok = 1; continue; }
+          int c0 = (unsigned char)(*p == '\\' && p[1] ? *++p : *p), c1 = c0;
+          if (p[1] == '-' && p[2]) { c1 = (unsigned char)(p[2] == '\\' && p[3] ? p[3] : p[2]); p += p[2] == '\\' ? 3 : 2; }
+          if (code >= c0 && code <= c1) { ok = want; in = 1; }
+        }
+        (void)in;
+      }
+      if (ok && (uint32_t)n + 1 < len) {
+        memmove(t + at + 1, t + at, (size_t)(n - at + 1)); t[at] = (char)code;
+        n++; t[n] = 0; at++;
+        mem_write(buf, t, (uint32_t)n); mem_wr8(buf + (uint32_t)n, 13);
+        wlog("  (the Wimp puts '%c' into icon %d: \"%s\")", code, caret_icon, t);
+      }
+    } else if ((code == 8 || code == 127) && at > 0) {
+      memmove(t + at - 1, t + at, (size_t)(n - at + 1)); n--; at--;
+      mem_write(buf, t, (uint32_t)n); mem_wr8(buf + (uint32_t)n, 13);
+    } else if (code == 0x18B && at < n) {                         /* Copy: delete to the right */
+      memmove(t + at, t + at + 1, (size_t)(n - at)); n--;
+      mem_write(buf, t, (uint32_t)n); mem_wr8(buf + (uint32_t)n, 13);
+    } else if (code == 21) { n = at = 0; mem_wr8(buf, 13); }      /* Ctrl-U */
+    else if (code == 0x18C) { if (at > 0) at--; }
+    else if (code == 0x18D) { if (at < n) at++; }
+    else if (code == 0x19C || code == 0x1AC) at = 0;              /* Shift- or Ctrl-left */
+    else if (code == 0x19D || code == 0x1AD) at = n;
+    else done = 0;
+    if (done) {
+      caret_hide();
+      caret_index = at;
+      invalidate_icon(caret_win, caret_icon);
+      return;
+    }
+  }
+  uint8_t b[28];
+  wrw(b, 0, caret_win >= 0 ? wins[caret_win].handle : 0xFFFFFFFFu); wrw(b, 4, (uint32_t)caret_icon);
+  wrw(b, 8, (uint32_t)caret_x); wrw(b, 12, (uint32_t)caret_y); wrw(b, 16, (uint32_t)caret_h); wrw(b, 20, (uint32_t)caret_index);
+  wrw(b, 24, (uint32_t)code);
+  wimp_push(8, b, 28);
+}
+
+void wimp_message(uint32_t reason, uint32_t action, const uint32_t *words, int n, uint32_t sender) {
+  uint8_t b[256]; memset(b, 0, sizeof b);
+  if (n > 59) n = 59;
+  wrw(b, 0, 20 + 4u * (uint32_t)n); wrw(b, 4, sender); wrw(b, 8, next_ref++); wrw(b, 12, 0); wrw(b, 16, action);
+  for (int k = 0; k < n; k++) wrw(b, 20 + 4 * k, words[k]);
+  wimp_push(reason, b, 20 + 4 * n);
+}
+
+/* Raw input from the back end: the button types of the icon or work area under the pointer decide what is reported
+ * (PRM 3, "Icon button types"): clicks, double clicks (within half a second, close by), drags, releases. */
+static struct { int down, win, icon, type, dragged; int32_t x, y; int buttons; uint32_t t; } press;
+static struct { int win, icon; int32_t x, y; uint32_t t; int buttons; } lastclick = { -1, -1, 0, 0, 0, 0 };
+
+static int button_type(int i, int icon) {
+  if (icon >= 0) return (int)(((uint32_t)rdw(wins[i].icons[icon], 16) >> 12) & 15);
+  return (int)(((uint32_t)rdw(wins[i].def, 60) >> 12) & 15);
+}
+
+static void click(int i, int icon, int32_t x, int32_t y, int buttons) {
+  uint8_t b[20];
+  wrw(b, 0, (uint32_t)x); wrw(b, 4, (uint32_t)y); wrw(b, 8, (uint32_t)buttons);
+  wrw(b, 12, i >= 0 ? wins[i].handle : 0xFFFFFFFFu); wrw(b, 16, (uint32_t)icon);
+  wimp_push(6, b, 20);
+}
+
+static void caret_at_click(int i, int icon, int32_t x) {
+  const uint8_t *ic = wins[i].icons[icon];
+  char t[256]; int n = icon_text_of(ic, t, sizeof t);
+  int32_t ix0 = rdw(ic, 0) + win_wx(&wins[i]), ix1 = rdw(ic, 8) + win_wx(&wins[i]);
+  uint32_t f = (uint32_t)rdw(ic, 16);
+  int32_t tx = (f & 8) ? (ix0 + ix1) / 2 - n * 8 : (f & 0x200) ? ix1 - 12 - n * 16 : ix0 + 12;
+  int idx = (int)((x - tx + 8) / 16); if (idx < 0) idx = 0; if (idx > n) idx = n;
+  caret_to(i, icon, 0, 0, 0x1000028, idx, 1);
+}
+
+void wimp_input(const BeEvent *e) {
+  uint32_t now = monotonic_cs();
+  switch (e->kind) {
+    case BE_PRESS: {
+      int i = e->win;
+      if (i < 0 || !wins[i].used) return;
+      int icon = wimp_which_icon(i, e->x, e->y), type = button_type(i, icon), bt = e->buttons;
+      press.down = 1; press.win = i; press.icon = icon; press.type = type; press.dragged = 0; press.x = e->x; press.y = e->y; press.buttons = bt; press.t = now;
+      if (bt & 2) { click(i, icon, e->x, e->y, 2); return; }        /* menu: always reported */
+      int dbl = lastclick.win == i && lastclick.icon == icon && now - lastclick.t < 50 && abs(e->x - lastclick.x) < 16 && abs(e->y - lastclick.y) < 16 && lastclick.buttons == bt;
+      lastclick.win = i; lastclick.icon = icon; lastclick.x = e->x; lastclick.y = e->y; lastclick.t = now; lastclick.buttons = bt;
+      if (dbl) lastclick.win = -1;
+      if (icon >= 0 && (type == 14 || type == 15) && writable(wins[i].icons[icon])) { caret_at_click(i, icon, e->x); if (type == 15) return; }
+      if (icon >= 0 && type == 11) {                                 /* radio: select it, deselect its group */
+        uint8_t *ic = wins[i].icons[icon]; uint32_t esg = ((uint32_t)rdw(ic, 16) >> 16) & 31;
+        if (esg) for (int k = 0; k < wins[i].nicons; k++) {
+          uint8_t *o = wins[i].icons[k]; uint32_t f = (uint32_t)rdw(o, 16);
+          if (k != icon && ((f >> 16) & 31) == esg && (f & 0x200000)) { wrw(o, 16, f & ~0x200000u); invalidate_icon(i, k); }
+        }
+        wrw(ic, 16, (uint32_t)rdw(ic, 16) | 0x200000u); invalidate_icon(i, icon);
+      }
+      switch (type) {
+        case 1: case 2: case 3: case 6: case 9: case 11: click(i, icon, e->x, e->y, bt); break;
+        case 5: if (dbl) click(i, icon, e->x, e->y, bt); break;
+        case 7: break;
+        case 8: case 10: click(i, icon, e->x, e->y, dbl ? bt : bt * 256); break;
+        case 14: click(i, icon, e->x, e->y, bt * 256); break;
+        default: break;
+      }
+      return;
+    }
+    case BE_MOVE:
+      if (press.down && !press.dragged && (abs(e->x - press.x) >= 16 || abs(e->y - press.y) >= 16)) {
+        press.dragged = 1;
+        int t = press.type;
+        if (t == 6 || t == 7 || t == 8 || t == 10 || t == 11 || t == 14) click(press.win, press.icon, press.x, press.y, (press.buttons & 5) * 16);
+      }
+      return;
+    case BE_RELEASE:
+      if (press.down && !press.dragged && press.win >= 0 && wins[press.win].used) {
+        int over = wimp_window_at(e->x, e->y) == press.win && wimp_which_icon(press.win, e->x, e->y) == press.icon;
+        if ((press.type == 4 || press.type == 7) && over) click(press.win, press.icon, e->x, e->y, press.buttons);
+      }
+      press.down = 0;
+      return;
+    case BE_KEY: wimp_key(e->key); return;
+    case BE_ICONBAR: {
+      uint8_t b[20];
+      wrw(b, 0, (uint32_t)e->x); wrw(b, 4, (uint32_t)e->y); wrw(b, 8, (uint32_t)e->buttons); wrw(b, 12, 0xFFFFFFFEu); wrw(b, 16, (uint32_t)e->icon);
+      wimp_push(6, b, 20);
+      return;
+    }
+    case BE_OPEN: case BE_CLOSE: {
+      int i = e->win; if (i < 0 || !wins[i].used) return;
+      uint8_t b[32]; wrw(b, 0, wins[i].handle); memcpy(b + 4, wins[i].def, 28);
+      if (e->kind == BE_OPEN) for (int k = 0; k < 7; k++) wrw(b, 4 + 4 * k, (uint32_t)e->geom[k]);
+      wimp_push(e->kind == BE_OPEN ? 2 : 3, b, e->kind == BE_OPEN ? 32 : 4);
+      return;
+    }
+    case BE_SCROLL: {
+      int i = e->win; if (i < 0 || !wins[i].used) return;
+      uint8_t b[40]; wrw(b, 0, wins[i].handle); memcpy(b + 4, wins[i].def, 28);
+      for (int k = 0; k < 7; k++) wrw(b, 4 + 4 * k, (uint32_t)e->geom[k]);
+      wrw(b, 32, (uint32_t)e->x); wrw(b, 36, (uint32_t)e->y);
+      wimp_push(10, b, 40);
+      return;
+    }
+    case BE_MENU: {
+      uint8_t b[68]; int n = e->npath > 15 ? 15 : e->npath;
+      for (int k = 0; k < n; k++) wrw(b, 4 * k, (uint32_t)e->path[k]);
+      wrw(b, 4 * n, 0xFFFFFFFFu);
+      wimp_push(9, b, 4 * n + 4);
+      return;
+    }
+    case BE_MENU_WARN: {
+      uint32_t w[20] = { e->sub, (uint32_t)e->x, (uint32_t)e->y }; int n = e->npath > 15 ? 15 : e->npath;
+      for (int k = 0; k < n; k++) w[3 + k] = (uint32_t)e->path[k];
+      w[3 + n] = 0xFFFFFFFFu;
+      wimp_message(17, 0x400C0, w, 4 + n, 0);
+      return;
+    }
+    case BE_MENU_GONE: {
+      if (menu_win >= 0) wimp_close_menus();
+      uint32_t w[1] = { e->sub };
+      menu_tree = 0;
+      wimp_message(17, 0x400C9, w, 1, 0);                             /* Message_MenusDeleted */
+      return;
+    }
+    case BE_DRAG_END: {
+      uint8_t b[16]; wrw(b, 0, (uint32_t)e->box.x0); wrw(b, 4, (uint32_t)e->box.y0); wrw(b, 8, (uint32_t)e->box.x1); wrw(b, 12, (uint32_t)e->box.y1);
+      wimp_push(7, b, 16);
+      return;
+    }
+    case BE_FOCUS_OUT: return;
+    case BE_QUIT: wimp_message(17, 0, 0, 0, 0); return;
+  }
+}
+
+/* Calls the filters of a type (0 pre, 1 post): R0 the reason or mask, R1 the block, R2 the task. */
+static void call_filters(int type) {
+  for (int k = 0; k < nfilters[type]; k++) {
+    uint32_t r12 = cpu.r[12];
+    cpu.r[2] = task_handle; cpu.r[12] = filters[type][k].r12;
+    call_arm(filters[type][k].code, MODE_SVC);
+    cpu.r[12] = r12;
+  }
+}
+
+static const char *reason_name(uint32_t r) {
+  static const char *n[] = { "Null_Reason_Code", "Redraw_Window_Request", "Open_Window_Request", "Close_Window_Request",
+    "Pointer_Leaving_Window", "Pointer_Entering_Window", "Mouse_Click", "User_Drag_Box", "Key_Pressed", "Menu_Selection",
+    "Scroll_Request", "Lose_Caret", "Gain_Caret", "PollWord_NonZero", "?", "?", "?", "User_Message", "User_Message_Recorded",
+    "User_Message_Acknowledge" };
+  return r < 20 ? n[r] : "?";
+}
+
+/* The auto-redraw windows (dialogue boxes): the Wimp draws them without asking the task. */
+static void auto_redraws(void) {
+  for (int i = 0; i < nwins; i++) {
+    Win *w = &wins[i];
+    if (!w->used || !w->open || !w->ninval || !(win_flags(w) & 0x10)) continue;
+    redraw_begin(i, w->inval, w->ninval, 1); w->ninval = 0;
+    while (redraw_next(0)) {}
+    wlog("  (the Wimp redraws &%X itself: auto-redraw)", w->handle);
+  }
+}
+
+static err_t poll(int idle) {
+  uint32_t mask = cpu.r[0], blk = cpu.r[1], until = cpu.r[2];
+  if (nfilters[0]) call_filters(0);
+  tasks_check_acks();
+  for (int i = 0; i < nwins; i++) if (wins[i].held == 2) wins[i].held = 0;
+  for (int guard = 0; guard < 100000; guard++) {
+    uint32_t reason = 0xFFFFFFFFu; uint8_t b[256]; memset(b, 0, sizeof b);
+    caret_hide();
+    tasks_receive(0);
+    auto_redraws();
+    if (!(mask & 2)) for (int k = 0; k < nstack; k++) { int i = stack[k]; if (wins[i].ninval && !wins[i].held) { reason = 1; wrw(b, 0, wins[i].handle); break; } }
+    if (reason == 0xFFFFFFFFu && nqueue) {
+      reason = queue[0].reason; memcpy(b, queue[0].block, 256);
+      memmove(queue, queue + 1, sizeof queue[0] * (size_t)--nqueue);
+      if (reason >= 17 && reason <= 18 && !all_msgs && rdw(b, 16) != 0) {
+        int wanted = 0; for (int k = 0; k < nmsgs; k++) if (msgs[k] == (uint32_t)rdw(b, 16)) wanted = 1;
+        if (!wanted) { wlog("  (message &%X not in the task's list: not delivered)", rdw(b, 16)); if (reason == 18) tasks_delivered(b, reason); continue; }
+      }
+    }
+    if (reason == 0xFFFFFFFFu) {
+      if (script_active()) {
+        BeEvent ev; memset(&ev, 0, sizeof ev);               /* what a line put through the back end comes first */
+        if (be->poll && be->poll(0, &ev)) { wimp_input(&ev); continue; }
+        if (script_step()) continue;
+        if (!quit_sent) { quit_sent = 1; wlog("script ended: Message_Quit"); wimp_message(17, 0, 0, 0, 0); continue; }
+        wlog("script ended: the task polled again after Message_Quit; ending it");
+        cpu.r[1] = 0; swi_call(0x11);
+      }
+      /* Nothing waiting: show what was drawn, and wait for input, a message, or the idle time. */
+      int want_null = !(mask & 1);
+      int32_t left = idle ? (int32_t)(until - monotonic_cs()) : 0;
+      if (want_null && left <= 0) {
+        BeEvent ev; memset(&ev, 0, sizeof ev);                /* input waiting comes before a null event */
+        if (be != &wimp_record_backend && be->poll && be->poll(0, &ev)) { wimp_input(&ev); continue; }
+        /* What was drawn is shown before a null event too: a task on null events (Paint's pencil, following the
+         * pointer while a button is held) would otherwise show nothing until it stopped asking for them. */
+        if (be->flush) { caret_show(); be->flush(); }
+        reason = 0;
+      }
+      else {
+        caret_show();
+        if (be->flush) be->flush();
+        int wait = want_null ? (left > 2 ? 2 : left) : 2;
+        BeEvent ev; memset(&ev, 0, sizeof ev);
+        int got = be->poll ? be->poll(wait, &ev) : 0;
+        caret_hide();
+        if (got) wimp_input(&ev);
+        else if (be == &wimp_record_backend && !tasks_receive(want_null ? 0 : 20) && !script_active()) {
+          if (!quit_sent) { quit_sent = 1; wlog("no input: Message_Quit"); wimp_message(17, 0, 0, 0, 0); }
+          else { cpu.r[1] = 0; swi_call(0x11); }
+        }
+        continue;
+      }
+    }
+    if (reason < 32 && (mask & (1u << reason)) && reason != 17 && reason != 18 && reason != 19) {
+      if (reason == 0) continue;
+      wlog("  (%s masked out)", reason_name(reason));
+      continue;
+    }
+    mem_write(blk, b, 256);
+    if (reason == 2) { int i = wimp_by_handle((uint32_t)rdw(b, 0)); if (i >= 0 && wins[i].held) wins[i].held = 2; }
+    if (reason == 17 || reason == 18) { tasks_delivered(b, reason); script_delivered((uint32_t)rdw(b, 16)); }
+    if (reason == 17 || reason == 18 || reason == 19) wlog("Wimp_%s -> %s action &%X", idle ? "PollIdle" : "Poll", reason_name(reason), rdw(b, 16));
+    else if (reason == 6) wlog("Wimp_%s -> Mouse_Click %d,%d buttons %d window &%X icon %d", idle ? "PollIdle" : "Poll", rdw(b, 0), rdw(b, 4), rdw(b, 8), rdw(b, 12), rdw(b, 16));
+    else if (reason == 8) wlog("Wimp_%s -> Key_Pressed &%X", idle ? "PollIdle" : "Poll", rdw(b, 24));
+    else if (reason == 9) { char s[128]; int o = 0; for (int k = 0; k < 16 && rdw(b, 4 * k) >= 0; k++) o += snprintf(s + o, sizeof s - (size_t)o, " %d", rdw(b, 4 * k)); s[o] = 0; wlog("Wimp_%s -> Menu_Selection%s", idle ? "PollIdle" : "Poll", s); }
+    else if (reason == 7) wlog("Wimp_%s -> User_Drag_Box %d,%d,%d,%d", idle ? "PollIdle" : "Poll", rdw(b, 0), rdw(b, 4), rdw(b, 8), rdw(b, 12));
+    else if (reason) wlog("Wimp_%s -> %s window &%X", idle ? "PollIdle" : "Poll", reason_name(reason), rdw(b, 0));
+    else if (!idle || logf) { static int nulls; if (nulls++ < 4) wlog("Wimp_%s -> Null_Reason_Code", idle ? "PollIdle" : "Poll"); }
+    cpu.r[0] = reason;
+    if (nfilters[1]) {
+      call_filters(1);
+      if (cpu.r[0] == 0xFFFFFFFFu) { wlog("  (claimed by a post-filter)"); continue; }
+    }
+    cpu.r[1] = blk;
+    return 0;
+  }
+  return mkerr(0x1E6, "Wimp_Poll: too many events refused");
+}
+
+/* ------------------------------------------------------------------------------------------------ the sprite pool */
+
+static uint32_t new_area(uint32_t size) {
+  uint32_t a = heap_alloc(RMA_BASE, size);
+  if (a) { mem_wr32(a, size); mem_wr32(a + 4, 0); mem_wr32(a + 8, 16); mem_wr32(a + 12, 16); }
+  return a;
+}
+
+static err_t merge_sprites(uint32_t area, const char *file) {
+  uint32_t r[16]; memcpy(r, cpu.r, sizeof r);
+  uint32_t nb = KBUF_BASE + 0x5100; mem_write(nb, file, (uint32_t)strlen(file) + 1);
+  cpu.r[0] = 0x100 + 11; cpu.r[1] = area; cpu.r[2] = nb;
+  err_t e = swi_call(0x2E);
+  memcpy(cpu.r, r, sizeof r);
+  return e;
+}
+
+static void ensure_pool(void) {
+  if (pool) return;
+  pool = new_area(512 * 1024);
+  rompool = new_area(256 * 1024);
+  /* RISC OS 5's own Wimp sprites (the ROM's, in ResourceFS), as the ROM pool. */
+  if (rompool && merge_sprites(rompool, "Resources:$.Resources.Wimp.Sprites22") && merge_sprites(rompool, "Resources:$.Resources.Wimp.Sprites"))
+    wlog("  (no Wimp sprites in ResourceFS)");
+}
+
+/* *IconSprites: a sprite file into the pool, the high-resolution variant (name22) when there is one. */
+err_t wimp_iconsprites(const char *file) {
+  wimp_setup();
+  ensure_pool();
+  char f22[1100]; snprintf(f22, sizeof f22, "%s22", file);
+  char host[2048];
+  const char *which = !fs_resolve(f22, host, sizeof host, 0, 1) ? f22 : file;
+  err_t e = merge_sprites(pool, which);
+  wlog("*IconSprites %s%s%s", which, e ? ": " : "", e ? errmsg(e) : "");
+  return e;
+}
+
+/* ------------------------------------------------------------------------------------------------ messages */
+
+static err_t send_message(void) {
+  uint32_t reason = cpu.r[0], b = cpu.r[1], to = cpu.r[2];
+  int32_t icon = (int32_t)cpu.r[3];
+  wlog("Wimp_SendMessage %s action &%X to &%X icon %d", reason_name(reason), reason >= 17 ? mem_rd32(b + 16) : 0, to, icon);
+  uint8_t m[256]; memset(m, 0, sizeof m);
+  uint32_t size = reason >= 17 ? mem_rd32(b) : 256;
+  if (size > 256) size = 256;
+  if (size < 20 && reason >= 17) size = 20;
+  mem_read(m, b, size);
+  if (reason >= 17) {
+    if (reason == 19) {                                            /* an acknowledgement: stops the bounce, delivers nothing */
+      tasks_acked((uint32_t)rdw(m, 12));
+      /* R2 comes back as the task that owns the window or icon (programs ask so, Paint whether a drag ended on one of
+       * its own windows): another task's by its slot, a window no RISC OS task has (a back end's stand-in, slot &7FF)
+       * as a task that is none of them, a window no one has as 0. */
+      int slot = to == 0xFFFFFFFEu ? tasks_owner(0xFFFF0000u | (uint32_t)icon) : tasks_owner(to);
+      if ((to >> 20) == 0x7FF && (to & 1)) cpu.r[2] = 0x7F010001u;
+      else if (slot >= 0 && slot != tasks_slot() && slot < 0x7FF) cpu.r[2] = (uint32_t)slot << 24 | 0x10001u;
+      else if (to == 0 || to == task_handle || wimp_by_handle(to) >= 0 || to == 0xFFFFFFFEu || to == 0xFFFFFFFFu) cpu.r[2] = task_handle;
+      else cpu.r[2] = 0;
+      return 0;
+    }
+    if (rdw(m, 12)) tasks_acked((uint32_t)rdw(m, 12));            /* a reply acknowledges what it answers */
+    wrw(m, 4, task_handle); wrw(m, 8, next_ref++);
+    mem_wr32(b + 4, task_handle); mem_wr32(b + 8, (uint32_t)rdw(m, 8));
+  }
+  /* For a window that is not a RISC OS task's (a directory viewer, another program): the back end answers. */
+  if (be->deliver && be->deliver(reason, m, (int)size, to, icon)) { cpu.r[2] = to; return 0; }
+  /* Whose: a task, a window, an icon on the icon bar (window -2, R3 the icon), or everyone (0). */
+  if (to == 0) {
+    if (reason == 18) { tasks_broadcast(reason, m, (int)size); cpu.r[2] = 0; return 0; }
+    wimp_push(reason, m, (int)size);
+    tasks_broadcast(reason, m, (int)size);
+    cpu.r[2] = 0;
+    return 0;
+  }
+  int slot = to == 0xFFFFFFFEu ? tasks_owner(0xFFFF0000u | (uint32_t)icon) : tasks_owner(to);
+  if (slot < 0 || slot == tasks_slot()) {
+    if (to == task_handle || wimp_by_handle(to) >= 0 || to == 0xFFFFFFFEu || to == 0xFFFFFFFFu) {
+      wimp_push(reason, m, (int)size);
+      cpu.r[2] = task_handle;
+      return 0;
+    }
+    if (reason == 18) { wlog("  (no one to deliver to: it comes back to the sender)"); wimp_push(19, m, (int)size); }
+    cpu.r[2] = 0;
+    return 0;
+  }
+  if (tasks_send(slot, reason, m, (int)size, to, icon, 0, 0)) {
+    if (reason == 18) { wlog("  (task gone: it comes back to the sender)"); wimp_push(19, m, (int)size); }
+    cpu.r[2] = 0;
+    return 0;
+  }
+  cpu.r[2] = (uint32_t)slot << 24 | 0x10001u;
+  return 0;
+}
+
+/* ------------------------------------------------------------------------------------------------ the SWIs */
+
+/* A task is in the desktop: keys come from the Wimp's events, never from the terminal. */
+int wimp_task_active(void) { return wimp_inited; }
+
+err_t swi_wimp(uint32_t n) {
+  wimp_setup();
+  uint32_t k = n & 63;
+  const char *nm = names[k] ? names[k] : "?";
+  char s1[256], s2[256];
+  if (k != 7 && k != 33) caret_hide();
+  switch (k) {
+    case 0: {                                                     /* Initialise */
+      uint32_t version = cpu.r[0];
+      str_at(cpu.r[2], s1, sizeof s1);
+      snprintf(task_name, sizeof task_name, "%s", s1);
+      char ml[512] = ""; int o = 0;
+      nmsgs = 0; all_msgs = version < 300;
+      if (version >= 300 && cpu.r[3]) {
+        if (!mem_rd32(cpu.r[3])) all_msgs = 1;
+        for (uint32_t a = cpu.r[3]; nmsgs < 64; a += 4) { uint32_t m = mem_rd32(a); if (!m) break; msgs[nmsgs++] = m; o += snprintf(ml + o, sizeof ml - (size_t)o, " &%X", m); }
+      } else all_msgs = 1;
+      wlog("Wimp_Initialise version %u, \"%s\", messages:%s", version, s1, all_msgs ? " all" : ml);
+      wimp_inited = 1;
+      wimp_start();
+      tasks_join();
+      task_handle = tasks_slot() == 0xF ? 0x00010001u : ((uint32_t)tasks_slot() << 24) | 0x10001u;
+      if (tasks_slot() != 0xF) next_ref = (uint32_t)tasks_slot() << 24 | 0x100;   /* references unique between tasks */
+      vars_set("Wimp$State", "desktop", 0);
+      ensure_pool();
+      if (tasks_slot() != 0xF) {                                    /* Message_TaskInitialise to everyone */
+        uint8_t m[256]; memset(m, 0, sizeof m);
+        uint32_t len = (uint32_t)strlen(task_name) + 1;
+        wrw(m, 0, (28 + len + 3) & ~3u); wrw(m, 4, task_handle); wrw(m, 8, next_ref++); wrw(m, 16, 0x400C2);
+        wrw(m, 20, 0); wrw(m, 24, app_end - APP_BASE); memcpy(m + 28, task_name, len);
+        tasks_broadcast(17, m, (int)((28 + len + 3) & ~3u));
+      }
+      cpu.r[0] = WIMP_VERSION; cpu.r[1] = task_handle;
+      return 0;
+    }
+    case 1: {                                                     /* CreateWindow */
+      int i = 0; while (i < nwins && wins[i].used) i++;
+      if (i == MAXWIN) return mkerr(0x286, "No room for another window");
+      if (i == nwins) nwins++;
+      Win *w = &wins[i]; memset(w, 0, sizeof *w); w->used = 1; w->handle = wimp_handle_of(i);
+      mem_read(w->def, cpu.r[1], 88);
+      w->nicons = rdw(w->def, 84); if (w->nicons > MAXICON) w->nicons = MAXICON;
+      for (int c = 0; c < w->nicons; c++) mem_read(w->icons[c], cpu.r[1] + 88 + 32u * (uint32_t)c, 32);
+      uint8_t title[32]; memset(title, 0, sizeof title); wrw(title, 16, (uint32_t)rdw(w->def, 56)); memcpy(title + 20, w->def + 72, 12);
+      icon_desc(title, s1, sizeof s1);
+      wlog("Wimp_CreateWindow &%X: title %s, visible %d,%d,%d,%d, extent %d,%d,%d,%d, flags &%08X, colours %u/%u, %d icons", w->handle, s1,
+           rdw(w->def, 0), rdw(w->def, 4), rdw(w->def, 8), rdw(w->def, 12), rdw(w->def, 40), rdw(w->def, 44), rdw(w->def, 48), rdw(w->def, 52),
+           (uint32_t)rdw(w->def, 28), w->def[34], w->def[35], w->nicons);
+      for (int c = 0; c < w->nicons; c++) { icon_desc(w->icons[c], s2, sizeof s2); wlog("  icon %d %d,%d,%d,%d flags &%08X %s", c, rdw(w->icons[c], 0), rdw(w->icons[c], 4), rdw(w->icons[c], 8), rdw(w->icons[c], 12), (uint32_t)rdw(w->icons[c], 16), s2); }
+      cpu.r[0] = w->handle;
+      return 0;
+    }
+    case 2: {                                                     /* CreateIcon */
+      uint32_t h = mem_rd32(cpu.r[1]);
+      uint8_t ic[32]; mem_read(ic, cpu.r[1] + 4, 32); icon_desc(ic, s1, sizeof s1);
+      if (h == 0xFFFFFFFFu || h == 0xFFFFFFFEu || (int32_t)h <= -3) {
+        int slot = 0; while (slot < nbaricons && rdw(baricons[slot], 0) != 0x7FFFFFFF) slot++;
+        if (slot == MAXBAR) return mkerr(0x287, "No room for another icon");
+        memcpy(baricons[slot], &h, 4); memcpy(baricons[slot] + 4, ic, 32);
+        if (slot == nbaricons) nbaricons++;
+        int handle = tasks_slot() == 0xF ? slot : tasks_slot() * MAXBAR + slot;
+        wlog("Wimp_CreateIcon on the icon bar (%s, priority &%X): %d,%d,%d,%d flags &%08X %s -> %d", (int32_t)h == -1 ? "right" : (int32_t)h == -2 ? "left" : "by priority",
+             cpu.r[0], rdw(ic, 0), rdw(ic, 4), rdw(ic, 8), rdw(ic, 12), (uint32_t)rdw(ic, 16), s1, handle);
+        if (be->iconbar) be->iconbar(slot, 0);
+        tasks_publish();
+        cpu.r[0] = (uint32_t)handle;
+        return 0;
+      }
+      int i = wimp_by_handle(h); if (i < 0) return bad_window(h);
+      /* The first deleted icon's slot is used again, as the Wimp does (a program sizes its blocks by the count). */
+      int slot = 0; while (slot < wins[i].nicons && !((uint32_t)rdw(wins[i].icons[slot], 16) & 0x800000)) slot++;
+      if (slot == MAXICON) return mkerr(0x287, "No room for another icon");
+      memcpy(wins[i].icons[slot], ic, 32);
+      if (slot == wins[i].nicons) wins[i].nicons++;
+      invalidate_icon(i, slot);
+      wlog("Wimp_CreateIcon in &%X: %d,%d,%d,%d flags &%08X %s -> %d", h, rdw(ic, 0), rdw(ic, 4), rdw(ic, 8), rdw(ic, 12), (uint32_t)rdw(ic, 16), s1, slot);
+      cpu.r[0] = (uint32_t)slot;
+      return 0;
+    }
+    case 3: case 6: {                                             /* DeleteWindow, CloseWindow */
+      uint32_t h = mem_rd32(cpu.r[1]); int i = wimp_by_handle(h); if (i < 0) return bad_window(h);
+      wlog("Wimp_%s &%X", nm, h);
+      Box o = wimp_outline(i);
+      int was = wins[i].open;
+      wins[i].open = 0; wins[i].ninval = 0;
+      stack_remove(i);
+      if (was && be->closed) be->closed(i);
+      if (was && be->shared_screen) wimp_expose(o);
+      if (rwin == i) rwin = -1;
+      if (k == 3) wins[i].used = 0;
+      if (caret_win == i) caret_win = -1;
+      if (menu_win == i) menu_win = -1;
+      tasks_publish();
+      return 0;
+    }
+    case 4: {                                                     /* DeleteIcon */
+      uint32_t h = mem_rd32(cpu.r[1]), ic = mem_rd32(cpu.r[1] + 4);
+      wlog("Wimp_DeleteIcon &%X %d", h, ic);
+      if ((int32_t)h == -1 || (int32_t)h == -2) {
+        int slot = tasks_slot() == 0xF ? (int)ic : (int)ic - tasks_slot() * MAXBAR;
+        if (slot >= 0 && slot < nbaricons) { wrw(baricons[slot], 0, 0x7FFFFFFF); if (be->iconbar) be->iconbar(slot, 2); }
+        return 0;
+      }
+      int i = wimp_by_handle(h);
+      if (i >= 0 && ic < (uint32_t)wins[i].nicons) {
+        invalidate_icon(i, (int)ic);
+        wrw(wins[i].icons[ic], 16, (uint32_t)rdw(wins[i].icons[ic], 16) | 0x800000);
+        if ((int)ic == wins[i].nicons - 1) wins[i].nicons--;
+      }
+      return 0;
+    }
+    case 5: {                                                     /* OpenWindow */
+      uint32_t h = mem_rd32(cpu.r[1]); int i = wimp_by_handle(h); if (i < 0) return bad_window(h);
+      uint8_t nb[28]; mem_read(nb, cpu.r[1] + 4, 28);
+      wlog("Wimp_OpenWindow &%X at %d,%d,%d,%d scroll %d,%d behind %d%s", h, rdw(nb, 0), rdw(nb, 4), rdw(nb, 8), rdw(nb, 12), rdw(nb, 16), rdw(nb, 20), rdw(nb, 24), wins[i].open ? "" : " (opening)");
+      open_window(i, nb);
+      wins[i].held = 0;
+      return 0;
+    }
+    case 7: case 33: return poll(k == 33);                        /* Poll, PollIdle */
+    case 8: {                                                     /* RedrawWindow */
+      uint32_t h = mem_rd32(cpu.r[1]); int i = wimp_by_handle(h); if (i < 0) return bad_window(h);
+      wlog("Wimp_RedrawWindow &%X", h);
+      redraw_begin(i, wins[i].inval, wins[i].ninval, 1); wins[i].ninval = 0;
+      cpu.r[0] = (uint32_t)redraw_next(cpu.r[1]);
+      return 0;
+    }
+    case 9: {                                                     /* UpdateWindow */
+      uint32_t h = mem_rd32(cpu.r[1]); int i = wimp_by_handle(h); if (i < 0) return bad_window(h);
+      int32_t x0 = (int32_t)mem_rd32(cpu.r[1] + 4), y0 = (int32_t)mem_rd32(cpu.r[1] + 8), x1 = (int32_t)mem_rd32(cpu.r[1] + 12), y1 = (int32_t)mem_rd32(cpu.r[1] + 16);
+      wlog("Wimp_UpdateWindow &%X work area %d,%d,%d,%d", h, x0, y0, x1, y1);
+      Box b = { x0 + win_wx(&wins[i]), y0 + win_wy(&wins[i]), x1 + win_wx(&wins[i]), y1 + win_wy(&wins[i]) };
+      redraw_begin(i, &b, 1, 0);
+      cpu.r[0] = (uint32_t)redraw_next(cpu.r[1]);
+      return 0;
+    }
+    case 10: {                                                    /* GetRectangle: one rectangle a redraw */
+      uint32_t h = mem_rd32(cpu.r[1]); int i = wimp_by_handle(h); if (i < 0) return bad_window(h);
+      cpu.r[0] = (uint32_t)redraw_next(cpu.r[1]);
+      wlog("Wimp_GetRectangle &%X -> %s", h, cpu.r[0] ? "more" : "done");
+      return 0;
+    }
+    case 11: {                                                    /* GetWindowState */
+      uint32_t h = mem_rd32(cpu.r[1]); int i = wimp_by_handle(h); if (i < 0) return bad_window(h);
+      state_block(i, cpu.r[1]);
+      wlog("Wimp_GetWindowState &%X", h);
+      return 0;
+    }
+    case 12: {                                                    /* GetWindowInfo (bit 0 of R1: without the icons) */
+      uint32_t b = cpu.r[1] & ~1u; uint32_t h = mem_rd32(b); int i = wimp_by_handle(h); if (i < 0) return bad_window(h);
+      mem_write(b + 4, wins[i].def, 88);
+      if (!(cpu.r[1] & 1)) for (int c = 0; c < wins[i].nicons; c++) mem_write(b + 92 + 32u * (uint32_t)c, wins[i].icons[c], 32);
+      mem_wr32(b + 88, (uint32_t)wins[i].nicons);
+      wlog("Wimp_GetWindowInfo &%X%s", h, cpu.r[1] & 1 ? " (header only)" : "");
+      return 0;
+    }
+    case 13: {                                                    /* SetIconState */
+      uint32_t h = mem_rd32(cpu.r[1]), ic = mem_rd32(cpu.r[1] + 4), eor = mem_rd32(cpu.r[1] + 8), clr = mem_rd32(cpu.r[1] + 12);
+      wlog("Wimp_SetIconState &%X %d eor &%X clear &%X", h, ic, eor, clr);
+      if ((int32_t)h == -1 || (int32_t)h == -2) {
+        int slot = tasks_slot() == 0xF ? (int)ic : (int)ic - tasks_slot() * MAXBAR;
+        if (slot >= 0 && slot < nbaricons) { wrw(baricons[slot] + 4, 16, (((uint32_t)rdw(baricons[slot] + 4, 16)) & ~clr) ^ eor); if (be->iconbar) be->iconbar(slot, 1); }
+        return 0;
+      }
+      int i = wimp_by_handle(h);
+      if (i < 0) return bad_window(h);
+      if (ic < (uint32_t)wins[i].nicons) {
+        uint8_t *x = wins[i].icons[ic]; wrw(x, 16, (((uint32_t)rdw(x, 16)) & ~clr) ^ eor);
+        invalidate_icon(i, (int)ic);
+      }
+      return 0;
+    }
+    case 14: {                                                    /* GetIconState */
+      uint32_t h = mem_rd32(cpu.r[1]), ic = mem_rd32(cpu.r[1] + 4);
+      int i = wimp_by_handle(h);
+      int slot = tasks_slot() == 0xF ? (int)ic : (int)ic - tasks_slot() * MAXBAR;
+      if (i >= 0 && ic < (uint32_t)wins[i].nicons) mem_write(cpu.r[1] + 8, wins[i].icons[ic], 32);
+      else if (((int32_t)h == -1 || (int32_t)h == -2) && slot >= 0 && slot < nbaricons) mem_write(cpu.r[1] + 8, baricons[slot] + 4, 32);
+      else return bad_window(h);
+      wlog("Wimp_GetIconState &%X %d", h, ic);
+      return 0;
+    }
+    case 15: {                                                    /* GetPointerInfo */
+      uint32_t b = cpu.r[1];
+      PointerInfo p = { 640, 512, 0, 0xFFFFFFFFu, -1 };
+      if (be->pointer) be->pointer(&p);
+      mem_wr32(b, (uint32_t)p.x); mem_wr32(b + 4, (uint32_t)p.y); mem_wr32(b + 8, (uint32_t)p.buttons); mem_wr32(b + 12, p.window); mem_wr32(b + 16, (uint32_t)p.icon);
+      wlog("Wimp_GetPointerInfo -> %d,%d, buttons %d, window &%X, icon %d", p.x, p.y, p.buttons, p.window, p.icon);
+      return 0;
+    }
+    case 16: {                                                    /* DragBox */
+      if ((int32_t)cpu.r[1] <= 0) { wlog("Wimp_DragBox cancel"); if (be->drag) be->drag(-1, 0, 0); return 0; }
+      uint32_t b = cpu.r[1];
+      int type = (int)mem_rd32(b + 4);
+      Box box = { (int32_t)mem_rd32(b + 8), (int32_t)mem_rd32(b + 12), (int32_t)mem_rd32(b + 16), (int32_t)mem_rd32(b + 20) };
+      Box bounds = { (int32_t)mem_rd32(b + 24), (int32_t)mem_rd32(b + 28), (int32_t)mem_rd32(b + 32), (int32_t)mem_rd32(b + 36) };
+      wlog("Wimp_DragBox type %d window &%X box %d,%d,%d,%d", type, mem_rd32(b), box.x0, box.y0, box.x1, box.y1);
+      if (be->drag) be->drag(type, &box, &bounds);
+      return 0;
+    }
+    case 17: {                                                    /* ForceRedraw */
+      uint32_t h = cpu.r[0];
+      wlog("Wimp_ForceRedraw &%X %d,%d,%d,%d", h, (int32_t)cpu.r[1], (int32_t)cpu.r[2], (int32_t)cpu.r[3], (int32_t)cpu.r[4]);
+      int i = wimp_by_handle(h);
+      if (i >= 0 && cpu.r[2] == 0x4B534154u) { if (be->retitle) be->retitle(i); return 0; }   /* "TASK": furniture (RISC OS 4) */
+      if (i >= 0) wimp_invalidate(i, (Box){ (int32_t)cpu.r[1] + win_wx(&wins[i]), (int32_t)cpu.r[2] + win_wy(&wins[i]), (int32_t)cpu.r[3] + win_wx(&wins[i]), (int32_t)cpu.r[4] + win_wy(&wins[i]) });
+      else if (h == 0xFFFFFFFFu) {
+        Box b = { (int32_t)cpu.r[1], (int32_t)cpu.r[2], (int32_t)cpu.r[3], (int32_t)cpu.r[4] };
+        /* Over a title bar: the title is read again from the window's block. */
+        for (int j = 0; j < nstack; j++) {
+          Box o = wimp_outline(stack[j]), v = win_visible(&wins[stack[j]]);
+          Box t = box_and(b, (Box){ o.x0, v.y1, o.x1, o.y1 });
+          if (!box_empty(&t) && be->retitle) be->retitle(stack[j]);
+        }
+        wimp_expose(b);
+      }
+      return 0;
+    }
+    case 18: {                                                    /* SetCaretPosition */
+      int i = wimp_by_handle(cpu.r[0]);
+      wlog("Wimp_SetCaretPosition &%X icon %d at %d,%d height &%X index %d", cpu.r[0], (int32_t)cpu.r[1], (int32_t)cpu.r[2], (int32_t)cpu.r[3], cpu.r[4], (int32_t)cpu.r[5]);
+      caret_to(i, (int32_t)cpu.r[1], (int32_t)cpu.r[2], (int32_t)cpu.r[3], (int32_t)cpu.r[4], (int32_t)cpu.r[5], 1);
+      return 0;
+    }
+    case 19: {                                                    /* GetCaretPosition */
+      uint32_t b = cpu.r[1];
+      mem_wr32(b, caret_win >= 0 ? wins[caret_win].handle : 0xFFFFFFFFu); mem_wr32(b + 4, (uint32_t)caret_icon);
+      mem_wr32(b + 8, (uint32_t)caret_x); mem_wr32(b + 12, (uint32_t)caret_y); mem_wr32(b + 16, (uint32_t)caret_h); mem_wr32(b + 20, (uint32_t)caret_index);
+      wlog("Wimp_GetCaretPosition");
+      return 0;
+    }
+    case 20: case 40: {                                           /* CreateMenu, CreateSubMenu */
+      /* A new menu tree, or none, closes the dialogue boxes the last one opened (the Wimp's transient windows). */
+      if (cpu.r[1] == 0xFFFFFFFFu) { wlog("Wimp_%s close", nm); wimp_close_menus(); return 0; }
+      wlog("Wimp_%s &%X at %d,%d:", nm, cpu.r[1], (int32_t)cpu.r[2], (int32_t)cpu.r[3]);
+      log_menu(cpu.r[1], 0);
+      int i = wimp_by_handle(cpu.r[1]);
+      if (k == 20 && (i < 0 || cpu.r[1] != menu_tree)) {
+        if (menu_win >= 0 && menu_win != i) wimp_close_menus_window_only();
+      }
+      if (i >= 0) {                                               /* a window as a menu: opened with its top left there */
+        wimp_open_menu_window(i, (int32_t)cpu.r[2], (int32_t)cpu.r[3]);
+        if (k == 20) { if (menu_tree && be->menu) be->menu(0, 0, 0); menu_tree = 0; }
+        return 0;
+      }
+      if (k == 20) {
+        if (cpu.r[1] >= 0x8000 && !(cpu.r[1] & 3)) { menu_tree = cpu.r[1]; if (be->menu) be->menu(menu_tree, (int32_t)cpu.r[2], (int32_t)cpu.r[3]); }
+      } else if (be->submenu) be->submenu(cpu.r[1], (int32_t)cpu.r[2], (int32_t)cpu.r[3]);
+      return 0;
+    }
+    case 21: {                                                    /* DecodeMenu: the entries' texts, joined by "." */
+      uint32_t m = cpu.r[1], sel = cpu.r[2], out = cpu.r[3];
+      char res[256]; int o = 0;
+      for (int d = 0; d < 16 && m >= 0x8000 && !(m & 3); d++) {
+        int32_t ix = (int32_t)mem_rd32(sel + 4u * (uint32_t)d); if (ix < 0) break;
+        uint32_t e = m + 28 + 24u * (uint32_t)ix;
+        uint8_t ic[32]; memset(ic, 0, sizeof ic); wrw(ic, 16, mem_rd32(e + 8)); mem_read(ic + 20, e + 12, 12);
+        char t[160]; icon_desc(ic, t, sizeof t);
+        char *q = t; if (*q == '"') { q++; char *z = strchr(q, '"'); if (z) *z = 0; }
+        o += snprintf(res + o, sizeof res - (size_t)o, "%s%s", o ? "." : "", q);
+        m = mem_rd32(e + 4);
+      }
+      mem_write(out, res, (uint32_t)strlen(res) + 1);
+      wlog("Wimp_DecodeMenu -> \"%s\"", res);
+      return 0;
+    }
+    case 22: {                                                    /* WhichIcon: the icons whose flags match */
+      int i = wimp_by_handle(cpu.r[0]); if (i < 0) return bad_window(cpu.r[0]);
+      uint32_t out = cpu.r[1], mask = cpu.r[2], want = cpu.r[3];
+      for (int c = 0; c < wins[i].nicons; c++) if ((((uint32_t)rdw(wins[i].icons[c], 16)) & mask) == (want & mask)) { mem_wr32(out, (uint32_t)c); out += 4; }
+      mem_wr32(out, 0xFFFFFFFFu);
+      wlog("Wimp_WhichIcon &%X mask &%X", cpu.r[0], mask);
+      return 0;
+    }
+    case 23: {                                                    /* SetExtent */
+      int i = wimp_by_handle(cpu.r[0]); if (i < 0) return bad_window(cpu.r[0]);
+      mem_read(wins[i].def + 40, cpu.r[1], 16);
+      wlog("Wimp_SetExtent &%X %d,%d,%d,%d", cpu.r[0], rdw(wins[i].def, 40), rdw(wins[i].def, 44), rdw(wins[i].def, 48), rdw(wins[i].def, 52));
+      if (wins[i].open && be->opened) be->opened(i, 0);
+      return 0;
+    }
+    case 24: wlog("Wimp_SetPointerShape %u", cpu.r[0]); return 0;
+    case 25: return open_template(cpu.r[1]);
+    case 26: wlog("Wimp_CloseTemplate"); free(tfile); tfile = 0; return 0;
+    case 27: return load_template();
+    case 28: wlog("Wimp_ProcessKey &%X (no other task takes it)", cpu.r[0]); return 0;
+    case 29: {
+      wlog("Wimp_CloseDown");
+      if (tasks_slot() != 0xF) {
+        uint8_t m[24]; memset(m, 0, sizeof m); wrw(m, 0, 20); wrw(m, 4, task_handle); wrw(m, 8, next_ref++); wrw(m, 16, 0x400C3);
+        tasks_broadcast(17, m, 20);
+      }
+      tasks_leave();
+      wimp_inited = 0; vars_set("Wimp$State", "commands", 0);
+      return 0;
+    }
+    case 30: {
+      str_at(cpu.r[0], s1, sizeof s1);
+      uint32_t t = tasks_start(s1);
+      wlog("Wimp_StartTask \"%s\"%s", s1, t ? "" : " (not started)");
+      cpu.r[0] = 0;
+      return 0;
+    }
+    case 31: {                                                    /* ReportError */
+      char t[256] = ""; if (cpu.r[2]) str_at(cpu.r[2], t, sizeof t);
+      uint32_t flags = cpu.r[1];
+      if (be->report) { cpu.r[1] = be->report(cpu.r[0], flags, t, flags & 0x100 ? cpu.r[5] : 0); wlog("Wimp_ReportError &%X \"%s\" flags &%X from \"%s\" -> %u", mem_rd32(cpu.r[0]), errmsg(cpu.r[0]), flags, t, cpu.r[1]); return 0; }
+      wlog("Wimp_ReportError &%X \"%s\" flags &%X from \"%s\" -> OK", mem_rd32(cpu.r[0]), errmsg(cpu.r[0]), flags, t);
+      fprintf(stderr, "%s: %s\n", *t ? t : "Error", errmsg(cpu.r[0]));
+      cpu.r[1] = 1;
+      return 0;
+    }
+    case 32: {                                                    /* GetWindowOutline */
+      uint32_t h = mem_rd32(cpu.r[1]); int i = wimp_by_handle(h); if (i < 0) return bad_window(h);
+      Box o = wimp_outline(i);
+      mem_wr32(cpu.r[1] + 4, (uint32_t)o.x0); mem_wr32(cpu.r[1] + 8, (uint32_t)o.y0);
+      mem_wr32(cpu.r[1] + 12, (uint32_t)o.x1); mem_wr32(cpu.r[1] + 16, (uint32_t)o.y1);
+      wlog("Wimp_GetWindowOutline &%X", h);
+      return 0;
+    }
+    case 34: {                                                    /* PlotIcon: inside a redraw, at the work area's origin */
+      uint8_t ic[32]; mem_read(ic, cpu.r[1], 32); icon_desc(ic, s1, sizeof s1);
+      wlog("Wimp_PlotIcon %s", s1);
+      if (rwin >= 0 && rhave) { clip = rcur; draw_icon(&wins[rwin], -1, ic, win_wx(&wins[rwin]), win_wy(&wins[rwin])); }
+      return 0;
+    }
+    case 35: wlog("Wimp_SetMode %d (the mode stays)", (int32_t)cpu.r[0]); return 0;
+    case 36: wlog("Wimp_SetPalette (ignored)"); return 0;
+    case 37: for (int c = 0; c < 16; c++) mem_wr32(cpu.r[1] + 4u * (uint32_t)c, wimp_palette[c] | (uint32_t)c);
+      mem_wr32(cpu.r[1] + 64, 0); mem_wr32(cpu.r[1] + 68, 0x00FFFF00); mem_wr32(cpu.r[1] + 72, 0); mem_wr32(cpu.r[1] + 76, 0x0000FF00);
+      wlog("Wimp_ReadPalette"); return 0;
+    case 38: wlog("Wimp_SetColour %u", cpu.r[0]); ensure_screen(); return set_wimp_colour(cpu.r[0]);
+    case 39: return send_message();
+    case 41: {                                                    /* SpriteOp: on the pool */
+      ensure_pool();
+      str_at(cpu.r[2], s1, sizeof s1);
+      uint32_t op = cpu.r[0] & 0xFF;
+      uint32_t r1 = cpu.r[1];
+      cpu.r[0] = 0x100 | op; cpu.r[1] = pool;
+      err_t e = swi_call(0x2E);
+      if (e && rompool) { cpu.r[0] = 0x100 | op; cpu.r[1] = rompool; e = swi_call(0x2E); }
+      cpu.r[1] = r1;
+      if (op == 40 && !e) wlog("Wimp_SpriteOp 40 \"%s\" -> %u x %u, mode &%X", s1, cpu.r[3], cpu.r[4], cpu.r[6]);
+      else wlog("Wimp_SpriteOp %u \"%s\"%s", op, s1, e ? " -> not found" : "");
+      return e;
+    }
+    case 42: ensure_pool(); cpu.r[0] = rompool; cpu.r[1] = pool; wlog("Wimp_BaseOfSprites"); return 0;
+    case 43: {                                                    /* BlockCopy: work area box R1-R4 to R5, R6 */
+      int i = wimp_by_handle(cpu.r[0]); if (i < 0) return bad_window(cpu.r[0]);
+      Win *w = &wins[i];
+      int32_t dx = (int32_t)cpu.r[5] - (int32_t)cpu.r[1], dy = (int32_t)cpu.r[6] - (int32_t)cpu.r[2];
+      Box src = { (int32_t)cpu.r[1] + win_wx(w), (int32_t)cpu.r[2] + win_wy(w), (int32_t)cpu.r[3] + win_wx(w), (int32_t)cpu.r[4] + win_wy(w) };
+      Box dst = { src.x0 + dx, src.y0 + dy, src.x1 + dx, src.y1 + dy };
+      wlog("Wimp_BlockCopy &%X %d,%d,%d,%d by %d,%d", cpu.r[0], src.x0, src.y0, src.x1, src.y1, dx, dy);
+      if (!w->open) return 0;
+      Box vis = win_visible(w);
+      Box s = box_and(src, vis), d = box_and(dst, vis);
+      Box sp[4], dp[4]; int ns = visible_pieces(i, &s, 1, sp, 4), nd = visible_pieces(i, &d, 1, dp, 4);
+      Box moved = box_and((Box){ s.x0 + dx, s.y0 + dy, s.x1 + dx, s.y1 + dy }, d);
+      if (!box_empty(&s) && ns == 1 && nd == 1 && !memcmp(&sp[0], &s, sizeof s) && !memcmp(&dp[0], &d, sizeof d) && !box_empty(&moved)) {
+        ensure_screen();
+        if (be->fetch) be->fetch(i);
+        draw_copy((Box){ moved.x0 - dx, moved.y0 - dy, moved.x1 - dx, moved.y1 - dy }, dx, dy);
+        if (be->present) be->present(i, &moved);
+        Box rest[4]; int nr = box_minus(d, moved, rest);
+        for (int j = 0; j < nr; j++) wimp_invalidate(i, rest[j]);
+        /* What was waiting to be redrawn in the source moves with it. */
+        int n0 = w->ninval;
+        for (int j = 0; j < n0; j++) { Box x = box_and(w->inval[j], s); if (!box_empty(&x)) wimp_invalidate(i, (Box){ x.x0 + dx, x.y0 + dy, x.x1 + dx, x.y1 + dy }); }
+      } else wimp_invalidate(i, d);
+      return 0;
+    }
+    case 44: {                                                    /* SlotSize */
+      wlog("Wimp_SlotSize current %d next %d", (int32_t)cpu.r[0], (int32_t)cpu.r[1]);
+      if ((int32_t)cpu.r[0] >= 0) set_app_end(APP_BASE + cpu.r[0]);
+      cpu.r[0] = app_end - APP_BASE; cpu.r[1] = 640 * 1024; cpu.r[2] = 16u << 20;
+      return 0;
+    }
+    case 45: wlog("Wimp_ReadPixTrans"); return wimp_read_pix_trans();
+    case 46: wlog("Wimp_ClaimFreeMemory (refused)"); cpu.r[1] = 0; cpu.r[2] = 0; return 0;
+    case 47: wlog("Wimp_CommandWindow %d", (int32_t)cpu.r[0]); return 0;
+    case 48: {
+      wlog("Wimp_TextColour %u", cpu.r[0]);
+      uint32_t r[16]; memcpy(r, cpu.r, sizeof r);
+      cpu.r[0] = wimp_palette[r[0] & 15]; cpu.r[3] = (r[0] & 128) ? 0x80 : 0; cpu.r[4] = 0;
+      err_t e = swi_call(0x40761);                                /* ColourTrans_SetTextColour */
+      memcpy(cpu.r, r, sizeof r);
+      return e;
+    }
+    case 49: {                                                    /* TransferBlock: R0 from task, R1 buffer, R2 to task, R3 buffer, R4 length */
+      uint32_t from = cpu.r[0], src = cpu.r[1], to = cpu.r[2], dst = cpu.r[3], len = cpu.r[4];
+      wlog("Wimp_TransferBlock &%X &%X -> &%X &%X, %u bytes", from, src, to, dst, len);
+      if (from != task_handle) return mkerr(0x288, "Wimp_TransferBlock: only from this task's memory");
+      if (len > 16u << 20) return mkerr(0x288, "Wimp_TransferBlock: too long");
+      uint8_t *data = malloc(len ? len : 1);
+      if (!mem_read(data, src, len)) { free(data); return mkerr(0x288, "Wimp_TransferBlock: bad address"); }
+      err_t e = 0;
+      if (to == task_handle) mem_write(dst, data, len);
+      else if (to == WIMP_BACKEND_TASK && be->transfer) { if (be->transfer(dst, data, len)) e = mkerr(0x288, "Wimp_TransferBlock: refused"); }
+      else if (tasks_transfer(to, dst, data, len)) e = mkerr(0x288, "Wimp_TransferBlock: no such task");
+      free(data);
+      return e;
+    }
+    case 50: {                                                    /* ReadSysInfo */
+      uint32_t r = cpu.r[0];
+      switch (r) {
+        case 0: cpu.r[0] = wimp_inited ? 1 : 0; break;
+        case 1: cpu.r[0] = 28; break;
+        case 2: cpu.r[0] = 0; break;
+        case 3: cpu.r[0] = wimp_inited ? 1 : 0; break;
+        case 5: cpu.r[0] = wimp_inited ? task_handle : 0; cpu.r[1] = WIMP_VERSION; break;
+        case 6: cpu.r[0] = 0; break;
+        case 7: cpu.r[0] = WIMP_VERSION; break;
+        case 8: cpu.r[0] = 0; cpu.r[1] = 0; break;                /* the desktop font: the system font */
+        case 9: cpu.r[0] = 0; cpu.r[1] = 0; break;                /* no tool sprites */
+        case 16: cpu.r[0] = 0; break;
+        default: cpu.r[0] = 0; break;
+      }
+      wlog("Wimp_ReadSysInfo %u -> %u", r, cpu.r[0]);
+      return 0;
+    }
+    case 51: {                                                    /* SetFontColours */
+      wlog("Wimp_SetFontColours %u on %u", cpu.r[2], cpu.r[1]);
+      uint32_t r[16]; memcpy(r, cpu.r, sizeof r);
+      cpu.r[0] = 0; cpu.r[1] = wimp_palette[r[1] & 15]; cpu.r[2] = wimp_palette[r[2] & 15]; cpu.r[3] = 14;
+      err_t e = swi_call(0x4074F);                                /* ColourTrans_SetFontColours */
+      memcpy(cpu.r, r, sizeof r);
+      return e;
+    }
+    case 52: wlog("Wimp_GetMenuState"); mem_wr32(cpu.r[1], 0xFFFFFFFFu); return 0;
+    case 53: {                                                    /* RegisterFilter */
+      uint32_t type = cpu.r[0] & 7;
+      wlog("Wimp_RegisterFilter type %u code &%X r12 &%X", type, cpu.r[1], cpu.r[2]);
+      for (int f = 0; f < nfilters[type]; f++) if (filters[type][f].r12 == cpu.r[2]) { filters[type][f] = filters[type][--nfilters[type]]; break; }
+      if (cpu.r[1] && nfilters[type] < 8) { filters[type][nfilters[type]].code = cpu.r[1]; filters[type][nfilters[type]].r12 = cpu.r[2]; nfilters[type]++; }
+      return 0;
+    }
+    case 54: case 55: {                                           /* AddMessages, RemoveMessages */
+      char ml[256] = ""; int o = 0;
+      for (uint32_t a = cpu.r[0]; a; a += 4) {
+        uint32_t m = mem_rd32(a); if (!m) break;
+        o += snprintf(ml + o, sizeof ml - (size_t)o, " &%X", m);
+        if (k == 54 && nmsgs < 64) msgs[nmsgs++] = m;
+        if (k == 55) for (int j = 0; j < nmsgs; j++) if (msgs[j] == m) msgs[j] = msgs[--nmsgs];
+      }
+      wlog("Wimp_%s%s", nm, ml);
+      return 0;
+    }
+    case 57: {                                                    /* TextOp */
+      uint32_t r = cpu.r[0] & 0xFF;
+      if (r == 1) {                                               /* the width of a string in the desktop font (the system font) */
+        char t[256]; mem_str(t, sizeof t, cpu.r[1], 0); int l = (int)strlen(t);
+        if ((int32_t)cpu.r[2] > 0 && l > (int)cpu.r[2]) l = (int)cpu.r[2];
+        cpu.r[0] = (uint32_t)(l * 16);
+        wlog("Wimp_TextOp 1 \"%s\" -> %u", t, cpu.r[0]);
+        return 0;
+      }
+      if (r == 2) {                                               /* paint: the system font at R4, R5 (the baseline) */
+        char t[256]; mem_str(t, sizeof t, cpu.r[1], 0);
+        wlog("Wimp_TextOp 2 \"%s\" at %d,%d", t, (int32_t)cpu.r[4], (int32_t)cpu.r[5]);
+        int32_t g0, g1, g2, g3; vdu_gwindow(&g0, &g1, &g2, &g3);
+        ensure_screen();
+        clip = (Box){ g0 << cur_mode.xeig, g1 << cur_mode.yeig, (g2 + 1) << cur_mode.xeig, (g3 + 1) << cur_mode.yeig };
+        draw_text((int32_t)cpu.r[4], (int32_t)cpu.r[5] - 8, t, (int)strlen(t), wimp_palette[7]);
+        return 0;
+      }
+      wlog("Wimp_TextOp %u", r);
+      return 0;
+    }
+    case 59: {                                                    /* Extend */
+      if (cpu.r[0] == 11) {                                       /* the furniture's sizes: left, bottom, right, top */
+        int i = wimp_by_handle(mem_rd32(cpu.r[1]));
+        Box o = i >= 0 ? wimp_outline(i) : (Box){ -2, -42, 42, 42 }, v = i >= 0 ? win_visible(&wins[i]) : (Box){ 0, 0, 0, 0 };
+        mem_wr32(cpu.r[1] + 4, (uint32_t)(v.x0 - o.x0)); mem_wr32(cpu.r[1] + 8, (uint32_t)(v.y0 - o.y0));
+        mem_wr32(cpu.r[1] + 12, (uint32_t)(o.x1 - v.x1)); mem_wr32(cpu.r[1] + 16, (uint32_t)(o.y1 - v.y1));
+        wlog("Wimp_Extend 11 &%X -> %d,%d,%d,%d", mem_rd32(cpu.r[1]), v.x0 - o.x0, v.y0 - o.y0, o.x1 - v.x1, o.y1 - v.y1);
+        return 0;
+      }
+      wlog("Wimp_Extend r0=&%X r1=&%X r2=&%X r3=&%X (not answered)", cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]);
+      return 0;
+    }
+    case 60: wlog("Wimp_ResizeIcon &%X %d", cpu.r[0], (int32_t)cpu.r[1]); return 0;
+    case 61: wlog("Wimp_AutoScroll &%X", cpu.r[0]); cpu.r[0] = 0; return 0;
+    default:
+      wlog("Wimp_%s r0=&%X r1=&%X r2=&%X r3=&%X (not answered)", nm, cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]);
+      return 0;
+  }
+}
+
+/* The Hourglass's SWIs: the pointer shows that the task is busy (the back end's busy pointer), On and Start nesting. */
+err_t swi_hourglass(uint32_t n) {
+  static int depth;
+  switch (n & 63) {
+    case 0: case 3: if (!depth++ && be->busy) be->busy(1); break;          /* On, Start */
+    case 1: if (depth > 0 && !--depth && be->busy) be->busy(0); break;     /* Off */
+    case 2: if (depth && be->busy) be->busy(0); depth = 0; break;          /* Smash */
+    default: break;                                                        /* Percentage, LEDs, Colours */
+  }
+  return 0;
+}
+
+/* TaskManager's SWIs (the TaskManager itself is OSSys's Tasks): the tasks the channel knows. */
+err_t swi_taskmanager(uint32_t n) {
+  wimp_setup();
+  switch (n & 63) {
+    case 0: {                                                     /* TaskNameFromHandle */
+      uint32_t hs[64]; char nm[64][32]; int c = tasks_list(hs, nm, 64);
+      for (int i = 0; i < c; i++) if (hs[i] == cpu.r[0]) { uint32_t a = KBUF_BASE + 0x5300; mem_write(a, nm[i], (uint32_t)strlen(nm[i]) + 1); cpu.r[0] = a; return 0; }
+      return mkerr(0x288, "Task not known");
+    }
+    case 1: {                                                     /* EnumerateTasks: R0 the index, R1 the buffer, R2 its size */
+      uint32_t hs[64]; char nm[64][32]; int c = tasks_list(hs, nm, 64);
+      int i = (int)cpu.r[0]; uint32_t b = cpu.r[1], left = cpu.r[2];
+      for (; i < c && left >= 16; i++, b += 16, left -= 16) {
+        uint32_t a = KBUF_BASE + 0x5400 + 32u * (uint32_t)(i & 31);
+        mem_write(a, nm[i], (uint32_t)strlen(nm[i]) + 1);
+        mem_wr32(b, hs[i]); mem_wr32(b + 4, a); mem_wr32(b + 8, 640 * 1024); mem_wr32(b + 12, 0);
+      }
+      cpu.r[0] = i < c ? (uint32_t)i : 0xFFFFFFFFu; cpu.r[1] = b; cpu.r[2] = left;
+      return 0;
+    }
+    case 2: wimp_message(17, 8, 0, 0, 0); return 0;               /* Shutdown: Message_PreQuit to us */
+    case 3: { char s[256]; mem_str(s, sizeof s, cpu.r[0], 0); cpu.r[0] = tasks_start(s); return 0; }
+    default: return mkerr(0x1E6, "TaskManager SWI &%X not known", n);
+  }
+}

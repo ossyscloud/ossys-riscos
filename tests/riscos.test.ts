@@ -1,0 +1,513 @@
+// The RISC OS personality (ports/riscos): the ARM interpreter's instruction tests, the 26-bit shim, RISC OS 5's
+// C modules (DrawFile, the Toolbox) and the ROM's !Edit under the recording Wimp, built and run natively, and RISC OS 5's BASIC, C programs on the SharedCLibrary, and the screen (plotting, sprites, outline
+// text) running as `riscos` on the whole stack in Node, the screen compared by the checksum of a *ScreenSave.
+// What needs the fetched modules (node components/ossys-riscos/ports/riscos/tools/fetch.ts) or the built program
+// (pnpm ports riscos) is skipped without them. Moved from the base's packages/riscos/test with the component.
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { beforeAll, describe, expect, it } from "vitest";
+import { bootStack, FsOpenFlags, matches, out, parseManifest, refusal, root, type Manifest, type Stack } from "@ossys/test-kit";
+
+const cache = new URL(".cache/riscos/", root);
+const program = new URL("bin/riscos", cache);
+const modules = new URL("System/Modules/", cache);
+const tools = new URL("Tools/", cache);
+const haveTools = existsSync(new URL("djpeg,ff8", tools));
+const haveGcc = spawnSync("gcc", ["--version"]).status === 0;
+const old = new URL("26bit/", tools);
+const have26 = existsSync(new URL("makegen,ff8", old));
+const bash = new URL("bin/bash", out);
+const haveBash = existsSync(bash);
+const sha256 = (b: Uint8Array): string => createHash("sha256").update(b).digest("hex");
+
+// Pictures drawn by BASIC and saved with *ScreenSave, with the checksums of the sprite files they make. Each was looked
+// at when it was made: shapes and text in MODE 12; a sprite with a mask drawn into it, plotted plain and scaled by
+// SpriteExtend; a line of Trinity painted by the FontManager.
+const PICTURES = {
+  plot: {
+    sum: "e9ee7afb2a921bbd3ac3671d529f87fd4f91ce9da82e39f4c88fd2c7c461eef6",
+    text: [
+      "MODE 12",
+      "GCOL 1:RECTANGLE FILL 100,100,400,300",
+      "GCOL 2:CIRCLE FILL 800,600,150",
+      "GCOL 3:LINE 0,0,1279,1023",
+      "GCOL 4:ELLIPSE 300,700,200,100",
+      "GCOL 5:MOVE 900,100:MOVE 1200,100:PLOT 85,1050,400",
+      "GCOL 6:FOR I%=0 TO 360 STEP 10:LINE 640,512,640+300*COS(RAD(I%)),512+300*SIN(RAD(I%)):NEXT",
+      'COLOUR 7:PRINT "PLOT"',
+      "*ScreenSave plot",
+    ],
+  },
+  sprite: {
+    sum: "b3a828d1238cc2833fbb923c727a316c93530dbde837898c8a9573216877615f",
+    text: [
+      "MODE 28",
+      "DIM area% 40000",
+      "!area%=40000:area%!4=0:area%!8=16:area%!12=16",
+      'SYS "OS_SpriteOp",256+15,area%,"ball",0,64,64,28',
+      'SYS "OS_SpriteOp",256+29,area%,"ball"',
+      'SYS "OS_SpriteOp",256+61,area%,"ball",0 TO r0%,r1%,r2%,r3%',
+      "GCOL 0:CLG:GCOL 1:CIRCLE FILL 63,63,50",
+      'SYS "OS_SpriteOp",256+60,area%,"ball",0',
+      "GCOL 128+20:CLG:GCOL 3:CIRCLE FILL 63,63,60:GCOL 15:CIRCLE FILL 40,80,16",
+      'SYS "OS_SpriteOp",r0%,r1%,r2%,r3%',
+      "GCOL 128+4:CLG",
+      'SYS "OS_SpriteOp",256+34,area%,"ball",100,100,8',
+      "DIM f% 16:f%!0=3:f%!4=2:f%!8=1:f%!12=1",
+      'SYS "OS_SpriteOp",256+52,area%,"ball",300,100,8,f%,0',
+      "*ScreenSave sprite",
+    ],
+  },
+  text: {
+    sum: "2eb3f8eb6fa7abfa876641159e67359f9b19eba79b69f3bddbe1f4295e7f0e23",
+    text: [
+      "MODE 28",
+      "GCOL 128+63 TINT 255:CLG",
+      'SYS "Font_FindFont",,"Trinity.Medium",24*16,24*16,0,0 TO f%',
+      'SYS "ColourTrans_SetFontColours",f%,&FFFFFF00,&00000000,14',
+      'SYS "Font_Paint",f%,"The quick brown fox",&10,40,300',
+      'SYS "Font_LoseFont",f%',
+      "*ScreenSave text",
+    ],
+  },
+};
+// SpriteExtend's test program spr37 (26-bit) on its sprite file: the palette made as RISC OS 5's SpriteExtend makes it.
+const SPR37_SUM = "ac2568579cebcc2bd80005f66c67ed2f2af055460fd2bb181324484372fd60d5";
+
+// (Moved from the base's packages/modules/test/launch.test.ts, which now reads a manifest of its own.)
+describe("its manifest", () => {
+  it("is read as the Personalities module reads it, recognises RISC OS's files by their type, and names its switch", () => {
+    const riscos = parseManifest(readFileSync(new URL("../ports/riscos/personality.json", import.meta.url), "utf8"), "riscos.json") as Manifest;
+    expect([riscos.name, riscos.kind, !!riscos.fixed]).toEqual(["riscos", "confined", false]);
+    const text = new TextEncoder().encode("PRINT 1\n");
+    expect(["prog,ffb", "!Run,FEB", "x,ff8"].map((n) => riscos.recognise!.some((r) => matches(r, n, text)))).toEqual([true, true, true]);
+    expect(["prog,fff", "prog", "ffb"].map((n) => riscos.recognise!.some((r) => matches(r, n, text)))).toEqual([false, false, false]);
+    expect(refusal(riscos)).toBe("RISC OS programs are turned off (Configure ▸ System ▸ Personalities)");
+  });
+});
+
+describe("the ARM interpreter", () => {
+  it.skipIf(!haveGcc)("passes its instruction tests (32-bit, 26-bit, FPA)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "armtest-"));
+    try {
+      const src = new URL("../ports/riscos/src/", import.meta.url);
+      const exe = join(dir, "armtest");
+      const cc = spawnSync("gcc", ["-O1", "-Wall", "-o", exe, new URL("armtest.c", import.meta.url).pathname, new URL("arm.c", src).pathname, new URL("fpa.c", src).pathname, "-lm"], { encoding: "utf8" });
+      expect(cc.stderr).toBe("");
+      const run = spawnSync(exe, [], { encoding: "utf8" });
+      expect(run.stdout).toMatch(/^all \d+ passed\n$/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
+const haveModules = existsSync(new URL("Index", modules));
+
+// riscos built for the machine the tests run on, once for the blocks that use it.
+let nativeExe = "";
+function native(): string {
+  if (nativeExe) return nativeExe;
+  const dir = mkdtempSync(join(tmpdir(), "riscos-"));
+  const src = new URL("../ports/riscos/src/", import.meta.url).pathname;
+  const files = readdirSync(src).filter((f) => f.endsWith(".c")).map((f) => join(src, f));
+  const cc = spawnSync("gcc", ["-O1", "-o", join(dir, "riscos"), ...files, "-lm"], { encoding: "utf8" });
+  if (cc.status !== 0) throw new Error(cc.stderr);
+  return (nativeExe = join(dir, "riscos"));
+}
+const runNative = (cwd: string, args: string[], env: Record<string, string> = {}) =>
+  spawnSync(native(), ["-modules", modules.pathname, "-root", cwd, ...args], { cwd, encoding: "utf8", env: { ...process.env, RISCOS_SCREEN_NOWAIT: "1", RISCOS_TASKS_DIR: "", ...env }, input: "" });
+
+describe.skipIf(!haveGcc || !haveModules || !have26)("26-bit C programs through the shim (built natively)", () => {
+  let dir = "";
+  const run = runNative;
+
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), "riscos26-"));
+    native();
+  }, 120_000);
+
+  it("runs makegen, which lists a project's sources into a Makefile and a via file", () => {
+    const root = join(dir, "mg");
+    for (const [d, names] of [["src/c", ["main", "util"]], ["src/s", ["asm"]]] as const) {
+      mkdirSync(join(root, d), { recursive: true });
+      for (const n of names) writeFileSync(join(root, d, n), "\n");
+    }
+    writeFileSync(join(root, "makegen,ff8"), readFileSync(new URL("makegen,ff8", old)));
+    const r = run(root, ["makegen", "-l", "link", "-m", "Makefile", "-s", "src", "-p", "demo", "-f", "via"]);
+    expect(r.stderr).toBe("");
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("Project name is 'demo'");
+    expect(r.stdout).toContain("Added member 'asm'");
+    expect(readFileSync(join(root, "via,fff"), "utf8").split("\n").filter(Boolean).sort()).toEqual(["o.asm", "o.main", "o.util"]);
+    expect(readFileSync(join(root, "Makefile,fff"), "utf8")).toMatch(/demo : makefile \$\{OBJS\}/);
+  }, 60_000);
+
+  it("runs SpriteExtend's spr37, whose palette call RISC OS 5's SpriteExtend serves as ARM code, as our own does", () => {
+    const sums: string[] = [];
+    for (const own of ["1", "0"]) {
+      const root = join(dir, `spr${own}`);
+      mkdirSync(root, { recursive: true });
+      writeFileSync(join(root, "spr37,ff8"), readFileSync(new URL("spr37,ff8", old)));
+      writeFileSync(join(root, "sprites,ff9"), readFileSync(new URL("Sprites3,ff9", old)));
+      const r = run(root, ["spr37"], { RISCOS_SPRITEEXTEND: own });
+      expect(r.stderr).toBe("");
+      sums.push(sha256(readFileSync(join(root, "sprites2,ff9"))));
+    }
+    expect(sums).toEqual([SPR37_SUM, SPR37_SUM]);
+  }, 60_000);
+});
+
+// A Draw file made here: a red triangle outlined in black, a blue shape of Bézier curves, a thick green line.
+function drawFile(): Uint8Array {
+  const O = 256; // Draw units an OS unit
+  const path = (fill: number, outline: number, width: number, els: number[][]): number[] => {
+    const xs = els.flatMap(([, ...p]) => p.filter((_, i) => i % 2 === 0)), ys = els.flatMap(([, ...p]) => p.filter((_, i) => i % 2 === 1));
+    const body = [fill, outline, width * O, 0, ...els.flatMap(([tag = 0, ...p]) => [tag, ...p.map((v) => v * O)]), 0];
+    return [2, 24 + body.length * 4, Math.min(...xs) * O, Math.min(...ys) * O, Math.max(...xs) * O, Math.max(...ys) * O, ...body];
+  };
+  const words = [
+    ...path(0x0000ff00, 0x00000000, 4, [[2, 200, 200], [8, 600, 200], [8, 400, 600], [5]]),
+    ...path(0xff000000, -1, 0, [[2, 700, 300], [6, 700, 500, 1100, 500, 1100, 300], [6, 1100, 100, 700, 100, 700, 300], [5]]),
+    ...path(-1, 0x00ff0000, 16, [[2, 150, 750], [8, 1150, 850]]),
+  ];
+  const b = Buffer.alloc(40 + words.length * 4);
+  b.write("Draw", 0, "latin1"); b.writeInt32LE(201, 4); b.write("OSSys test  ", 12, "latin1");
+  [150, 100, 1150, 850].forEach((v, i) => b.writeInt32LE(v * O, 24 + 4 * i));
+  words.forEach((w, i) => b.writeInt32LE(w | 0, 40 + 4 * i));
+  return b;
+}
+// The Draw file drawn by RISC OS 5's DrawFile (a C module, on the ROM's SharedCLibrary) in MODE 28, as looked at.
+const DRAWFILE_SUM = "6a2a2bda300275227f34f4c4b0360f2d9ddc4134bf9ca12e89db16e2d45f84e6";
+
+describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's edge (built natively)", () => {
+  let dir = "";
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), "riscos-r3-"));
+    native();
+  }, 120_000);
+
+  it("draws a Draw file with DrawFile_Render, and DrawFile_BBox answers", () => {
+    writeFileSync(join(dir, "pic,aff"), drawFile());
+    writeFileSync(join(dir, "dfpic,fff"), [
+      "MODE 28", "GCOL 128+63 TINT 255:CLG",
+      'SYS "OS_File",5,"pic" TO ,,,,len%', "DIM d% len%,b% 16", 'SYS "OS_File",16,"pic",d%,0',
+      'SYS "DrawFile_Render",0,d%,len%,0,0', 'SYS "DrawFile_BBox",0,d%,len%,0,b%',
+      "*ScreenSave dfscreen", 'PRINT b%!0;" ";b%!4;" ";b%!8;" ";b%!12', "",
+    ].join("\n"));
+    const r = runNative(dir, ["-quit", "dfpic"]);
+    expect(r.stderr).toBe("");
+    expect(r.stdout).toMatch(/ 38400 25600 294400 217600\n$/);
+    expect(sha256(readFileSync(join(dir, "dfscreen,ff9")))).toBe(DRAWFILE_SUM);
+  }, 60_000);
+
+  it("starts the Toolbox and its object modules, which answer for a window, a menu and an icon-bar icon", () => {
+    mkdirSync(join(dir, "tb"), { recursive: true });
+    writeFileSync(join(dir, "tb", "Messages"), "_TaskName:Toolbox test\n");
+    writeFileSync(join(dir, "tbox,fff"), readFileSync(new URL("tbox.bas", import.meta.url)));
+    const r = runNative(dir, ["-quit", "tbox"], { RISCOS_WIMP_LOG: join(dir, "tbox.log") });
+    expect(r.stderr).toBe("");
+    expect(r.stdout).toBe([
+      "Program renumbered", "Toolbox_Initialise: task &10001", "GetSysInfo 0: Toolbox test",
+      "Window object &400A3BC: Wimp handle &F00001", "Window_GetTitle: Hello", "Menu_GetEntryText 1: Pear", "Menu_GetTick 1: 1",
+      "Iconbar_GetIconHandle: 0", "Iconbar_GetMenu is the menu: -1", "done", "",
+    ].join("\n"));
+    expect(readFileSync(join(dir, "tbox.log"), "utf8")).toContain('Wimp_CreateIcon on the icon bar (right, priority &0): 0,0,68,68 flags &0000311A sprite "!edit" -> 0');
+  }, 60_000);
+
+  it.skipIf(!existsSync(new URL("!Edit,ffa", modules)))("runs the ROM's !Edit to its first Wimp_Poll and on, under the recording Wimp, and saves", () => {
+    const script = ["null", "iconbar 4", "click 200 200 4", 'text "Hello, RISC OS"', "key 13", 'text "Line two"',
+      "click 200 200 2", "menu 0", "key 0x183", 'settext 4 2 "$.EditOut"', "key 13", "quit", ""];
+    writeFileSync(join(dir, "edit.script"), script.join("\n"));
+    const log = join(dir, "edit.log");
+    const r = runNative(dir, ["Run", "Resources:$.Apps.!Edit"], { RISCOS_WIMP_LOG: log, RISCOS_WIMP_SCRIPT: join(dir, "edit.script") });
+    expect(r.status).toBe(0);
+    const lines = readFileSync(log, "utf8").split("\n");
+    // To the first poll: the calls, without their arguments (but the reason codes) and with repeats folded.
+    const calls = lines.slice(0, lines.findIndex((l) => l.startsWith("Wimp_Poll")) + 1).filter((l) => l.startsWith("Wimp_"))
+      .map((l) => /^Wimp_(ReadSysInfo|SpriteOp) \d+/.exec(l)?.[0] ?? l.split(" ")[0]).filter((c, i, a) => c !== a[i - 1]);
+    expect(calls).toEqual(["Wimp_ReadSysInfo 0", "Wimp_Initialise", "Wimp_SlotSize", "Wimp_OpenTemplate", "Wimp_LoadTemplate", "Wimp_CloseTemplate",
+      "Wimp_CreateWindow", "Wimp_ReadSysInfo 7", "Wimp_SpriteOp 40", "Wimp_CreateIcon", "Wimp_Poll"]);
+    expect(lines.filter((l) => /^Wimp_LoadTemplate "\*" from Edit:Templates/.test(l))).toHaveLength(14);
+    expect(lines).toContain('Wimp_CreateIcon on the icon bar (right, priority &D): 0,0,68,68 flags &0000310A sprite "!edit" -> 0');
+    expect(lines).toContain('Wimp_CreateWindow &F00301: title "Save as", visible 224,560,498,748, extent 0,-188,274,0, flags &84000012, colours 7/1, 7 icons');
+    expect(lines.at(-2)).toBe("Wimp_CloseDown");
+    expect(readFileSync(join(dir, "EditOut,fff"), "utf8")).toBe("Hello, RISC OS\nLine two");
+  }, 60_000);
+
+  // What the Filer reads of a RISC OS application (riscos --boot, outside the machine): its sprites converted
+  // (a 1 by 2 sprite of 32 bits a pixel, at 90 by 45 dots an inch: square pixels make it 1 by 4) and the type its !Boot
+  // claims; then a file of that type opened through it (riscos -open), which runs its !Boot and its !Run,feb.
+  it("reads a RISC OS application's !Boot,feb and !Sprites,ff9 for the Filer, and opens a file of its type", () => {
+    const app = join(dir, "!R4c");
+    mkdirSync(app, { recursive: true });
+    const sprite = (name: string, mode: number, px: number[]) => {
+      const b = Buffer.alloc(44 + 4 * px.length);
+      b.writeUInt32LE(b.length, 0); b.write(name, 4, "latin1");
+      [0, px.length - 1, 0, 31, 44, 44, mode >>> 0].forEach((v, i) => b.writeUInt32LE(v, 16 + 4 * i));
+      px.forEach((p, i) => b.writeUInt32LE(p, 44 + 4 * i));
+      return b;
+    };
+    const area = Buffer.concat([sprite("!r4c", (6 << 27) | (45 << 14) | (90 << 1) | 1, [0xff, 0xff00]), sprite("file_123", (6 << 27) | (90 << 14) | (90 << 1) | 1, [0xff0000])]);
+    const head = Buffer.alloc(12); head.writeUInt32LE(2, 0); head.writeUInt32LE(16, 4); head.writeUInt32LE(16 + area.length, 8);
+    writeFileSync(join(app, "!Sprites,ff9"), Buffer.concat([head, area]));
+    writeFileSync(join(app, "!Boot,feb"), "| R4c\nIf \"<R4c$Dir>\"=\"\" Then Set R4c$Dir <Obey$Dir>\nIconSprites <R4c$Dir>.!Sprites\nSet Alias$@RunType_123 Run <R4c$Dir>.!Run %%*0\nSet Alias$@RunType_FFF Ignored\n");
+    writeFileSync(join(app, "!Run,feb"), "Set R4c$Dir <Obey$Dir>\nRun <R4c$Dir>.!RunImage %*0\n");
+    writeFileSync(join(app, "!RunImage,ffb"), 'SYS "OS_GetEnv" TO a$\nF%=OPENOUT("$.r4c-ran"):BPUT#F%,a$:CLOSE#F%\n');
+    const r = spawnSync(native(), ["--boot", app, join(dir, "r4c.boot")], { encoding: "utf8" });
+    expect(r.status).toBe(0);
+    const lines = readFileSync(join(dir, "r4c.boot"), "utf8").split("\n");
+    expect(lines[1]).toBe('filer type 123 /usr/bin/riscos -open "$APP"');
+    expect(lines).toHaveLength(3);
+    const icons = /^filer sprites (\/tmp\/riscos-icons\/\S+)$/.exec(lines[0]!)![1]!;
+    // (Under the prefix of RISC OS's sprites in the desktop's pool, never OSSys's own names.)
+    expect(readdirSync(icons).sort()).toEqual(["riscos_!r4c.png", "riscos_file_123.png"]);
+    const png = readFileSync(join(icons, "riscos_!r4c.png"));
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([1, 4]);
+    writeFileSync(join(dir, "doc,123"), "a document\n");
+    expect(runNative(dir, ["-open", app, join(dir, "doc,123")]).stderr).toBe("");
+    expect(readFileSync(join(dir, "r4c-ran"), "latin1")).toMatch(/^BASIC -quit ".*!RunImage" \$\.doc\n$/);
+  }, 60_000);
+
+  // A Toolbox application, the ROM's !Help (Sources/Apps/Help2, Apache-2.0), under the recording Wimp: the
+  // Toolbox makes its icon-bar icon, its windows and its menu from its Res file; Quit on the menu ends it.
+  it.skipIf(!existsSync(new URL("!Help,ffa", modules)))("runs the ROM's !Help, a Toolbox application, under the recording Wimp", () => {
+    writeFileSync(join(dir, "help.script"), ["null", "iconbar 2", "menu 2", "null", ""].join("\n"));
+    const log = join(dir, "help.log");
+    const r = runNative(dir, ["Run", "Resources:$.Apps.!Help"], { RISCOS_WIMP: "record", RISCOS_WIMP_LOG: log, RISCOS_WIMP_SCRIPT: join(dir, "help.script") });
+    expect(r.status).toBe(0);
+    const text = readFileSync(log, "latin1");
+    expect(text).toContain('Wimp_Initialise version 310, "Help"');
+    expect(text).toMatch(/Wimp_CreateIcon on the icon bar \(by priority, priority &40000000\): 0,0,68,68 flags &0000311A sprite "!help"/);
+    expect(text).toMatch(/Wimp_CreateWindow &[0-9A-F]+: title "About this program"/);
+    expect(text).toMatch(/menu "Help" width \d+\n {4}0 "Info" warning\n {4}1 "Suspend"\n {4}2 "Quit"\n/);
+    // (Quit is a Toolbox event, sent to the task itself; the task ends at it, with no script left to run.)
+    expect(text).toMatch(/Wimp_PollIdle -> Menu_Selection 2\n(.*\n)*Wimp_PollIdle -> User_Message action &44EC0\n$/);
+  }, 60_000);
+
+  it("makes the choices and scrap directories at the first write, not at the start", () => {
+    const choices = join(dir, "home", "!Boot", "Choices", "emulators", "RISCOS"), scrap = join(dir, "scrap");
+    const env = { RISCOS_CHOICES: choices, RISCOS_SCRAP: scrap };
+    writeFileSync(join(dir, "nowrite,fff"), 'PRINT "-"\n');
+    expect(runNative(dir, ["-quit", "nowrite"], env).status).toBe(0);
+    expect([existsSync(choices), existsSync(scrap)]).toEqual([false, false]);
+    writeFileSync(join(dir, "choose,fff"), ['F%=OPENOUT("<Choices$Write>.MyApp.Opts"):BPUT#F%,"on":CLOSE#F%',
+      'F%=OPENOUT("<Wimp$Scrap>"):BPUT#F%,"scrap":CLOSE#F%', ""].join("\n"));
+    const r = runNative(dir, ["-quit", "choose"], env);
+    expect(r.stderr).toBe("");
+    expect(readdirSync(join(choices, "MyApp")).map((f) => readFileSync(join(choices, "MyApp", f), "utf8"))).toEqual(["on\n"]);
+    expect(readdirSync(scrap).map((f) => readFileSync(join(scrap, f), "utf8"))).toEqual(["scrap\n"]);
+  }, 60_000);
+
+  // The single-screen Wimp: everything through the back end as a person would do it (the pointer in OS units on the
+  // 1024 by 768 screen): Edit's icon on the icon bar, typing, the scroll bar's arrow, F3's save box and Return.
+  it.skipIf(!existsSync(new URL("!Edit,ffa", modules)))("runs the ROM's !Edit on the single-screen Wimp: types, scrolls, saves", () => {
+    const lines = Array.from({ length: 20 }, (_, i) => `text "Line ${i + 1}"\nkey 13`);
+    writeFileSync(join(dir, "screen.script"), ["null", "raw 1980 66 4", "raw 600 800 4", ...lines, "raw 1060 836 4", "null",
+      "key 0x183", "key 0x15", 'text "$.ScreenOut"', "key 13", "null", ""].join("\n"));
+    const log = join(dir, "screen.log");
+    const r = runNative(dir, ["Run", "Resources:$.Apps.!Edit"], { RISCOS_WIMP: "screen", RISCOS_WIMP_LOG: log,
+      RISCOS_WIMP_SCRIPT: join(dir, "screen.script"), RISCOS_SCREENSAVE: "$.edscreen" });
+    expect(r.status).toBe(0);
+    const text = readFileSync(log, "utf8");
+    expect(text).toContain("Wimp_Poll -> Mouse_Click 1980,66 buttons 4 window &FFFFFFFE icon 0");
+    expect(text).toMatch(/Wimp_Poll -> Scroll_Request window &F00201\n(.*\n){0,2}Wimp_BlockCopy &F00201 .* by 0,-32\n/);
+    expect(readFileSync(join(dir, "ScreenOut,fff"), "utf8")).toBe(Array.from({ length: 20 }, (_, i) => `Line ${i + 1}\n`).join(""));
+    expect(readFileSync(join(dir, "edscreen,ff9")).length).toBe(1024 * 768 * 4 + 56);
+  }, 60_000);
+
+  // Two tasks, two processes (one process a task), talking through a tasks directory: the first's save box's file icon is
+  // dragged to the second's window, and the text goes across by the RAM transfer protocol (DataSave, RAMFetch,
+  // RAMTransmit with Wimp_TransferBlock: twice, as the first fills the receiver's buffer); the second then saves it.
+  it.skipIf(!existsSync(new URL("!Edit,ffa", modules)))("drags a save from one Edit task to another's window, in two processes", async () => {
+    const tasks = join(dir, "tasks");
+    rmSync(tasks, { recursive: true, force: true });
+    writeFileSync(join(dir, "a.script"), ["null", "iconbar 4", "click 200 200 4", 'text "From task one"', "key 0x183", "waittask 2",
+      "click 110 55 64 4", "dragend 2 200 100", "wait 6", "wait 6", "quit", ""].join("\n"));
+    writeFileSync(join(dir, "b.script"), ["null", "iconbar 4", "click 200 200 4", "wait 7", "wait 7", "key 0x183", "key 0x15",
+      'text "$.Received"', "key 13", "quit", ""].join("\n"));
+    const start = (who: string) => new Promise<number | null>((done) => {
+      const p = spawn(native(), ["-modules", modules.pathname, "-root", dir, "Run", "Resources:$.Apps.!Edit"], { cwd: dir, stdio: "ignore",
+        env: { ...process.env, RISCOS_SCREEN_NOWAIT: "1", RISCOS_WIMP: "record", RISCOS_TASKS_DIR: tasks, RISCOS_SCRAP: join(dir, "scrap"),
+          RISCOS_WIMP_LOG: join(dir, `${who}.log`), RISCOS_WIMP_SCRIPT: join(dir, `${who}.script`) } });
+      p.on("exit", done);
+    });
+    const a = start("a");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(await Promise.all([a, start("b")])).toEqual([0, 0]);
+    const la = readFileSync(join(dir, "a.log"), "utf8"), lb = readFileSync(join(dir, "b.log"), "utf8");
+    expect(la).toContain("Wimp_SendMessage User_Message action &1 to &200201");
+    expect(lb).toContain("Wimp_Poll -> User_Message action &1");
+    expect(la).toMatch(/Wimp_TransferBlock &1010001 &[0-9A-F]+ -> &2010001 &[0-9A-F]+, 13 bytes/);
+    expect(la + lb).not.toContain("came back");
+    expect(readFileSync(join(dir, "Received,fff"), "utf8")).toBe("From task one");
+    expect(readdirSync(tasks)).toEqual([]);
+  }, 60_000);
+
+  // RISC OS 5's !Draw and !Paint on the single-screen Wimp: a line drawn and saved; a new sprite made and painted.
+  it.skipIf(!existsSync(new URL("!Draw,ffa", modules)) || !existsSync(new URL("!Paint,ffa", modules)))("runs the ROM's !Draw and !Paint to their basic use", () => {
+    writeFileSync(join(dir, "draw.script"), ["null", "raw 1980 66 4", "null", "raw 66 870 4", "raw 300 800 4", "raw 600 600 4", "raw 800 750 4",
+      "raw 800 750 4", "null", "key 0x183", "key 0x15", 'text "$.DrawOut"', "key 13", "null", ""].join("\n"));
+    // (Then a stroke with the button held: Paint follows the pointer on null events and sets a pixel at each place.)
+    writeFileSync(join(dir, "paint.script"), ["null", "raw 1980 66 4", "null", "raw 1112 344 4", "null", "raw 200 300 4", "raw 210 300 4", "null",
+      "down 200 600 4", "null", "null", "move 260 600 4", "null", "null", "move 330 620 4", "null", "null", "up 330 620 4", "null", ""].join("\n"));
+    const run = (app: string) => runNative(dir, ["Run", `Resources:$.Apps.!${app}`], { RISCOS_WIMP: "screen",
+      RISCOS_WIMP_LOG: join(dir, `${app}.log`), RISCOS_WIMP_SCRIPT: join(dir, `${app.toLowerCase()}.script`) });
+    expect(run("Draw").status).toBe(0);
+    const draw = readFileSync(join(dir, "DrawOut,aff"));
+    expect(draw.subarray(0, 4).toString()).toBe("Draw");
+    expect(draw.length).toBeGreaterThan(100);
+    expect(run("Paint").status).toBe(0);
+    const paint = readFileSync(join(dir, "Paint.log"), "utf8");
+    expect(paint).toContain('Wimp_CreateWindow &F00501: title ""newsprite" Colours"');
+    expect(paint.match(/Wimp_Poll -> Mouse_Click 2[01]0,300 buttons 4 window &F00401 icon -1/g)).toHaveLength(2);
+    expect(paint).toContain("Wimp_Poll -> Mouse_Click 200,600 buttons 64 window &F00401 icon -1");
+    expect(paint).toMatch(/Wimp_ForceRedraw &F00401 200,-80,202,-78\n[^]*Wimp_ForceRedraw &F00401 270,-60,272,-58\n/);
+    // (Wimp_Extend 11 answered: Paint puts its colour panel where the sprite window's bottom left furniture is.)
+    expect(paint).toContain('Wimp_CreateWindow &F00701: title "colpnl", visible 58,124,134,162');
+  }, 60_000);
+});
+
+const ready = existsSync(program) && existsSync(new URL("Index", modules));
+describe.skipIf(!ready)("riscos on the whole stack", () => {
+  let s: Stack;
+
+  async function put(path: string, text: string | Uint8Array, mode = 0o644): Promise<void> {
+    const f = await s.root.openAtAsync(path, FsOpenFlags.write | FsOpenFlags.create | FsOpenFlags.truncate, mode);
+    if (!f.ok) throw new Error(f.error);
+    await f.value.writeAsync(typeof text === "string" ? new TextEncoder().encode(text) : text);
+    await f.value.dropAsync();
+  }
+  async function get(path: string): Promise<Uint8Array> {
+    const f = await s.root.openAtAsync(path, FsOpenFlags.read, 0);
+    if (!f.ok) throw new Error(`${path}: ${f.error}`);
+    const r = await f.value.readAsync(65536);
+    await f.value.dropAsync();
+    if (!r.ok) throw new Error(`${path}: ${r.error}`);
+    return r.value;
+  }
+  async function getAll(path: string): Promise<Uint8Array> {
+    const f = await s.root.openAtAsync(path, FsOpenFlags.read, 0);
+    if (!f.ok) throw new Error(`${path}: ${f.error}`);
+    const parts: Uint8Array[] = [];
+    for (;;) {
+      const r = await f.value.readAsync(65536);
+      if (!r.ok) throw new Error(`${path}: ${r.error}`);
+      if (!r.value.length) break;
+      parts.push(r.value);
+    }
+    await f.value.dropAsync();
+    return new Uint8Array(Buffer.concat(parts));
+  }
+
+  beforeAll(async () => {
+    // (Its manifest, as the image carries it beside the program: the personalities' table; turned off, what
+    // the table starts is /bin/sh saying so. bash and sh, if the ports are built.)
+    const files: Record<string, URL> = { "usr/bin/riscos": program, "usr/lib/personalities/riscos.json": new URL("../ports/riscos/personality.json", import.meta.url) };
+    if (haveBash) Object.assign(files, { "bin/bash": bash, "bin/sh": new URL("sh", bash) });
+    for (const name of readdirSync(modules)) files[`usr/lib/riscos/Modules/${name}`] = new URL(name, modules);
+    if (haveTools) for (const name of ["md5,ff8", "cjpeg,ff8", "djpeg,ff8"]) files[`home/${name}`] = new URL(name, tools);
+    s = await bootStack(files);
+    // A program's screen otherwise stays up when it ends, until a key or its window's closing.
+    await s.run("set RISCOS_SCREEN_NOWAIT 1", 30_000);
+  }, 120_000);
+
+  it("runs a BASIC program that evaluates, prints, and writes and reads a typed file", async () => {
+    await put("home/prog,fff", [
+      "REM evaluates, prints, writes a file and reads it back",
+      "PRINT 6*7; \" \"; 2^10; \" \"; LEFT$(\"RISC OS\", 4); \" \"; INT(PI*1000)",
+      "f%=OPENOUT(\"result\")",
+      "PRINT#f%,\"squares\":FOR i%=1 TO 5:PRINT#f%,i%*i%:NEXT:CLOSE#f%",
+      "f%=OPENIN(\"result\"):INPUT#f%,a$:PRINT a$;",
+      "WHILE NOT EOF#f%:INPUT#f%,n%:PRINT \" \";n%;:ENDWHILE:PRINT:CLOSE#f%",
+      "SYS \"OS_File\",18,\"result\",&FFF",
+      "SYS \"OS_File\",23,\"result\" TO t%,,,,len%,,type%",
+      "PRINT \"type &\";~type%;\", \";len%;\" bytes\"",
+      "",
+    ].join("\n"));
+    const out = await s.run("/usr/bin/riscos -quit prog", 60_000);
+    expect(out).toBe("Program renumbered\n        42 1024 RISC 3141\nsquares 1 4 9 16 25\ntype &FFF, 34 bytes\n");
+    // BASIC's OPENOUT made it as data; set to Text, its type is kept as the ,xxx suffix.
+    expect(await get("home/result,fff")).toHaveLength(34);
+  }, 90_000);
+
+  it("runs BASIC VI's floating point on the interpreter's FPA", async () => {
+    await put("home/fp,fff", "PRINT PI; \" \"; SQR(2); \" \"; INT(-2.5); \" \"; EXP(1); \" \"; VAL(\"1.5E3\")+1\n");
+    expect(await s.run("/usr/bin/riscos BASIC64 -quit fp", 60_000)).toBe("Program renumbered\n3.14159265 1.41421356 -3 2.71828183 1501\n");
+  }, 90_000);
+
+  it.skipIf(!haveTools)("runs C programs on the SharedCLibrary: MD5, and cjpeg and djpeg there and back", async () => {
+    const text = "Hello from OSSys\n".repeat(20);
+    await put("home/a.txt", text);
+    expect(await s.run("/usr/bin/riscos md5 a/txt", 60_000)).toBe(`MD5 (a/txt) = ${createHash("md5").update(text).digest("hex")}\n`);
+    // A 16 by 8 grey ramp as a PPM, to JPEG and back.
+    const ppm = new Uint8Array([...new TextEncoder().encode("P6 16 8 255\n"), ...Array.from({ length: 16 * 8 * 3 }, (_, i) => (Math.floor(i / 3) % 16) * 16)]);
+    await put("home/ramp.ppm", ppm);
+    expect(await s.run("/usr/bin/riscos cjpeg -quality 90 -outfile ramp/jpg ramp/ppm", 60_000)).toBe("");
+    expect(await s.run("/usr/bin/riscos djpeg -outfile back/ppm ramp/jpg", 60_000)).toBe("");
+    const back = await get("home/back.ppm");
+    expect(new TextDecoder().decode(back.subarray(0, 12))).toBe("P6\n16 8\n255\n");
+    expect(back.length).toBe(12 + 16 * 8 * 3);
+  }, 90_000);
+
+  for (const [name, { sum, text }] of Object.entries(PICTURES)) {
+    it(`draws a picture into the screen's framebuffer: ${name}`, async () => {
+      // (It ends with a line printed: the console waits for its prompt on a line of its own.)
+      await put(`home/${name}pic,fff`, [...text, 'PRINT "drawn"'].join("\n") + "\n");
+      expect(await s.run(`/usr/bin/riscos -quit ${name}pic`, 90_000)).toMatch(/drawn\n$/);
+      expect(sha256(await getAll(`home/${name},ff9`))).toBe(sum);
+    }, 120_000);
+  }
+
+  it("starts a file the personalities' table recognises, from the prompt and from bash; not while RISC OS is turned off", async () => {
+    await put("home/hi,ffb", 'PRINT "hi from the table"\n', 0o755);
+    expect(await s.run("/home/hi,ffb", 60_000)).toMatch(/hi from the table\n$/);
+    if (haveBash) expect(await s.run("/bin/bash -c /home/hi,ffb", 60_000)).toMatch(/hi from the table\n$/);
+    if (!haveBash) return;
+    const off = "RISC OS programs are turned off (Configure ▸ System ▸ Personalities)";
+    s.host.display.options = [["personalities.off", "riscos"]];
+    try {
+      expect(await s.run("/home/hi,ffb", 30_000)).toBe(`/home/hi,ffb: ${off}\nReturn code 126\n`);
+      expect(await s.run("/bin/bash -c /home/hi,ffb", 30_000)).toBe(`/home/hi,ffb: ${off}\nReturn code 126\n`);
+      // And named: an application's run action starts riscos so.
+      expect(await s.run("/usr/bin/riscos -quit prog", 30_000)).toBe(`riscos: ${off}\nReturn code 126\n`);
+    } finally { s.host.display.options = []; }
+  }, 90_000);
+
+  it("runs held to its manifest's reach: /home and its own files, not the rest", async () => {
+    await put("home/mine", "x");
+    await put("home/reach,fff", [
+      'f%=OPENIN("$.mine"):PRINT "home ";(f%<>0):CLOSE#f%',
+      // (Its manifest is there, outside the reach; its modules are there to read, not to write.)
+      'f%=OPENIN("Unix:/usr/lib/personalities/riscos.json"):PRINT "elsewhere ";f%',
+      'f%=OPENIN("Unix:/usr/lib/riscos/Modules/Index"):PRINT "modules ";(f%<>0):CLOSE#f%',
+      'ON ERROR PRINT "refused: ";REPORT$:END',
+      'f%=OPENOUT("Unix:/usr/lib/riscos/Modules/new"):PRINT "wrote ";f%',
+      "",
+    ].join("\n"));
+    const out = await s.run("/usr/bin/riscos -quit reach", 60_000);
+    expect(out).toMatch(/home -1\nelsewhere 0\nmodules -1\nrefused: /);
+    expect(out).not.toContain("wrote");
+  }, 90_000);
+
+  it("reports a RISC OS error and its return code", async () => {
+    expect(await s.run("/usr/bin/riscos Error 123 Something went wrong", 30_000)).toBe("Something went wrong\nReturn code 1\n");
+  }, 60_000);
+
+  it.skipIf(!existsSync(new URL("!Edit,ffa", modules)))("runs the ROM's !Edit on the single-screen Wimp, and saves", async () => {
+    await put("home/ed.script", ["null", "raw 1980 66 4", "raw 600 800 4", 'text "Typed on the stack"', "key 0x183", "key 0x15",
+      'text "@.EditOut"', "key 13", "null", ""].join("\n"));
+    const env = { RISCOS_WIMP: "screen", RISCOS_WIMP_SCRIPT: "/home/ed.script", RISCOS_WIMP_LOG: "/home/ed.log" };
+    for (const [k, v] of Object.entries(env)) await s.run(`set ${k} ${v}`, 30_000);
+    try {
+      await s.run("/usr/bin/riscos Run Resources:$.Apps.!Edit", 60_000);
+    } finally {
+      for (const k of Object.keys(env)) await s.run(`set ${k} ""`, 30_000);
+    }
+    expect(new TextDecoder().decode(await getAll("home/ed.log"))).toContain("(the single-screen Wimp: 1024x768, on)");
+    expect(new TextDecoder().decode(await get("home/EditOut,fff"))).toBe("Typed on the stack");
+  }, 90_000);
+});

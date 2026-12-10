@@ -1,0 +1,80 @@
+/* The ARM interpreter: ARMv4 in ARM state (with the ARMv5 to v7 additions real RISC OS programs use), the 26-bit
+ * modes (R15 holding the PC and the PSR together), and the FPA floating-point instructions done natively.
+ * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
+#ifndef RISCOS_ARM_H
+#define RISCOS_ARM_H
+
+#include <stdint.h>
+#include <setjmp.h>
+
+/* Guest memory: a table of 1 MiB pages over the 4 GiB address space. A null entry is unmapped. */
+#define PAGE_SHIFT 20
+#define PAGE_SIZE (1u << PAGE_SHIFT)
+extern uint8_t *mem_page[1u << (32 - PAGE_SHIFT)];
+
+/* Processor modes, as the PSR's low five bits. Below 0x10 are the 26-bit modes. */
+enum { MODE_USR26 = 0x00, MODE_FIQ26 = 0x01, MODE_IRQ26 = 0x02, MODE_SVC26 = 0x03,
+       MODE_USR = 0x10, MODE_FIQ = 0x11, MODE_IRQ = 0x12, MODE_SVC = 0x13, MODE_ABT = 0x17, MODE_UND = 0x1B, MODE_SYS = 0x1F };
+
+#define PSR_N 0x80000000u
+#define PSR_Z 0x40000000u
+#define PSR_C 0x20000000u
+#define PSR_V 0x10000000u
+#define PSR_I 0x80u
+#define PSR_F 0x40u
+#define PC26_MASK 0x03FFFFFCu
+
+/* The FPA's register file is kept as doubles: extended precision is approximated (the study's choice). */
+typedef struct Arm {
+  uint32_t r[16];        /* the current mode's view; r[15] is the next instruction's address + 4 while one runs */
+  uint32_t cpsr;         /* flags, I, F and mode, in the 32-bit layout (also in a 26-bit mode) */
+  uint32_t spsr;         /* the current mode's saved PSR */
+  uint32_t bank_r13[6], bank_r14[6], bank_spsr[6]; /* usr/sys, svc, irq, fiq, abt, und */
+  uint32_t fiq_r8[5], usr_r8[5];
+  double f[8];
+  uint32_t fpsr, fpcr;
+  /* Run control. */
+  volatile int stop;     /* set by a stop trap: the innermost arm_run returns */
+  uint64_t count;        /* instructions retired (approximate: counted per batch) */
+  jmp_buf *abort_jmp;    /* where an abort unwinds to: the innermost arm_run */
+  uint32_t abort_addr;   /* the address that faulted */
+  int abort_kind;        /* 0 data, 1 prefetch, 2 undefined instruction, 3 address exception */
+  uint32_t abort_pc;     /* the instruction that faulted */
+} Arm;
+
+/* What the kernel supplies to the interpreter. */
+void kernel_swi(Arm *s, uint32_t number);           /* r[15] is the return address; may change it */
+void kernel_exception(Arm *s, int kind, uint32_t pc, uint32_t addr); /* an abort or undefined instruction */
+void kernel_poll(Arm *s);                           /* called every few hundred thousand instructions */
+
+void arm_reset(Arm *s);
+void arm_set_mode(Arm *s, uint32_t mode);           /* switches the banked registers */
+uint32_t arm_get_psr(Arm *s);                       /* the full CPSR */
+void arm_set_flags(Arm *s, uint32_t nzcv);          /* bits 31-28 */
+static inline int arm_is26(Arm *s) { return !(s->cpsr & 0x10); }
+/* R15 as a 26-bit program sees it: PC with the flags, I, F and mode. */
+uint32_t arm_r15_26(Arm *s, uint32_t pc);
+/* Raises an abort (kind as in Arm.abort_kind, 4 a floating-point exception) from inside an instruction. */
+__attribute__((noreturn)) void arm_fault(Arm *s, int kind, uint32_t pc, uint32_t addr);
+/* Runs from s->r[15] (the address of the next instruction) until a stop trap. */
+void arm_run(Arm *s);
+#ifdef ARM_TRACE
+extern uint32_t arm_trace_ring[65536]; extern unsigned arm_trace_pos;
+#endif
+
+/* Memory, for the kernel. Return null when unmapped. */
+static inline uint8_t *mem_ptr(uint32_t a) { uint8_t *p = mem_page[a >> PAGE_SHIFT]; return p ? p + (a & (PAGE_SIZE - 1)) : 0; }
+void mem_map(uint32_t base, uint32_t size);         /* maps (zeroed) whole pages covering the range */
+void mem_unmap(uint32_t base, uint32_t size);
+int mem_mapped(uint32_t base, uint32_t size);
+uint32_t mem_rd32(uint32_t a);                      /* 0 if unmapped */
+void mem_wr32(uint32_t a, uint32_t v);
+uint8_t mem_rd8(uint32_t a);
+void mem_wr8(uint32_t a, uint8_t v);
+/* Copies between host and guest; 0 when any byte is unmapped. */
+int mem_read(void *dst, uint32_t a, uint32_t n);
+int mem_write(uint32_t a, const void *src, uint32_t n);
+/* A guest string up to a terminator (any control character, or only 0 when zero_only), copied into buf. */
+int mem_str(char *buf, int size, uint32_t a, int zero_only);
+
+#endif

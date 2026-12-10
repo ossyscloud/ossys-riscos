@@ -1,0 +1,156 @@
+/* The thin RISC OS kernel of ours: what the interpreter's SWIs reach, and the parts shared between its files.
+ * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
+#ifndef RISCOS_KERNEL_H
+#define RISCOS_KERNEL_H
+
+#include "arm.h"
+#include <stdio.h>
+
+/* The memory map. Everything a task needs lies below 64 MiB, so 26-bit code reaches it. */
+#define APP_BASE      0x00008000u
+#define APP_END       0x01000000u   /* the default application space: 16 MiB less 32 KiB */
+#define APP_MAX       0x01C00000u
+#define RMA_BASE      0x02000000u
+#define RMA_SIZE      0x00C00000u
+#define SYSHEAP_BASE  0x02C00000u
+#define SYSHEAP_SIZE  0x00100000u
+#define KBUF_BASE     0x02D00000u   /* the kernel's buffers in guest memory */
+#define KWORDS        (KBUF_BASE + 0x8000)  /* kernel words OS_ReadSysInfo 6 hands out */
+#define STACK_BASE    0x02E00000u
+#define SVC_STACK_TOP 0x02EFFF00u   /* inside the megabyte its base is in: C code finds its stack limit as sp AND NOT &FFFFF */
+#define UND_STACK_TOP 0x02F40000u
+#define ABT_STACK_TOP 0x02F80000u
+#define IRQ_STACK_TOP 0x02FC0000u
+#define DA_BASE       0x04000000u   /* dynamic areas, from here up */
+#define KPAGE         0x03F00000u   /* the kernel's trampolines (stop traps and default handlers) */
+
+/* Addresses in the trampoline page: each holds SWI (OS_Private + n). */
+#define TRAP_SWI_BASE 0xDFF00u      /* our private SWI numbers (X bit clear): never a real one */
+enum { TRAP_RETURN, TRAP_ERROR, TRAP_EXIT, TRAP_ESCAPE, TRAP_EVENT, TRAP_UPCALL, TRAP_UNDEF, TRAP_PABORT,
+       TRAP_DABORT, TRAP_ADDREX, TRAP_CALLBACK, TRAP_UNUSEDSWI, TRAP_BREAK, TRAP_VENEER_RET, TRAP_HLINE, TRAP_VEC_PASS, TRAP_VEC_CLAIM, TRAP_COUNT };
+#define TRAP_ADDR(n) (KPAGE + 4u * (n))
+
+
+/* Error blocks: a word of number and a message. Native code makes them in a ring of buffers in guest memory. */
+typedef uint32_t err_t;             /* 0 for none, else the guest address of an error block */
+err_t mkerr(uint32_t number, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+const char *errmsg(err_t e);        /* the message of an error, as a host string (a static buffer) */
+
+/* The 26-bit shim (shim26.c): the veneers into the 32-bit SharedCLibrary are SWIs of ours, &DE000 to &DEFFF. */
+#define VENEER_SWI_BASE 0xDE000u
+int shim26_is_veneer(uint32_t num);
+void shim26_call(uint32_t num);
+void shim26_return(void);
+err_t shim26_lib_init(void);
+
+/* The environment handlers of OS_ChangeEnvironment. */
+enum { ENV_MEMLIMIT, ENV_UNDEF, ENV_PABORT, ENV_DABORT, ENV_ADDREX, ENV_OTHER, ENV_ERROR, ENV_CALLBACK, ENV_BREAK,
+       ENV_ESCAPE, ENV_EVENT, ENV_EXIT, ENV_UNUSEDSWI, ENV_EXCDUMP, ENV_APPSPACE, ENV_CAO, ENV_UPCALL, ENV_COUNT };
+typedef struct { uint32_t handler, r12, buffer; } EnvHandler;
+extern EnvHandler env[ENV_COUNT];
+void env_defaults(void);
+
+extern Arm cpu;
+extern uint32_t app_end;            /* the application space's end (OS_GetEnv's R1) */
+extern char env_cmdline[1024];      /* the current command line (OS_GetEnv's R0) */
+extern int verbose;                 /* RISCOS_TRACE: report SWIs and module loads on stderr */
+
+/* Calls ARM code at addr in the given mode, returning when it returns to the stop trap. The registers going in
+ * and coming back are cpu.r[]; the caller's PC, mode and R13/R14 are kept. Returns the callee's PSR. */
+uint32_t call_arm(uint32_t addr, uint32_t mode);
+
+/* Starts a program afresh at the top level (never returns): an application's entry, a handler. */
+__attribute__((noreturn)) void enter_user(uint32_t pc, uint32_t mode);
+/* Raises an error as a non-X SWI does: to the error handler (never returns). */
+__attribute__((noreturn)) void raise_error(err_t e, uint32_t pc);
+
+/* SWI dispatch. */
+err_t swi_call(uint32_t number);    /* as a SWI from the current state (registers in cpu.r) */
+int swi_number(const char *name);   /* -1 when unknown */
+const char *swi_name(uint32_t number, char *buf, int size);
+
+/* Pieces in other files. */
+err_t os_cli(const char *line);                                   /* cli.c */
+err_t cli_run_file(const char *name, const char *tail);
+void cli_supervisor(void);
+err_t vars_set(const char *name, const char *value, int type);   /* vars.c: type 0 string, 1 number, 2 macro, 4 literal */
+const char *vars_get(const char *name, int expand);              /* null when unset; a static buffer */
+err_t gstrans(const char *in, char *out, int size, int flags, int *len);
+err_t swi_vars(uint32_t n);
+err_t swi_files(uint32_t n);                                       /* files.c */
+err_t swi_vdu(uint32_t n);                                         /* vdu.c */
+err_t swi_modules(uint32_t n);                                     /* modules.c */
+err_t swi_heap(void);                                              /* heap.c */
+void obey_abandon(int base);                     /* cli.c: Obey files in progress */
+int obey_pending(void);
+err_t obey_continue(void);
+err_t swi_wimp(uint32_t n);
+err_t swi_taskmanager(uint32_t n);
+err_t swi_hourglass(uint32_t n);
+int wimp_task_active(void);                                        /* wimp.c */
+err_t wimp_iconsprites(const char *file);
+uint32_t heap_alloc(uint32_t heap, uint32_t size);
+int heap_free(uint32_t heap, uint32_t block);
+void heap_init(uint32_t heap, uint32_t size);
+err_t eval_expression(const char *expr, int *is_string, int32_t *value, char *str, int size); /* vars.c */
+
+/* Files (files.c). */
+err_t fs_resolve(const char *roname, char *host, int size, uint32_t *type, int must_exist);
+int fs_type_of_host(const char *host, uint32_t *type);
+uint32_t fs_type_of_leaf(const char *leaf);              /* a host leaf's type, by its ,xxx suffix or extension */
+void fs_ro_name(const char *host, char *out, int size);   /* a host path as a RISC OS name: $. under the root, else Unix: */
+err_t fs_load(const char *roname, uint32_t addr, uint32_t *size, uint32_t *type);
+err_t fs_read_all(const char *roname, uint8_t **data, uint32_t *len);
+err_t fs_type(const char *roname, uint32_t *type, int *is_res);
+void fs_close_all(void);
+void fs_set_areas(const char *choices, const char *scrap);  /* host directories made on first write */
+void resfs_register(uint32_t block);
+void resfs_deregister(uint32_t block);
+extern char fs_root[1024];          /* the host directory that is $ */
+extern char fs_csd[1024];           /* the currently selected directory, a host path */
+
+/* Modules (modules.c). */
+void modules_init(const char *dir);
+err_t module_load_file(const char *host, const char *tail, uint32_t *base);
+int module_find_command(const char *name, err_t *e, const char *tail);   /* runs a module's *command; 0 if none */
+err_t module_swi(uint32_t number, int *found);
+uint32_t module_swi_number(const char *name);                    /* ~0u when none */
+const char *module_swi_name(uint32_t number, char *buf, int size);
+int call_vector(uint32_t vec);                                   /* through its claimants, with cpu.r[]: 1 if one claimed it */
+void service_call(uint32_t service);                              /* to every module, with cpu.r[] */
+err_t module_ensure(const char *title);
+int module_help(const char *topic);
+extern char modules_dir[1024];
+
+/* The terminal (vdu.c). */
+void vdu_init(void);
+void vdu_end(void);
+void vdu_wrch(uint8_t c);
+int vdu_rdch(int timeout_cs);       /* -1 on timeout; 27 for Escape */
+void vdu_flush(void);
+extern volatile int escape_pending;
+extern int escape_enabled;
+int vdu_cols(void), vdu_rows(void);
+void vdu_pos(int *x, int *y);
+
+/* Time. */
+uint32_t monotonic_cs(void);
+void time_5byte(uint8_t out[5]);     /* now, in centiseconds since 1900 */
+
+void kernel_init(void);
+int kernel_main(const char *command);  /* runs a command (or the supervisor when null); returns the exit code */
+err_t kernel_mode_variable(uint32_t var, uint32_t *out);
+void kernel_note_escape(void);
+void set_app_end(uint32_t end);
+err_t swi_heap_sort(uint32_t n);
+void vars_init(void);
+void vars_show(const char *pat, void (*out)(const char *));
+void vars_unset(const char *name);
+err_t substitute_args(const char *args, const char *tmpl, char *out, int size);
+err_t substitute_obey(const char *args, const char *tmpl, char *out, int size);   /* the same, and %% as % */
+void printf_vdu(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void modules_list(void (*line)(const char *));
+void fs_catalogue(const char *dir, void (*line)(const char *));
+extern int task_is26, oneshot;
+
+#endif

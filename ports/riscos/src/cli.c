@@ -1,0 +1,393 @@
+/* OS_CLI: aliases, the kernel's own *commands, commands in modules, and *Run by file type (Absolute, AIF,
+ * Utility, Module, Obey, BASIC through Alias$@RunType_xxx); Obey files; the supervisor's * prompt.
+ * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
+#include "kernel.h"
+#include "addon.h"
+#include <ctype.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+
+void printf_vdu(const char *fmt, ...) {
+  char b[2048]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+  for (const char *p = b; *p; p++) { if (*p == '\n') { vdu_wrch(10); vdu_wrch(13); } else vdu_wrch((uint8_t)*p); }
+}
+static void line_out(const char *s) { printf_vdu("%s\n", s); }
+
+/* The first word and the rest of a command line. */
+static const char *split(const char *s, char *word, int size) {
+  while (*s == ' ') s++;
+  int o = 0;
+  if (*s == '"') { s++; while (*s && *s != '"' && o < size - 1) word[o++] = *s++; if (*s) s++; }
+  else while ((unsigned char)*s > ' ' && o < size - 1) word[o++] = *s++;
+  word[o] = 0;
+  while (*s == ' ') s++;
+  return s;
+}
+
+/* ------------------------------------------------------------------------------------------------ running files */
+
+static uint32_t parse_size(const char *s) {
+  char *end; unsigned long v = strtoul(s, &end, 10);
+  if (*end == 'K' || *end == 'k') v *= 1024; else if (*end == 'M' || *end == 'm') v *= 1024 * 1024;
+  return (uint32_t)v;
+}
+
+err_t cli_run_file(const char *name, const char *tail) {
+  char full[1024]; snprintf(full, sizeof full, "%s", name);
+  char host[2048]; uint32_t type;
+  /* Run$Path for a plain name, as RISC OS does. */
+  err_t e;
+  if (!strchr(name, ':') && !strchr(name, '$') && name[0] != '@' && name[0] != '^' && name[0] != '/') {
+    char rp[1100]; snprintf(rp, sizeof rp, "Run:%s", name);
+    e = fs_resolve(rp, host, sizeof host, &type, 1);
+    if (e) e = fs_resolve(name, host, sizeof host, &type, 1);
+  } else e = fs_resolve(name, host, sizeof host, &type, 1);
+  /* In ResourceFS (the ROM's applications, Obey files and resources): run by name, not by a host path. */
+  int is_res = 0;
+  if (e && !fs_type(name, &type, &is_res) && is_res) { e = 0; snprintf(host, sizeof host, "%s", name); }
+  if (e) {
+    if (!modules_dir[0]) return mkerr(0xFE, "File '%s' not found (and RISC OS 5's modules are not installed: the add-on unpacks into %s)", name, addon_dir());
+    return mkerr(0xFE, "File '%s' not found", name);
+  }
+  if (type == 0x1000) {
+    /* An application directory runs its !Run. */
+    char r[1100]; snprintf(r, sizeof r, "%s.!Run", name);
+    const char *leaf = strrchr(host, is_res ? '.' : '/');
+    if (leaf && leaf[1] == '!') return cli_run_file(r, tail);
+    return mkerr(0xB5, "'%s' is a directory", name);
+  }
+  char cmdline[2048]; snprintf(cmdline, sizeof cmdline, "%s%s%s", name, *tail ? " " : "", tail);
+  switch (type) {
+    case 0xFF8: {
+      uint32_t size;
+      e = fs_load(name, 0xFFFFFFFFu, &size, 0); if (e) return e;
+      if (APP_BASE + size > app_end) return mkerr(0x1E5, "No writeable memory at this address");
+      e = fs_load(host, APP_BASE, 0, 0); if (e) return e;
+      /* AIF: SWI OS_Exit at +16; its address mode word says 26 or 32 bits. */
+      int is26 = 0;
+      if (mem_rd32(APP_BASE + 16) == 0xEF000011u) {
+        uint32_t mode = mem_rd32(APP_BASE + 0x30) & 0xFF;
+        is26 = mode != 32;
+        uint32_t need = mem_rd32(APP_BASE + 0x14) + mem_rd32(APP_BASE + 0x18) + mem_rd32(APP_BASE + 0x20);
+        if (APP_BASE + need > app_end) return mkerr(0x1E5, "Application needs %uK, only %uK available", need / 1024, (app_end - APP_BASE) / 1024);
+      } else is26 = getenv("RISCOS_26BIT") != 0;
+      if (getenv("RISCOS_26BIT")) is26 = 1;
+      if (getenv("RISCOS_32BIT")) is26 = 0;
+      task_is26 = is26;
+      snprintf(env_cmdline, sizeof env_cmdline, "%s", cmdline);
+      if (verbose) fprintf(stderr, "[riscos] running %s (%s-bit)\n", host, is26 ? "26" : "32");
+      env_defaults();
+      enter_user(APP_BASE, is26 ? MODE_USR26 : MODE_USR);
+    }
+    case 0xFFC: {                                  /* Utility: a transient in the RMA, called with the tail */
+      uint32_t size; e = fs_load(name, 0xFFFFFFFFu, &size, 0); if (e) return e;
+      uint32_t b = heap_alloc(RMA_BASE, size + 1024); if (!b) return mkerr(0x184, "Not enough memory for the utility");
+      e = fs_load(host, b, 0, 0); if (e) { heap_free(RMA_BASE, b); return e; }
+      uint32_t t = heap_alloc(SYSHEAP_BASE, (uint32_t)strlen(tail) + 2); mem_write(t, tail, (uint32_t)strlen(tail)); mem_wr8(t + (uint32_t)strlen(tail), 13);
+      uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs);
+      cpu.r[0] = t; cpu.r[1] = t; cpu.r[12] = b + size;
+      uint32_t psr = call_arm(b, MODE_SVC);
+      e = (psr & PSR_V) ? cpu.r[0] : 0;
+      memcpy(cpu.r, regs, sizeof regs);
+      heap_free(RMA_BASE, b); heap_free(SYSHEAP_BASE, t);
+      return e;
+    }
+    default: {
+      char var[40]; snprintf(var, sizeof var, "Alias$@RunType_%03X", type & 0xFFF);
+      const char *tmpl = vars_get(var, 0);
+      if (!tmpl) return mkerr(0xDE, "No run action is defined for type &%03X ('%s')", type & 0xFFF, name);
+      char t[1024]; snprintf(t, sizeof t, "%s", tmpl);
+      char args[2048]; snprintf(args, sizeof args, "%s%s%s", name, *tail ? " " : "", tail);
+      char out[2048]; e = substitute_args(args, t, out, sizeof out); if (e) return e;
+      return os_cli(out);
+    }
+  }
+}
+
+/* Obey files in progress. A command in one may start an application, which leaves the C stack behind (enter_user); when
+ * it ends by OS_Exit the kernel comes back here to go on with the next line, as RISC OS's Obey module does with an exit
+ * handler of its own (an !Run's "Run Edit:Export", a BASIC program, before "Desktop_Edit"). An error ends them all. */
+typedef struct { uint8_t *text; uint32_t len, at; int verbose; char dir[1024], args[2048]; } ObeyFrame;
+static ObeyFrame obey_stack[16]; static int obey_depth;
+
+void obey_abandon(int base) { while (obey_depth > base) free(obey_stack[--obey_depth].text); }
+int obey_pending(void) { return obey_depth > 0; }
+
+static err_t obey_run(int base) {
+  while (obey_depth > base) {
+    ObeyFrame *f = &obey_stack[obey_depth - 1];
+    if (f->at >= f->len) { free(f->text); obey_depth--; continue; }
+    char line[1024]; uint32_t n = 0;
+    while (f->at < f->len && f->text[f->at] != '\n' && f->text[f->at] != '\r') { if (n < sizeof line - 1) line[n++] = (char)f->text[f->at]; f->at++; }
+    line[n] = 0;
+    while (f->at < f->len && (f->text[f->at] == '\n' || f->text[f->at] == '\r')) f->at++;
+    vars_set("Obey$Dir", f->dir, 4);
+    char cmd[2048];
+    /* substitute_args appends the unused arguments; an Obey line takes only what it names. */
+    if (!strchr(line, '%') || substitute_obey(f->args, line, cmd, sizeof cmd)) snprintf(cmd, sizeof cmd, "%s", line);
+    if (f->verbose) printf_vdu("%s\n", cmd);
+    err_t e = os_cli(cmd);
+    if (e) { obey_abandon(base); return e; }
+  }
+  return 0;
+}
+
+err_t obey_continue(void) { return obey_run(0); }
+
+static err_t obey(const char *tail) {
+  char name[1024]; const char *rest = split(tail, name, sizeof name);
+  int verbose_obey = 0;
+  if (!strcasecmp(name, "-v")) { verbose_obey = 1; rest = split(rest, name, sizeof name); }
+  if (!strcasecmp(name, "-c")) rest = split(rest, name, sizeof name);
+  if (obey_depth == (int)(sizeof obey_stack / sizeof obey_stack[0])) return mkerr(0x1E6, "Obey files nested too deeply");
+  uint8_t *text; uint32_t len; err_t e = fs_read_all(name, &text, &len); if (e) return e;
+  ObeyFrame *f = &obey_stack[obey_depth];
+  f->text = text; f->len = len; f->at = 0; f->verbose = verbose_obey;
+  /* Obey$Dir: the file's directory, as a RISC OS name. */
+  snprintf(f->dir, sizeof f->dir, "%s", name);
+  char *dot = strrchr(f->dir, '.'); if (dot) *dot = 0; else snprintf(f->dir, sizeof f->dir, "@");
+  snprintf(f->args, sizeof f->args, "%s", rest);   /* %0 is the first parameter after the file's name */
+  return obey_run(obey_depth++);
+}
+
+/* ------------------------------------------------------------------------------------------------ commands */
+
+typedef err_t (*Cmd)(const char *tail);
+
+static err_t c_echo(const char *t) { char o[1024]; int l; err_t e = gstrans(t, o, sizeof o, 0x80000000, &l); if (e) return e; for (int i = 0; i < l; i++) vdu_wrch((uint8_t)o[i]); vdu_wrch(10); vdu_wrch(13); return 0; }
+static err_t c_set(const char *t) { char n[256]; const char *v = split(t, n, sizeof n); if (!*n) return mkerr(0xDC, "Syntax: *Set <varname> <value>"); return vars_set(n, v, 0); }
+static err_t c_setmacro(const char *t) { char n[256]; const char *v = split(t, n, sizeof n); return vars_set(n, v, 2); }
+static err_t c_seteval(const char *t) {
+  char n[256]; const char *v = split(t, n, sizeof n);
+  int is_str; int32_t val; char s[256];
+  err_t e = eval_expression(v, &is_str, &val, s, sizeof s); if (e) return e;
+  if (is_str) return vars_set(n, s, 4);
+  char num[16]; snprintf(num, sizeof num, "%d", val); return vars_set(n, num, 1);
+}
+static err_t c_unset(const char *t) { char n[256]; split(t, n, sizeof n); vars_unset(n); return 0; }
+static err_t c_show(const char *t) { char n[256]; split(t, n, sizeof n); vars_show(n, line_out); return 0; }
+/* A file to run, named with system variables (<Obey$Dir>.!Boot): expanded first, as RISC OS's Run and "/" do. */
+static err_t run_named(const char *t) {
+  char n[1024]; const char *r = split(t, n, sizeof n);
+  if (strchr(n, '<')) { char x[1024]; int l; err_t e = gstrans(n, x, sizeof x - 1, 0x80000000, &l); if (e) return e; x[l] = 0; return cli_run_file(x, r); }
+  return cli_run_file(n, r);
+}
+static err_t c_run(const char *t) { return run_named(t); }
+static err_t c_obey(const char *t) { return obey(t); }
+static err_t c_modules(const char *t) { (void)t; modules_list(line_out); return 0; }
+static err_t c_rmload(const char *t) { char n[1024]; const char *r = split(t, n, sizeof n); char h[2048]; err_t e = fs_resolve(n, h, sizeof h, 0, 1); if (e) return e; return module_load_file(h, r, 0); }
+static err_t c_rmrun(const char *t) {
+  char n[1024]; const char *r = split(t, n, sizeof n); char h[2048]; err_t e = fs_resolve(n, h, sizeof h, 0, 1); if (e) return e;
+  uint32_t base; e = module_load_file(h, r, &base); if (e) return e;
+  char title[64]; mem_str(title, sizeof title, base + mem_rd32(base + 16), 1);
+  uint32_t nb = heap_alloc(SYSHEAP_BASE, 64); mem_write(nb, title, (uint32_t)strlen(title) + 1);
+  uint32_t pb = heap_alloc(SYSHEAP_BASE, (uint32_t)strlen(r) + 1); mem_write(pb, r, (uint32_t)strlen(r) + 1);
+  cpu.r[0] = 2; cpu.r[1] = nb; cpu.r[2] = pb;
+  return swi_modules(0x1E);
+}
+static err_t c_rmensure(const char *t) {
+  char n[256], v[64]; const char *r = split(t, n, sizeof n); r = split(r, v, sizeof v);
+  /* What this kernel does itself, in place of RISC OS's modules of these names. */
+  static const struct { const char *name; double version; } builtin[] = {
+    { "UtilityModule", 5.30 }, { "CallASWI", 0.08 }, { "FileSwitch", 2.87 }, { "ResourceFS", 0.30 }, { "FPEmulator", 4.40 },
+    { "WindowManager", 5.85 }, { 0, 0 } };
+  for (int i = 0; builtin[i].name; i++)
+    if (!strcasecmp(n, builtin[i].name)) { if (builtin[i].version + 1e-9 >= atof(v)) return 0; return *r ? os_cli(r) : mkerr(0x101, "Module %s is too old", n); }
+  err_t e = module_ensure(n);
+  if (!e) {
+    /* Compare versions from the help string: "Title\tx.yz (date)". */
+    cpu.r[0] = 18; uint32_t nb = KBUF_BASE + 0x1F00; mem_write(nb, n, (uint32_t)strlen(n) + 1); cpu.r[1] = nb;
+    if (!swi_modules(0x1E)) {
+      uint32_t base = cpu.r[3]; char help[256]; mem_str(help, sizeof help, base + mem_rd32(base + 20), 1);
+      char *tab = strchr(help, '\t'); double have = 0; if (tab) { while (*tab == '\t') tab++; have = atof(tab); }
+      if (have + 1e-9 >= atof(v)) return 0;
+    }
+  }
+  if (!*r) return mkerr(0x101, "Module %s not found", n);
+  return os_cli(r);
+}
+static err_t c_rmkill(const char *t) { char n[256]; split(t, n, sizeof n); uint32_t nb = KBUF_BASE + 0x1F00; mem_write(nb, n, (uint32_t)strlen(n) + 1); cpu.r[0] = 4; cpu.r[1] = nb; return swi_modules(0x1E); }
+static err_t c_dir(const char *t) { char n[1024]; split(t, n, sizeof n); uint32_t nb = KBUF_BASE + 0x1F00; mem_write(nb, n, (uint32_t)strlen(n) + 1); cpu.r[0] = 0; cpu.r[1] = *n ? nb : 0; return swi_files(0x29); }
+static err_t c_cat(const char *t) { char n[1024]; split(t, n, sizeof n); fs_catalogue(n, line_out); return 0; }
+static err_t c_type(const char *t) {
+  char n[1024]; split(t, n, sizeof n); char h[2048]; err_t e = fs_resolve(n, h, sizeof h, 0, 1); if (e) return e;
+  FILE *f = fopen(h, "rb"); if (!f) return mkerr(0xD6, "File '%s' not found", n);
+  int c, prev = 0;
+  while ((c = fgetc(f)) != EOF) { if (c == '\n') { vdu_wrch(10); vdu_wrch(13); } else if (c == '\r') { if (prev != '\n') { vdu_wrch(10); vdu_wrch(13); } } else if (c == '\t' || c >= 32) vdu_wrch((uint8_t)c); prev = c; }
+  fclose(f); return 0;
+}
+static err_t file_op(int reason, const char *t) {
+  char n[1024]; split(t, n, sizeof n); uint32_t nb = KBUF_BASE + 0x1F00; mem_write(nb, n, (uint32_t)strlen(n) + 1);
+  cpu.r[0] = (uint32_t)reason; cpu.r[1] = nb; cpu.r[4] = 0;
+  err_t e = swi_files(0x08);
+  if (!e && reason == 6 && cpu.r[0] == 0) return mkerr(0xD6, "File '%s' not found", n);
+  return e;
+}
+static err_t c_delete(const char *t) { return file_op(6, t); }
+static err_t c_remove(const char *t) { char n[1024]; split(t, n, sizeof n); uint32_t nb = KBUF_BASE + 0x1F00; mem_write(nb, n, (uint32_t)strlen(n) + 1); cpu.r[0] = 6; cpu.r[1] = nb; return swi_files(0x08); }
+static err_t c_cdir(const char *t) { return file_op(8, t); }
+static err_t c_settype(const char *t) {
+  char n[1024], ty[64]; const char *r = split(t, n, sizeof n); split(r, ty, sizeof ty);
+  uint32_t nb = KBUF_BASE + 0x1F00, tb = KBUF_BASE + 0x1E80; mem_write(nb, n, (uint32_t)strlen(n) + 1); mem_write(tb, ty, (uint32_t)strlen(ty) + 1);
+  cpu.r[0] = 31; cpu.r[1] = tb; err_t e = swi_files(0x29); if (e) return e;
+  uint32_t type = cpu.r[2];
+  cpu.r[0] = 18; cpu.r[1] = nb; cpu.r[2] = type; return swi_files(0x08);
+}
+static err_t c_rename(const char *t) {
+  char a[1024], b[1024]; const char *r = split(t, a, sizeof a); split(r, b, sizeof b);
+  uint32_t ab = KBUF_BASE + 0x1F00, bb = KBUF_BASE + 0x1E00; mem_write(ab, a, (uint32_t)strlen(a) + 1); mem_write(bb, b, (uint32_t)strlen(b) + 1);
+  cpu.r[0] = 25; cpu.r[1] = ab; cpu.r[2] = bb; return swi_files(0x29);
+}
+static err_t c_copy(const char *t) {
+  char a[1024], b[1024]; const char *r = split(t, a, sizeof a); split(r, b, sizeof b);
+  uint32_t ab = KBUF_BASE + 0x1F00, bb = KBUF_BASE + 0x1E00; mem_write(ab, a, (uint32_t)strlen(a) + 1); mem_write(bb, b, (uint32_t)strlen(b) + 1);
+  cpu.r[0] = 26; cpu.r[1] = ab; cpu.r[2] = bb; cpu.r[3] = 0; return swi_files(0x29);
+}
+static err_t c_info(const char *t) {
+  char n[1024]; split(t, n, sizeof n); uint32_t nb = KBUF_BASE + 0x1F00; mem_write(nb, n, (uint32_t)strlen(n) + 1);
+  cpu.r[0] = 23; cpu.r[1] = nb; err_t e = swi_files(0x08); if (e) return e;
+  if (!cpu.r[0]) return mkerr(0xD6, "File '%s' not found", n);
+  printf_vdu("%-20s WR/R %03X %08X %08X %08X\n", n, cpu.r[6] & 0xFFF, cpu.r[2], cpu.r[3], cpu.r[4]);
+  return 0;
+}
+static err_t c_help(const char *t) {
+  char n[256]; split(t, n, sizeof n);
+  if (!*n) { printf_vdu("RISC OS 5 modules on OSSys's kernel (the riscos program).\nTry *Help Commands, or *Help <module or command>.\n"); return 0; }
+  if (!strcasecmp(n, "Commands")) {
+    printf_vdu("Kernel commands:\n  Echo Set SetEval SetMacro Unset Show Run Obey Help Modules RMLoad RMRun RMEnsure RMKill\n  Dir Cat Type Delete Remove CDir SetType Rename Copy Info If Error FX Time WimpSlot Go Quit\n");
+    return 0;
+  }
+  if (!module_help(n)) printf_vdu("No help found on %s\n", n);
+  return 0;
+}
+static err_t c_if(const char *t) {
+  const char *then = 0;
+  for (const char *p = t; *p; p++) if (!strncasecmp(p, " THEN ", 6)) { then = p; break; }
+  if (!then) return mkerr(0xDC, "Syntax: *If <expression> Then <command> [Else <command>]");
+  char ex[1024]; size_t n = (size_t)(then - t); if (n > 1023) n = 1023; memcpy(ex, t, n); ex[n] = 0;
+  const char *rest = then + 6, *els = 0;
+  for (const char *p = rest; *p; p++) if (!strncasecmp(p, " ELSE ", 6)) { els = p; break; }
+  char cmd[1024];
+  int is_str; int32_t v; char s[256];
+  char ext[1024]; int l; err_t e = gstrans(ex, ext, sizeof ext, 0x80000000, &l); if (e) return e;
+  e = eval_expression(ext, &is_str, &v, s, sizeof s); if (e) return e;
+  if (v) { size_t k = els ? (size_t)(els - rest) : strlen(rest); if (k > 1023) k = 1023; memcpy(cmd, rest, k); cmd[k] = 0; return os_cli(cmd); }
+  if (els) return os_cli(els + 6);
+  return 0;
+}
+static err_t c_error(const char *t) {
+  char n[64]; const char *r = split(t, n, sizeof n);
+  uint32_t num = 0; if (isdigit((unsigned char)n[0]) || n[0] == '&') num = (uint32_t)strtoul(n[0] == '&' ? n + 1 : n, 0, n[0] == '&' ? 16 : 10); else r = t;
+  char msg[256]; int l; gstrans(r, msg, sizeof msg, 0x80000000, &l);
+  return mkerr(num, "%s", msg);
+}
+static err_t c_fx(const char *t) {
+  uint32_t v[3] = { 0, 0, 0 }; int k = 0;
+  for (const char *p = t; *p && k < 3;) { while (*p == ' ' || *p == ',') p++; if (!*p) break; char *e; v[k++] = (uint32_t)strtoul(p, &e, 0); p = e; }
+  cpu.r[0] = v[0]; cpu.r[1] = v[1]; cpu.r[2] = k > 2 ? v[2] : 0;
+  return swi_call(0x06);
+}
+static err_t c_time(const char *t) { (void)t; const char *d = vars_get("Sys$Date", 0); char dd[64]; snprintf(dd, sizeof dd, "%s", d ? d : ""); printf_vdu("%s %s.%s\n", dd, vars_get("Sys$Year", 0), vars_get("Sys$Time", 0)); return 0; }
+static err_t c_wimpslot(const char *t) {
+  uint32_t min = 0, next = 0;
+  char w[64];
+  for (const char *p = split(t, w, sizeof w);; p = split(p, w, sizeof w)) {
+    if (!*w) break;
+    if (!strcasecmp(w, "-min")) { p = split(p, w, sizeof w); min = parse_size(w); }
+    else if (!strcasecmp(w, "-max")) { p = split(p, w, sizeof w); }
+    else if (!strcasecmp(w, "-next")) { p = split(p, w, sizeof w); next = parse_size(w); }
+    else min = parse_size(w);
+    if (!*p) break;
+  }
+  (void)next;
+  if (min && APP_BASE + min > app_end) set_app_end(APP_BASE + min);
+  return 0;
+}
+static err_t c_go(const char *t) {
+  uint32_t addr = APP_BASE; char w[64]; const char *r = split(t, w, sizeof w);
+  if (*w && *w != ';') addr = (uint32_t)strtoul(w, 0, 16); else r = t;
+  if (*r == ';') r++;
+  snprintf(env_cmdline, sizeof env_cmdline, "Go %s", r);
+  env_defaults();
+  enter_user(addr, task_is26 ? MODE_USR26 : MODE_USR);
+}
+static err_t c_load(const char *t) {
+  char n[1024], a[64]; const char *r = split(t, n, sizeof n); split(r, a, sizeof a);
+  uint32_t nb = KBUF_BASE + 0x1F00; mem_write(nb, n, (uint32_t)strlen(n) + 1);
+  cpu.r[0] = 255; cpu.r[1] = nb; cpu.r[2] = *a ? (uint32_t)strtoul(a, 0, 16) : 0; cpu.r[3] = *a ? 0 : 1;
+  return swi_files(0x08);
+}
+static err_t c_quit(const char *t) {
+  (void)t;
+  if (!oneshot && (cpu.cpsr & 0x1F) != MODE_USR && (cpu.cpsr & 0x1F) != MODE_USR26) { vdu_end(); exit(0); }
+  cpu.r[1] = 0; return swi_call(0x11);
+}
+static err_t c_ignore(const char *t) { (void)t; return 0; }
+static err_t c_iconsprites(const char *t) { char n[1024]; split(t, n, sizeof n); return wimp_iconsprites(n); }
+static err_t c_desktop(const char *t) { (void)t; return mkerr(0x1E5, "The desktop is OSSys's own: RISC OS applications in windows come in a later stage"); }
+
+static const struct { const char *name; Cmd fn; } commands[] = {
+  { "Echo", c_echo }, { "Set", c_set }, { "SetMacro", c_setmacro }, { "SetEval", c_seteval }, { "Unset", c_unset },
+  { "Show", c_show }, { "Run", c_run }, { "Obey", c_obey }, { "Help", c_help }, { "Modules", c_modules },
+  { "RMLoad", c_rmload }, { "RMRun", c_rmrun }, { "RMEnsure", c_rmensure }, { "RMKill", c_rmkill },
+  { "Dir", c_dir }, { "Cat", c_cat }, { "Ex", c_cat }, { "LCat", c_cat }, { "Type", c_type }, { "List", c_type },
+  { "Delete", c_delete }, { "Remove", c_remove }, { "Wipe", c_delete }, { "CDir", c_cdir }, { "SetType", c_settype },
+  { "Rename", c_rename }, { "Copy", c_copy }, { "Info", c_info }, { "FileInfo", c_info }, { "If", c_if },
+  { "Error", c_error }, { "FX", c_fx }, { "Time", c_time }, { "WimpSlot", c_wimpslot }, { "Go", c_go },
+  { "Load", c_load }, { "Quit", c_quit }, { "Key", c_ignore }, { "Configure", c_ignore }, { "Status", c_ignore },
+  { "Access", c_ignore }, { "Stamp", c_ignore }, { "Opt", c_ignore }, { "Shut", c_ignore }, { "Spool", c_ignore },
+  { "SpoolOn", c_ignore }, { "IconSprites", c_iconsprites }, { "Pointer", c_ignore }, { "Desktop", c_desktop },
+  { "Unplug", c_ignore }, { "RMReInit", c_ignore }, { "RMTidy", c_ignore }, { "Filer_Run", c_run },
+  { 0, 0 },
+};
+
+err_t os_cli(const char *line) {
+  char buf[1024]; snprintf(buf, sizeof buf, "%s", line);
+  buf[strcspn(buf, "\r\n")] = 0;
+  char *p = buf;
+  while (*p == ' ' || *p == '*') p++;
+  if (!*p || *p == '|') return 0;
+  int no_alias = 0;
+  if (*p == '%') { no_alias = 1; p++; }
+  if (*p == '/') return run_named(p + 1);
+  char word[256]; const char *tail = split(p, word, sizeof word);
+  if (verbose) fprintf(stderr, "[riscos] *%s\n", p);
+  /* An abbreviation: "Cat." for Cat, "." alone for Cat. */
+  size_t wl = strlen(word);
+  if (!no_alias) {
+    char av[300]; snprintf(av, sizeof av, "Alias$%s", word);
+    const char *alias = vars_get(av, 0);
+    if (alias) {
+      char tmpl[1024]; snprintf(tmpl, sizeof tmpl, "%s", alias);
+      char out[2048]; err_t e = substitute_args(tail, tmpl, out, sizeof out); if (e) return e;
+      return os_cli(out);
+    }
+  }
+  if (wl > 1 && word[wl - 1] == '.') {
+    word[--wl] = 0;
+    for (int i = 0; commands[i].name; i++) if (!strncasecmp(commands[i].name, word, wl)) return commands[i].fn(tail);
+  }
+  for (int i = 0; commands[i].name; i++) if (!strcasecmp(commands[i].name, word)) return commands[i].fn(tail);
+  err_t e;
+  if (module_find_command(word, &e, tail)) return e;
+  return cli_run_file(word, tail);
+}
+
+/* The supervisor: the * prompt, running each line. */
+void cli_supervisor(void) {
+  uint32_t buf = KBUF_BASE + 0x3000;
+  for (;;) {
+    vdu_wrch('*');
+    cpu.r[0] = buf; cpu.r[1] = 255; cpu.r[2] = 32; cpu.r[3] = 255;
+    swi_call(0x0E);
+    if (cpu.cpsr & PSR_C) { cpu.r[0] = 126; swi_call(0x06); printf_vdu("\nEscape\n"); continue; }
+    char line[260]; uint32_t n = cpu.r[1]; if (n > 255) n = 255;
+    mem_read(line, buf, n); line[n] = 0;
+    err_t e = os_cli(line);
+    if (e) printf_vdu("%s\n", errmsg(e));
+  }
+}

@@ -1,0 +1,385 @@
+/* The channel between RISC OS tasks. The rule is one OSSys process a task, so the Wimp's messages between
+ * tasks (the data transfer protocol: DataSave, DataSaveAck, DataLoad, DataLoadAck, DataOpen, RAMFetch, RAMTransmit;
+ * PreQuit and Quit; TaskInitialise and TaskCloseDown; messages to the owner of a window or an icon) go between
+ * processes through what OSSys gives every program: named AF_UNIX stream sockets.
+ *
+ * Every task is a peer; there is no broker. At Wimp_Initialise a task takes the first free slot n (1 to 127) by
+ * binding <dir>/<n>.sock (RISCOS_TASKS_DIR, /tmp/riscos-tasks by default; a socket nobody answers is a task that
+ * died, and its slot is taken over), and writes <dir>/<n>.info: its name and its open windows. Handles say whose they
+ * are: a task is (n << 24) | &10001, a window (n << 20) | (i << 8) | 1, an icon-bar icon n * 64 + i. A message goes
+ * straight to the owner's socket; a broadcast to each. Why peers: a broker taken by the first task would end with
+ * that task (the next would have to take over its state), and every message would cross two sockets instead of one;
+ * a peer needs only the directory, and a task's crash costs nothing but its own slot.
+ *
+ * Recorded messages (Wimp_SendMessage 18): the receiving side remembers each one it gives to its task; at the
+ * task's next Wimp_Poll, one not acknowledged goes on to the next task of a broadcast's route, or comes back to the
+ * sender as User_Message_Acknowledge (19), as RISC OS does. Wimp_TransferBlock sends the bytes ahead of the message
+ * that follows it on the same socket, so they are in the receiver's memory when the receiver hears of them.
+ * With RISCOS_TASKS_DIR set empty the task is alone (slot &F), and talks only to itself.
+ * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
+#include "wimp.h"
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+extern char **environ;
+
+#define MAXSLOT 127
+#define MAGIC 0x4B535452u                       /* "RTSK" */
+enum { F_MSG = 1, F_BOUNCE = 2, F_XFER = 3 };
+
+static char dir[512];
+static int slot = 0xF, lfd = -1;
+static int outfd[MAXSLOT + 1];
+typedef struct { int fd; uint8_t *buf; size_t len, cap; } Conn;
+static Conn conns[64]; static int nconns;
+
+/* Recorded messages given to the task and not yet acknowledged, with the rest of a broadcast's route. */
+typedef struct { uint32_t ref; int sender; int route[MAXSLOT]; int nroute; uint8_t block[256]; int size; int given; } Pending;
+static Pending pend[32]; static int npend;
+/* Routes of recorded messages waiting in the queue, by their my_ref. */
+static struct { uint32_t ref; int sender; int route[MAXSLOT]; int nroute; } routes[32]; static int nroutes;
+
+int tasks_slot(void) { return slot; }
+
+static void sock_path(int n, char *out, size_t size) { snprintf(out, size, "%s/%d.sock", dir, n); }
+
+int tasks_owner(uint32_t h) {
+  if (slot == 0xF) return -1;
+  if ((h & 0xFFFF0000u) == 0xFFFF0000u) return (int)((h & 0xFFFF) / MAXBAR);       /* an icon-bar icon */
+  if ((h & 0x80000000u) || !(h & 1)) return -1;
+  if (h & 0x10000u) return (int)(h >> 24);                                          /* a task */
+  return (int)((h >> 20) & 0x7FF);                                                  /* a window */
+}
+
+static uint32_t handle_of_slot(int n) { return n == 0xF ? 0x00010001u : ((uint32_t)n << 24) | 0x10001u; }
+
+int tasks_join(void) {
+  const char *d = getenv("RISCOS_TASKS_DIR");
+  if (!d) d = "/tmp/riscos-tasks";
+  if (!*d) return 0;
+  snprintf(dir, sizeof dir, "%s", d);
+  mkdir(dir, 0777);
+  for (int n = 1; n <= MAXSLOT; n++) {
+    struct sockaddr_un a; memset(&a, 0, sizeof a); a.sun_family = AF_UNIX;
+    sock_path(n, a.sun_path, sizeof a.sun_path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) == 0 && listen(fd, 16) == 0) {
+      fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+      lfd = fd; slot = n;
+      memset(outfd, -1, sizeof outfd);
+      wlog("  (task slot %d, %s)", n, a.sun_path);
+      tasks_publish();
+      return 1;
+    }
+    close(fd);
+    /* Taken: by a live task, or left by one that died. */
+    int c = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (c >= 0 && connect(c, (struct sockaddr *)&a, sizeof a) != 0 && (errno == ECONNREFUSED || errno == ENOENT)) {
+      close(c); unlink(a.sun_path);
+      char info[600]; snprintf(info, sizeof info, "%s/%d.info", dir, n); unlink(info);
+      n--;
+      continue;
+    }
+    if (c >= 0) close(c);
+  }
+  return 0;
+}
+
+void tasks_leave(void) {
+  if (slot == 0xF) return;
+  char p[600];
+  sock_path(slot, p, sizeof p); unlink(p);
+  snprintf(p, sizeof p, "%s/%d.info", dir, slot); unlink(p);
+  if (lfd >= 0) close(lfd);
+  for (int k = 0; k <= MAXSLOT; k++) if (outfd[k] >= 0) { close(outfd[k]); outfd[k] = -1; }
+  for (int k = 0; k < nconns; k++) { close(conns[k].fd); free(conns[k].buf); }
+  nconns = 0; lfd = -1; slot = 0xF;
+}
+
+/* ------------------------------------------------------------------------------------------------ sending */
+
+static int write_all(int fd, const void *p, size_t n) {
+  const uint8_t *b = p;
+  while (n) { ssize_t w = write(fd, b, n); if (w < 0) { if (errno == EINTR || errno == EAGAIN) continue; return -1; } b += w; n -= (size_t)w; }
+  return 0;
+}
+
+static int peer(int n) {
+  if (n < 1 || n > MAXSLOT) return -1;
+  if (outfd[n] >= 0) return outfd[n];
+  struct sockaddr_un a; memset(&a, 0, sizeof a); a.sun_family = AF_UNIX;
+  sock_path(n, a.sun_path, sizeof a.sun_path);
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) { close(fd); return -1; }
+  return outfd[n] = fd;
+}
+
+static int send_frame(int n, uint32_t kind, const uint32_t *head, int nhead, const uint8_t *data, uint32_t len) {
+  int fd = peer(n);
+  if (fd < 0) return -1;
+  uint32_t h[3] = { MAGIC, kind, 4u * (uint32_t)nhead + len };
+  if (write_all(fd, h, sizeof h) || write_all(fd, head, 4u * (size_t)nhead) || (len && write_all(fd, data, len))) {
+    close(fd); outfd[n] = -1;
+    return -1;
+  }
+  return 0;
+}
+
+static int send_msg(int n, uint32_t kind, uint32_t reason, uint32_t to, int32_t icon, int sender, const int *route, int nroute, const uint8_t *block, int size) {
+  uint32_t head[6 + MAXSLOT];
+  head[0] = reason; head[1] = to; head[2] = (uint32_t)icon; head[3] = (uint32_t)sender; head[4] = (uint32_t)nroute;
+  for (int k = 0; k < nroute; k++) head[5 + k] = (uint32_t)route[k];
+  head[5 + nroute] = (uint32_t)size;
+  return send_frame(n, kind, head, 6 + nroute, block, (uint32_t)size);
+}
+
+/* A recorded message is remembered with its route when it is queued for the task; given, then not acknowledged by the
+ * next poll, it goes on. */
+static void note_route(uint32_t ref, int sender, const int *route, int nroute) {
+  if (nroutes == 32) memmove(routes, routes + 1, sizeof routes[0] * (size_t)--nroutes);
+  routes[nroutes].ref = ref; routes[nroutes].sender = sender; routes[nroutes].nroute = nroute;
+  memcpy(routes[nroutes].route, route, sizeof(int) * (size_t)nroute);
+  nroutes++;
+}
+
+static void deliver_here(uint32_t reason, const uint8_t *block, int size, int sender, const int *route, int nroute) {
+  if (reason == 18) note_route((uint32_t)rdw(block, 8), sender, route, nroute);
+  wimp_push(reason, block, size);
+}
+
+int tasks_send(int n, uint32_t reason, const uint8_t *block, int size, uint32_t to, int32_t icon, const int *route, int nroute) {
+  if (n == slot) { deliver_here(reason, block, size, slot, route, nroute); return 0; }
+  return send_msg(n, F_MSG, reason, to, icon, slot, route, nroute, block, size);
+}
+
+static int live_slots(int *out) {
+  int c = 0;
+  if (slot == 0xF) return 0;
+  DIR *d = opendir(dir); if (!d) return 0;
+  struct dirent *e;
+  while ((e = readdir(d)) && c < MAXSLOT) {
+    int n; char tail[16];
+    if (sscanf(e->d_name, "%d.%15s", &n, tail) == 2 && !strcmp(tail, "info") && n >= 1 && n <= MAXSLOT) out[c++] = n;
+  }
+  closedir(d);
+  for (int i = 1; i < c; i++) for (int j = i; j > 0 && out[j] < out[j - 1]; j--) { int t = out[j]; out[j] = out[j - 1]; out[j - 1] = t; }
+  return c;
+}
+
+int tasks_broadcast(uint32_t reason, const uint8_t *block, int size) {
+  int all[MAXSLOT]; int c = live_slots(all);
+  if (reason == 18) {
+    /* To each in turn until one acknowledges: this task first, then the others in slot order. */
+    int route[MAXSLOT + 1]; int nr = 0;
+    for (int k = 0; k < c; k++) if (all[k] != slot) route[nr++] = all[k];
+    deliver_here(18, block, size, slot, route, nr);
+    return 0;
+  }
+  for (int k = 0; k < c; k++) if (all[k] != slot) send_msg(all[k], F_MSG, reason, 0, -1, slot, 0, 0, block, size);
+  return 0;
+}
+
+int tasks_transfer(uint32_t to_task, uint32_t dest, const uint8_t *data, uint32_t n) {
+  int s = tasks_owner(to_task);
+  if (s < 0) return -1;
+  uint32_t head[2] = { dest, n };
+  return send_frame(s, F_XFER, head, 2, data, n);
+}
+
+/* ------------------------------------------------------------------------------------------------ receiving */
+
+static void frame(const uint8_t *p, uint32_t kind, uint32_t len) {
+  const uint32_t *w = (const uint32_t *)(const void *)p;
+  if (kind == F_XFER) {
+    if (len < 8) return;
+    uint32_t dest = w[0], n = w[1];
+    if (n > len - 8) return;
+    mem_write(dest, p + 8, n);
+    wlog("  (Wimp_TransferBlock from another task: %u bytes to &%X)", n, dest);
+    return;
+  }
+  if (len < 24) return;
+  uint32_t reason = w[0]; int sender = (int)w[3]; int nroute = (int)w[4];
+  if (nroute < 0 || nroute > MAXSLOT || 24u + 4u * (uint32_t)nroute > len) return;
+  int route[MAXSLOT]; for (int k = 0; k < nroute; k++) route[k] = (int)w[5 + k];
+  uint32_t size = w[5 + nroute];
+  const uint8_t *block = p + 24 + 4 * nroute;
+  if (size > 256 || 24u + 4u * (uint32_t)nroute + size > len) return;
+  if (kind == F_BOUNCE) { wlog("  (a recorded message came back: no one acknowledged it)"); wimp_push(19, block, (int)size); return; }
+  deliver_here(reason, block, (int)size, sender, route, nroute);
+}
+
+int tasks_receive(int timeout_ms) {
+  if (slot == 0xF || lfd < 0) {
+    if (timeout_ms > 0) { struct timespec t = { 0, (long)timeout_ms * 1000000L }; nanosleep(&t, 0); }
+    return 0;
+  }
+  int taken = 0;
+  struct pollfd pf[65]; int np = 0;
+  pf[np].fd = lfd; pf[np].events = POLLIN; np++;
+  for (int k = 0; k < nconns; k++) { pf[np].fd = conns[k].fd; pf[np].events = POLLIN; np++; }
+  if (poll(pf, (nfds_t)np, timeout_ms) <= 0) return 0;
+  if (pf[0].revents & POLLIN) for (;;) {
+    int c = accept(lfd, 0, 0);
+    if (c < 0) break;
+    if (nconns == 64) { close(c); continue; }
+    conns[nconns++] = (Conn){ c, 0, 0, 0 };
+  }
+  for (int k = 1; k < np; k++) {
+    if (!pf[k].revents) continue;
+    Conn *c = &conns[k - 1];
+    uint8_t tmp[16384];
+    ssize_t r = read(c->fd, tmp, sizeof tmp);
+    if (r <= 0) { close(c->fd); free(c->buf); c->fd = -1; continue; }
+    if (c->len + (size_t)r > c->cap) { c->cap = (c->len + (size_t)r) * 2; c->buf = realloc(c->buf, c->cap); }
+    memcpy(c->buf + c->len, tmp, (size_t)r); c->len += (size_t)r;
+    while (c->len >= 12) {
+      uint32_t h[3]; memcpy(h, c->buf, 12);
+      if (h[0] != MAGIC) { c->len = 0; break; }
+      if (c->len < 12 + (size_t)h[2]) break;
+      frame(c->buf + 12, h[1], h[2]);
+      taken++;
+      memmove(c->buf, c->buf + 12 + h[2], c->len - 12 - h[2]); c->len -= 12 + h[2];
+    }
+  }
+  int j = 0; for (int k = 0; k < nconns; k++) if (conns[k].fd >= 0) conns[j++] = conns[k];
+  nconns = j;
+  return taken;
+}
+
+/* ------------------------------------------------------------------------------------------------ acknowledgement */
+
+void tasks_delivered(const uint8_t *block, uint32_t reason) {
+  if (reason != 18) return;
+  uint32_t ref = (uint32_t)rdw(block, 8);
+  if (npend == 32) memmove(pend, pend + 1, sizeof pend[0] * (size_t)--npend);
+  Pending *p = &pend[npend++]; memset(p, 0, sizeof *p);
+  p->ref = ref; p->sender = tasks_owner((uint32_t)rdw(block, 4)); if (p->sender < 0) p->sender = slot;
+  if ((uint32_t)rdw(block, 4) == WIMP_BACKEND_TASK) p->sender = -2;   /* the back end's stand-in: it hears the bounce */
+  p->size = rdw(block, 0); if (p->size > 256 || p->size < 20) p->size = 256;
+  memcpy(p->block, block, (size_t)p->size);
+  for (int k = 0; k < nroutes; k++) if (routes[k].ref == ref) {
+    p->nroute = routes[k].nroute; memcpy(p->route, routes[k].route, sizeof(int) * (size_t)routes[k].nroute);
+    memmove(routes + k, routes + k + 1, sizeof routes[0] * (size_t)(nroutes - k - 1)); nroutes--;
+    break;
+  }
+  p->given = 1;
+}
+
+void tasks_acked(uint32_t your_ref) {
+  for (int k = 0; k < npend; k++) if (pend[k].ref == your_ref) { memmove(pend + k, pend + k + 1, sizeof pend[0] * (size_t)(npend - k - 1)); npend--; return; }
+}
+
+void tasks_check_acks(void) {
+  Pending todo[32]; int n = npend; memcpy(todo, pend, sizeof pend[0] * (size_t)n); npend = 0;
+  for (int k = 0; k < n; k++) {
+    Pending *p = &todo[k];
+    int sent = 0;
+    while (p->nroute && !sent) {                       /* on to the next task of the route */
+      int next = p->route[0];
+      memmove(p->route, p->route + 1, sizeof(int) * (size_t)--p->nroute);
+      if (!send_msg(next, F_MSG, 18, 0, -1, p->sender, p->route, p->nroute, p->block, p->size)) sent = 1;
+    }
+    if (sent) continue;
+    if (p->sender == -2) { wlog("  (no one acknowledged &%X: it comes back to the back end)", rdw(p->block, 16)); if (be->deliver) be->deliver(19, p->block, p->size, WIMP_BACKEND_TASK, -1); continue; }
+    if (p->sender == slot || p->sender < 0) { wlog("  (no one acknowledged &%X: it comes back)", rdw(p->block, 16)); wimp_push(19, p->block, p->size); }
+    else send_msg(p->sender, F_BOUNCE, 19, 0, -1, slot, 0, 0, p->block, p->size);
+  }
+}
+
+/* ------------------------------------------------------------------------------------------------ the task list */
+
+void tasks_publish(void) {
+  if (slot == 0xF) return;
+  char p[600], t[620]; snprintf(p, sizeof p, "%s/%d.info", dir, slot); snprintf(t, sizeof t, "%s.new", p);
+  FILE *f = fopen(t, "w"); if (!f) return;
+  fprintf(f, "%s\n", task_name[0] ? task_name : "RISC OS task");
+  for (int k = 0; k < nstack; k++) {
+    Win *w = &wins[stack[k]];
+    fprintf(f, "%u %d %d %d %d %d\n", w->handle, rdw(w->def, 0), rdw(w->def, 4), rdw(w->def, 8), rdw(w->def, 12), w->as_menu);
+  }
+  fclose(f);
+  rename(t, p);
+}
+
+int tasks_find_window(int n, int nth, uint32_t *handle, Box *visible) {
+  if (n == slot || slot == 0xF) {
+    for (int k = 0, c = 0; k < nstack; k++) {
+      Win *w = &wins[stack[k]];
+      if (w->as_menu) continue;
+      if (c++ == nth) { *handle = w->handle; *visible = win_visible(w); return 0; }
+    }
+    return -1;
+  }
+  char p[600]; snprintf(p, sizeof p, "%s/%d.info", dir, n);
+  FILE *f = fopen(p, "r"); if (!f) return -1;
+  char line[256]; int c = 0, found = -1;
+  if (fgets(line, sizeof line, f)) while (fgets(line, sizeof line, f)) {
+    unsigned h; int x0, y0, x1, y1, m;
+    if (sscanf(line, "%u %d %d %d %d %d", &h, &x0, &y0, &x1, &y1, &m) != 6 || m) continue;
+    if (c++ == nth) { *handle = h; *visible = (Box){ x0, y0, x1, y1 }; found = 0; break; }
+  }
+  fclose(f);
+  return found;
+}
+
+/* Another task's open window under a point on the screen (each task's windows as it published them, the top first),
+ * or 0: where a drag out of a window ended, when OSSys says only that it was over another program. */
+uint32_t tasks_window_at(int32_t x, int32_t y) {
+  if (slot == 0xF) return 0;
+  int all[MAXSLOT]; int c = live_slots(all);
+  for (int k = 0; k < c; k++) {
+    if (all[k] == slot) continue;
+    char p[600]; snprintf(p, sizeof p, "%s/%d.info", dir, all[k]);
+    FILE *f = fopen(p, "r"); if (!f) continue;
+    char line[256]; uint32_t found = 0;
+    if (fgets(line, sizeof line, f)) while (!found && fgets(line, sizeof line, f)) {
+      unsigned h; int x0, y0, x1, y1, m;
+      if (sscanf(line, "%u %d %d %d %d %d", &h, &x0, &y0, &x1, &y1, &m) == 6 && x >= x0 && x < x1 && y >= y0 && y < y1) found = h;
+    }
+    fclose(f);
+    if (found) return found;
+  }
+  return 0;
+}
+
+int tasks_list(uint32_t *handles, char names[][32], int max) {
+  if (slot == 0xF) { if (max < 1) return 0; handles[0] = task_handle; snprintf(names[0], 32, "%s", task_name); return 1; }
+  int all[MAXSLOT]; int c = live_slots(all), out = 0;
+  for (int k = 0; k < c && out < max; k++) {
+    char p[600]; snprintf(p, sizeof p, "%s/%d.info", dir, all[k]);
+    FILE *f = fopen(p, "r"); if (!f) continue;
+    char line[64] = ""; if (!fgets(line, sizeof line, f)) line[0] = 0;
+    fclose(f);
+    line[strcspn(line, "\n")] = 0;
+    handles[out] = handle_of_slot(all[k]); snprintf(names[out], 32, "%s", line); out++;
+  }
+  return out;
+}
+
+/* Wimp_StartTask: another riscos process, a task of its own (one process a task), with the same modules and root. */
+uint32_t tasks_start(const char *command) {
+  char cmd[1024]; snprintf(cmd, sizeof cmd, "%s", command);
+  char *argv[64]; int argc = 0;
+  const char *self = access("/proc/self/exe", X_OK) == 0 ? "/proc/self/exe" : "/usr/bin/riscos";
+  argv[argc++] = (char *)"riscos";
+  if (modules_dir[0]) { argv[argc++] = (char *)"-modules"; argv[argc++] = modules_dir; }
+  argv[argc++] = (char *)"-root"; argv[argc++] = fs_root;
+  for (char *t = strtok(cmd, " "); t && argc < 62; t = strtok(0, " ")) argv[argc++] = t;
+  argv[argc] = 0;
+  pid_t pid;
+  if (posix_spawn(&pid, self, 0, 0, argv, environ) != 0) return 0;
+  return (uint32_t)pid;
+}
