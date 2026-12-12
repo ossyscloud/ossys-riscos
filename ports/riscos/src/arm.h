@@ -40,12 +40,16 @@ typedef struct Arm {
   uint32_t abort_addr;   /* the address that faulted */
   int abort_kind;        /* 0 data, 1 prefetch, 2 undefined instruction, 3 address exception */
   uint32_t abort_pc;     /* the instruction that faulted */
+  /* While enter26_hi is set: code in [enter26_lo, enter26_hi) reached in the 32-bit user mode is a 26-bit program's,
+   * entered from the 32-bit library, and kernel_enter26 puts it back in the 26-bit user mode. */
+  uint32_t enter26_lo, enter26_hi;
 } Arm;
 
 /* What the kernel supplies to the interpreter. */
 void kernel_swi(Arm *s, uint32_t number);           /* r[15] is the return address; may change it */
 void kernel_exception(Arm *s, int kind, uint32_t pc, uint32_t addr); /* an abort or undefined instruction */
 void kernel_poll(Arm *s);                           /* called every few hundred thousand instructions */
+void kernel_enter26(Arm *s);                        /* r[15] is the address entered (see enter26_lo); may change it */
 
 void arm_reset(Arm *s);
 void arm_set_mode(Arm *s, uint32_t mode);           /* switches the banked registers */

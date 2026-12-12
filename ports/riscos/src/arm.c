@@ -243,6 +243,10 @@ void arm_run(Arm *s) {
       pc = R[15];
     }
     if (__builtin_expect(!fpage || ((pc ^ fbase) >> PAGE_SHIFT), 0)) {
+      /* (Only where the page changes: the 32-bit library calling into a 26-bit program always crosses pages.) */
+      if (s->enter26_hi && pc - s->enter26_lo < s->enter26_hi - s->enter26_lo && (s->cpsr & 0x1F) == MODE_USR) {
+        R[15] = pc; kernel_enter26(s); pc = R[15];
+      }
       fbase = pc & ~(PAGE_SIZE - 1); fpage = mem_page[pc >> PAGE_SHIFT];
       if (!fpage) { fbase = 1; R[15] = pc + 8; fault(s, 1, pc, pc); }
     }

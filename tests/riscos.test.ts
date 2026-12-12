@@ -5,7 +5,7 @@
 // (pnpm ports riscos) is skipped without them. Moved from the base's packages/riscos/test with the component.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
@@ -158,6 +158,22 @@ describe.skipIf(!haveGcc || !haveModules || !have26)("26-bit C programs through 
       sums.push(sha256(readFileSync(join(root, "sprites2,ff9"))));
     }
     expect(sums).toEqual([SPR37_SUM, SPR37_SUM]);
+  }, 60_000);
+
+  // The Wimp's 26-bit test application, under the recording Wimp: its event handlers, called back by RISC_OSLib in
+  // the library, run in the 26-bit mode, so a test made before a call is still there after it (Norcroft's APCS-R
+  // code counts on MOVS pc, lr giving back the flags) and a select click on its bar icon opens its window. In the
+  // 32-bit mode, the click was dropped: so were the ROL !Draw's and !Paint's of RISC OS 4.
+  it.skipIf(!existsSync(new URL("!WTest/!Run,feb", old)))("runs the Wimp's 26-bit test application: a click on its bar icon opens its window, and Quit ends it", () => {
+    const root = join(dir, "wt");
+    cpSync(new URL("!WTest", old).pathname, join(root, "!WTest"), { recursive: true });
+    writeFileSync(join(root, "s"), "iconbar 4\nnull\niconbar 2\nmenu 1\n");
+    const log = join(root, "log");
+    const r = run(root, ["-run", join(root, "!WTest/!Run,feb")], { RISCOS_WIMP: "record", RISCOS_WIMP_LOG: log, RISCOS_WIMP_SCRIPT: join(root, "s") });
+    expect(r.status).toBe(0);
+    const after = readFileSync(log, "latin1").split("script: iconbar 4\n")[1] ?? "";
+    expect(after).toMatch(/^Wimp_Poll -> Mouse_Click 200,50 buttons 4 window &FFFFFFFE icon 0\nWimp_GetWindowState &F00001\nWimp_OpenWindow &F00001 /);
+    expect(after).toMatch(/0 "Info" warning\n {4}1 "Quit"\nscript: menu 1\nWimp_Poll -> Menu_Selection 1\nWimp_CloseDown\n/);
   }, 60_000);
 });
 
@@ -426,10 +442,12 @@ describe.skipIf(!ready)("riscos on the whole stack", () => {
       "SYS \"OS_File\",18,\"result\",&FFF",
       "SYS \"OS_File\",23,\"result\" TO t%,,,,len%,,type%",
       "PRINT \"type &\";~type%;\", \";len%;\" bytes\"",
+      // (The C library's exit reads the return code's limit so, as text: a number's four bytes failed every code.)
+      "DIM b% 8:SYS \"OS_ReadVarVal\",\"Sys$RCLimit\",b%,8,0,0 TO ,,l%:b%?l%=13:PRINT \"limit \";$b%",
       "",
     ].join("\n"));
     const out = await s.run("/usr/bin/riscos -quit prog", 60_000);
-    expect(out).toBe("Program renumbered\n        42 1024 RISC 3141\nsquares 1 4 9 16 25\ntype &FFF, 34 bytes\n");
+    expect(out).toBe("Program renumbered\n        42 1024 RISC 3141\nsquares 1 4 9 16 25\ntype &FFF, 34 bytes\nlimit 256\n");
     // BASIC's OPENOUT made it as data; set to Text, its type is kept as the ,xxx suffix.
     expect(await get("home/result,fff")).toHaveLength(34);
   }, 90_000);

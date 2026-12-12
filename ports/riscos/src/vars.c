@@ -299,7 +299,9 @@ err_t swi_vars(uint32_t n) {
       if (verbose > 1) fprintf(stderr, "[var]  %s%s\n", name, v ? "" : " (unset)");
       if (!v) { cpu.r[2] = 0; return mkerr(0x124, "System variable '%s' not found", name); }
       char val[1024]; int len;
-      int expand = cpu.r[4] == 3;
+      /* Sys$ReturnCode and Sys$RCLimit are the kernel's code variables, read as decimal text whatever is asked: the C
+       * library's exit reads the limit so, and took "\0\1\0\0" for a limit of 0 ("Return code too large"). */
+      int expand = cpu.r[4] == 3 || (v->type == VT_NUMBER && (!strcasecmp(v->name, "Sys$ReturnCode") || !strcasecmp(v->name, "Sys$RCLimit")));
       if (v->type == VT_NUMBER && !expand) { memcpy(val, v->value, 4); len = 4; }
       else len = value_of(v, val, sizeof val, expand);
       cpu.r[3] = v->gname;

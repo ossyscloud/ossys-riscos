@@ -143,7 +143,8 @@ export async function buildAddon(cache: string, out: string): Promise<{ file: st
   }
   if (existsSync(join(modDir, 'SystemFont'))) add('System/Modules/SystemFont', readFileSync(join(modDir, 'SystemFont')), { name: 'System font (the Kernel\'s)', origin: ORIGIN_ROM, licence: 'Apache-2.0' });
   const old = join(cache, 'Tools/26bit');
-  if (existsSync(old)) for (const f of readdirSync(old).sort())
+  // (Files only: the Wimp's test application, a directory beside them, is for the tests and not carried.)
+  if (existsSync(old)) for (const f of readdirSync(old, { withFileTypes: true }).filter((e) => e.isFile()).map((e) => e.name).sort())
     add(`Tools/26bit/${f}`, readFileSync(join(old, f)), { name: `26-bit test program ${f}`, origin: ORIGIN_SRC, licence: f.startsWith('makegen') ? 'Apache-2.0' : licenceOf('SpriteExtend') });
   // The licences.
   add('Licences/Apache-2.0', await apacheText(dl), null);

@@ -235,7 +235,9 @@ int wimp_pieces(int i, const Box *from, int nfrom, Box *out, int max) { return v
  * units a pixel (OSSys's windows: the desktop's size), which is what the program is told it runs in. */
 int wimp_scr_w = 1024, wimp_scr_h = 768;
 void ensure_screen(void) {
-  if (screen_on) return;
+  /* (A screen a program turned on before it became a Wimp task, as SpriteExtend does when RMEnsured at its start, is
+   * in another mode: the Wimp's mode is selected all the same, as RISC OS's desktop has its own.) */
+  if (screen_on && cur_mode.xres == wimp_scr_w && cur_mode.yres == wimp_scr_h && cur_mode.log2bpp == 5) return;
   uint32_t b = KBUF_BASE + 0x5000;
   uint32_t sel[] = { 1, (uint32_t)wimp_scr_w, (uint32_t)wimp_scr_h, 5, 0xFFFFFFFFu, 4, 1, 5, 1, 0xFFFFFFFFu };
   mem_write(b, sel, sizeof sel);

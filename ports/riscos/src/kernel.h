@@ -42,6 +42,7 @@ int shim26_is_veneer(uint32_t num);
 void shim26_call(uint32_t num);
 void shim26_return(void);
 err_t shim26_lib_init(void);
+void shim26_reset(void);
 
 /* The environment handlers of OS_ChangeEnvironment. */
 enum { ENV_MEMLIMIT, ENV_UNDEF, ENV_PABORT, ENV_DABORT, ENV_ADDREX, ENV_OTHER, ENV_ERROR, ENV_CALLBACK, ENV_BREAK,

@@ -80,7 +80,7 @@ err_t cli_run_file(const char *name, const char *tail) {
       task_is26 = is26;
       snprintf(env_cmdline, sizeof env_cmdline, "%s", cmdline);
       if (verbose) fprintf(stderr, "[riscos] running %s (%s-bit)\n", host, is26 ? "26" : "32");
-      env_defaults();
+      env_defaults(); shim26_reset();
       enter_user(APP_BASE, is26 ? MODE_USR26 : MODE_USR);
     }
     case 0xFFC: {                                  /* Utility: a transient in the RMA, called with the tail */
@@ -312,7 +312,7 @@ static err_t c_go(const char *t) {
   if (*w && *w != ';') addr = (uint32_t)strtoul(w, 0, 16); else r = t;
   if (*r == ';') r++;
   snprintf(env_cmdline, sizeof env_cmdline, "Go %s", r);
-  env_defaults();
+  env_defaults(); shim26_reset();
   enter_user(addr, task_is26 ? MODE_USR26 : MODE_USR);
 }
 static err_t c_load(const char *t) {

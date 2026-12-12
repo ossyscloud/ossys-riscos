@@ -152,7 +152,8 @@ const TOOLS: Record<string, string> = {
 
 // 26-bit C programs for the shim's tests (Apache 2.0), from RISC OS Open's IOMD source tree, when that archive has been
 // put in .cache/riscos/dl by hand (it is large, and its address changes with each build): makegen, and SpriteExtend's
-// test programs with the sprite file they read. Without it, those tests are skipped.
+// test programs with the sprite file they read, and the Wimp's test application (a 26-bit desktop task). Without it,
+// those tests are skipped.
 export const SRC_TAR = 'src-iomd-dev.tar.bz2';
 export const SRC_TAR_SHA256 = '2d40f7b082323f15951becb4f018f9c010a88bda07bd9ce40e0e97bbc658cfaf';
 const SRC_PROGRAMS: Record<string, string> = {
@@ -160,6 +161,11 @@ const SRC_PROGRAMS: Record<string, string> = {
   'IOMDHAL/RiscOS/Sources/Video/Render/SprExtend/Test/spr37,ff8': 'spr37,ff8',
   'IOMDHAL/RiscOS/Sources/Video/Render/SprExtend/Test/spr56,ff8': 'spr56,ff8',
   'IOMDHAL/RiscOS/Sources/Video/Render/SprExtend/Test/Sprites3,ff9': 'Sprites3,ff9',
+  'IOMDHAL/RiscOS/Sources/Desktop/Wimp/TestO/!Test/!Run,feb': '!WTest/!Run,feb',
+  'IOMDHAL/RiscOS/Sources/Desktop/Wimp/TestO/!Test/!RUNIMAGE,ff8': '!WTest/!RunImage,ff8',
+  'IOMDHAL/RiscOS/Sources/Desktop/Wimp/TestO/!Test/!Sprites,ff9': '!WTest/!Sprites,ff9',
+  'IOMDHAL/RiscOS/Sources/Desktop/Wimp/TestO/!Test/Templates,fec': '!WTest/Templates,fec',
+  'IOMDHAL/RiscOS/Sources/Desktop/Wimp/TestO/!Test/sprites,ff9': '!WTest/Sprites,ff9',
 };
 
 function extractSourcePrograms(tar: string, to: string): boolean {
@@ -168,7 +174,7 @@ function extractSourcePrograms(tar: string, to: string): boolean {
   if (hash !== SRC_TAR_SHA256) throw new Error(`${tar}: sha256 ${hash}, expected ${SRC_TAR_SHA256}`);
   mkdirSync(to, { recursive: true });
   // Node has no bzip2: Python's tarfile reads it.
-  const script = 'import sys,tarfile\nt=tarfile.open(sys.argv[1])\nfor a,b in zip(sys.argv[3::2],sys.argv[4::2]):\n  open(sys.argv[2]+"/"+b,"wb").write(t.extractfile(a).read())\n';
+  const script = 'import os,sys,tarfile\nt=tarfile.open(sys.argv[1])\nfor a,b in zip(sys.argv[3::2],sys.argv[4::2]):\n  p=sys.argv[2]+"/"+b\n  os.makedirs(os.path.dirname(p),exist_ok=True)\n  open(p,"wb").write(t.extractfile(a).read())\n';
   const args = Object.entries(SRC_PROGRAMS).flat();
   const r = spawnSync('python3', ['-I', '-c', script, tar, to, ...args], { encoding: 'utf8' });
   if (r.status !== 0) throw new Error(`extracting from ${tar}: ${r.stderr}`);

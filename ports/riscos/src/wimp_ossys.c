@@ -306,6 +306,21 @@ static void be_opened(int i, int first) {
   (void)first;
   Win *w = &wins[i]; OWin *o = &ow[i];
   Box v = win_visible(w);
+  if (w->as_menu) {
+    /* A dialogue box opened from a menu is kept on the screen with its title bar, as the Wimp keeps menus: one from
+     * the icon bar's menu is placed by the task from a pointer the bar's click did not give. (Each time it is opened:
+     * a task that opens it again where it first asked would otherwise move it to and fro with the desktop.) */
+    int32_t dx = 0, dy = 0, rw = 2 * roomw, rh = 2 * roomh;
+    if (v.x1 + 2 > rw) dx = rw - 2 - v.x1;
+    if (v.x0 + dx < 2) dx = 2 - v.x0;
+    if (v.y1 + 44 > rh) dy = rh - 44 - v.y1;
+    if (v.y0 + dy < 2) dy = 2 - v.y0;
+    if (dx || dy) {
+      for (int k = 0; k < 4; k++) wrw(w->def, 4 * k, (uint32_t)(rdw(w->def, 4 * k) + (k & 1 ? dy : dx)));
+      v = win_visible(w);
+      w->ninval = 0; wimp_invalidate(i, (Box){ -0x7FFFFFF, -0x7FFFFFF, 0x7FFFFFF, 0x7FFFFFF });   /* (redrawn where it now is) */
+    }
+  }
   int sw = (v.x1 - v.x0) >> 1, sh = (v.y1 - v.y0) >> 1;
   if (sw > W()) sw = W();
   if (sh > H()) sh = H();
@@ -385,7 +400,7 @@ static void told(int i, Box v, int32_t sx, int32_t sy) {
 /* ------------------------------------------------------------------------------------------------ menus */
 
 #define MAXENT 256
-static struct { int path[8], depth; uint32_t entry, sub; int warn; } ent[MAXENT];
+static struct { int path[8], depth; uint32_t entry, sub; int warn, window; } ent[MAXENT];
 static int nent, menu_prefix[16], nprefix;
 
 static void entry_text(uint32_t e, char *t, int size) {
@@ -412,6 +427,8 @@ static void walk(uint32_t m, int parent, const int *path, int depth) {
     ent[n].entry = e; ent[n].sub = sub;
     /* A warning, or a dialogue box: acts when chosen (the interim). */
     ent[n].warn = sub != 0xFFFFFFFFu && ((f & 8) || !is_menu(sub));
+    /* A window as the submenu, with no warning asked for: the Wimp opens it itself and the task hears nothing. */
+    ent[n].window = sub != 0xFFFFFFFFu && !(f & 8) && wimp_by_handle(sub) >= 0;
     entry_text(e, texts[n], sizeof texts[n]); to_utf8(texts[n], sizeof texts[n]);
     /* "Save   F3": the keys written after a gap go where OSSys's menus show keys. */
     char *gap = strstr(texts[n], "  "); keys[n][0] = 0;
@@ -469,6 +486,7 @@ static void menu_choice(int index, const char *text, int keep) {
   for (int k = 0; k < nprefix && ev.npath < 15; k++) ev.path[ev.npath++] = menu_prefix[k];
   for (int k = 0; k < ent[index].depth && ev.npath < 15; k++) ev.path[ev.npath++] = ent[index].path[k];
   ptr.buttons = keep ? 1 : 4;
+  if (ent[index].window) { wimp_open_menu_window(wimp_by_handle(ent[index].sub), menu_x, menu_y); return; }
   if (ent[index].warn) {
     ev.kind = BE_MENU_WARN; ev.sub = ent[index].sub; ev.x = menu_x; ev.y = menu_y;
     memcpy(menu_prefix, ev.path, sizeof(int) * (size_t)ev.npath); nprefix = ev.npath;
@@ -1236,6 +1254,8 @@ static int be_start(void) {
   /* Tasks names the task (the process is riscos) by its first thread's name, given as prctl would give it. */
   ossys_handle pr;
   if (task_name[0] && ossys_lookup(OSSYS_KERNEL_PROCESS, &pr) == 0) { ossys_kernel_error_t kerr; ossys_kernel_process_name_thread(pr, (uint32_t)getpid(), task_name, &kerr); ossys_drop(pr); }
+  if (screen_on) wlog("  (the screen was on already, %dx%d at %d bits: the Wimp's mode is selected)", cur_mode.xres, cur_mode.yres, 1 << cur_mode.log2bpp);
+  win_close();                                                    /* (the screen's own window, if a program drew before) */
   win_suppressed = 1; win_wimp_mode = 1; win_poll_hook = pump;
   wimp_scr_w = roomw; wimp_scr_h = roomh;
   ensure_screen();

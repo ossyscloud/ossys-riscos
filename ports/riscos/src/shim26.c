@@ -13,12 +13,15 @@
  *    APCS-R's MOVS pc, lr would. The arguments, the stack and R0 to R3 pass untouched, so stacked arguments work.
  *  - from then on the task's handlers are entered in the 32-bit user mode (they are the library's).
  *
- * Callbacks the library makes into the program (main itself, qsort's comparison, atexit, signal handlers) run the
- * program's code in the 32-bit user mode: APCS-R code is APCS-32 code but for what it does with R15's PSR bits, so
- * code that reads the flags out of R15, or sets them with TEQP or by MOVS pc, lr for its own caller, does not
- * behave as on a 26-bit machine inside a callback. Calls back into the library from there go through the same
- * veneers. A longjmp out of nested calls leaves entries on the shadow stack; a return finds its own by the stack
- * pointer (APCS keeps it across a call), so stale entries are dropped then.
+ * Callbacks the library makes into the program (main itself, qsort's comparison, atexit, signal handlers, the
+ * event handlers RISC_OSLib calls) put the program back in the 26-bit user mode: the interpreter notices the
+ * 32-bit user mode reaching the application space (kernel_enter26), and a call, whose return lies in the library
+ * out of a 26-bit PC's reach, is given a return trap in R14 with the flags, as BL would have saved them, and noted
+ * on the same shadow stack. So the program's code always runs as on a 26-bit machine: Norcroft's APCS-R code
+ * counts on a call giving back the caller's flags (MOVS pc, lr), and a test made before a call is read after it.
+ * A jump that is no call (a longjmp, whose R14 is the program's own) only changes the mode. A longjmp out of nested
+ * calls leaves entries on the shadow stack; a return finds its own by the stack pointer (APCS keeps it across a
+ * call), so stale entries are dropped then.
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #include "kernel.h"
 #include <string.h>
@@ -63,9 +66,29 @@ void shim26_return(void) {
     raise_error(e, cpu.r[15]);
   }
   Frame f = shadow[--nshadow];
-  if ((f.mode & 0x10) == 0) arm_set_mode(&cpu, f.mode);
+  arm_set_mode(&cpu, f.mode);
   arm_set_flags(&cpu, f.flags);
   cpu.r[15] = f.ret;
+}
+
+/* The 32-bit library entering the program's code (see the top): back to the 26-bit user mode, and a call's return
+ * through the trap. */
+void kernel_enter26(Arm *s) {
+  uint32_t lr = s->r[14];
+  arm_set_mode(s, MODE_USR26);                                    /* (the same registers as the 32-bit user mode) */
+  if (lr & ~PC26_MASK & ~3u) {                                    /* beyond a 26-bit PC: a call from the library */
+    Frame f = { lr, s->cpsr & 0xF0000000u, MODE_USR, s->r[13] };
+    while (nshadow && shadow[nshadow - 1].sp < f.sp) nshadow--;
+    if (nshadow == (int)(sizeof shadow / sizeof *shadow)) { memmove(shadow, shadow + 1, sizeof shadow - sizeof *shadow); nshadow--; }
+    shadow[nshadow++] = f;
+    s->r[14] = arm_r15_26(s, TRAP_ADDR(TRAP_VENEER_RET));
+  }
+}
+
+/* A new program, or none: the shim is off until it starts the library through LibInitAPCS_R. */
+void shim26_reset(void) {
+  shim26_active = 0; nveneers = 0; nshadow = 0;
+  cpu.enter26_lo = cpu.enter26_hi = 0;
 }
 
 /* SharedCLibrary_LibInitAPCS_R, answered by starting the library as for APCS-32 on vectors of ours. */
@@ -109,5 +132,6 @@ err_t shim26_lib_init(void) {
   /* The task's handlers are now the library's, which run in the 32-bit modes. */
   task_is26 = 0;
   shim26_active = 1;
+  cpu.enter26_lo = APP_BASE; cpu.enter26_hi = RMA_BASE;
   return 0;
 }

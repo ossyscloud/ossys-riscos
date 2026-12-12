@@ -1000,7 +1000,7 @@ int kernel_main(const char *command) {
   if (k == TOP_SUPERVISOR && top_by_exit && obey_pending()) {
     /* An application that an Obey file started has ended: the Obey file goes on. */
     top_by_exit = 0; ncallbacks = 0;
-    env_defaults(); task_is26 = 0;
+    env_defaults(); task_is26 = 0; shim26_reset();
     arm_set_mode(&cpu, MODE_SVC); reset_stacks();
     err_t e = obey_continue();
     vdu_flush();
@@ -1015,7 +1015,7 @@ int kernel_main(const char *command) {
     fs_close_all();
     ncallbacks = 0;
     if (oneshot) { vdu_flush(); return top_status; }
-    env_defaults();
+    env_defaults(); shim26_reset();
   }
   if (k == TOP_START && command) {
     oneshot = 1;

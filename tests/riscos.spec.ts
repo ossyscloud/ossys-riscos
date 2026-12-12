@@ -167,6 +167,7 @@ test("the ROM's !Help, a Toolbox application, in OSSys windows", async ({ page }
   await expect(icon).toHaveCount(0, { timeout: 20_000 });
   await term.locator(".title").click();
   // (The Toolbox's own event for each choice, which it sends itself as a message.)
+  await term.locator(".title").click();
   expect(await typeCommand(page, text, "grep -c 'Wimp_Poll.* -> User_Message action &44EC0' /tmp/r4c-help.log")).toMatch(/^[3-9]\n/);
 });
 
@@ -277,6 +278,7 @@ test("the ROM's !Edit in OSSys windows: the icon bar, typing, the menu, saving, 
   expect(saved).toContain("dropped in\n");
   expect(saved).toContain("pasted in");
   // (The Terminal taking the keyboard took the caret from Edit, and a click in its window gave it back.)
+  await term.locator(".title").click();
   expect(await typeCommand(page, text, "grep -c 'Wimp_Poll -> Lose_Caret' /tmp/r4b-edit.log; grep -c 'Wimp_Poll -> Gain_Caret' /tmp/r4b-edit.log")).toMatch(/^[1-9]\d*\n[1-9]\d*\n?$/);
 });
 
@@ -285,6 +287,8 @@ test("the ROM's !Edit in OSSys windows: the icon bar, typing, the menu, saving, 
 // pointer on null events, shows in the sprite's window as it is drawn. A press that comes with the movement
 // into a window is a click; a click in the sprite's window leaves the tools window above it; the colour pane is
 // stacked with the sprite's window. A click on its title bar, while it has the keyboard, reaches the task's stack.
+// It is started from an Obey file that turns the screen on first (a mode change), as a disc Paint's start does: the
+// Wimp still takes its own mode and OSSys's windows, leaving no window of the screen behind.
 test("the ROM's !Paint in OSSys windows: a sprite of a typed size, and a pencil stroke", async ({ page }) => {
   test.setTimeout(240_000);
   await page.goto("/");
@@ -297,9 +301,12 @@ test("the ROM's !Paint in OSSys windows: a sprite of a typed size, and a pencil 
   await expect(text).toHaveText(/\$ $/, { timeout: 20_000 });
   const probe = await typeCommand(page, text, "test -f /usr/lib/riscos/Modules/Index && echo modules-yes || echo modules-no");
   test.skip(!/odules-yes\s*$/.test(probe), "the RISC OS modules are not in this image");
-  await typeCommand(page, text, "RISCOS_WIMP_LOG=/tmp/r4c-paint.log riscos Run 'Resources:$.Apps.!Paint' </dev/null &");
+  await typeCommand(page, text, "printf 'Echo <22><28>\\nRun Resources:$.Apps.!Paint\\n' >/tmp/p,feb; RISCOS_WIMP_LOG=/tmp/r4c-paint.log riscos -run /tmp/p,feb </dev/null &");
   const icon = page.locator('#iconbar .icon[data-icon-name="Paint"]');
   await expect(icon).toBeVisible({ timeout: 90_000 });
+  await term.locator(".title").click();
+  expect(await typeCommand(page, text, "grep -c 'the screen was on already' /tmp/r4c-paint.log")).toMatch(/^1\n/);
+  await expect(page.locator('.window[data-kind="canvas"] .title', { hasText: /^Run / })).toHaveCount(0);
   await term.locator(".titlebar .back").click();
   await icon.click();
   const canvasTitled = (title: string | RegExp) => page.locator('.window[data-kind="canvas"]').filter({ has: page.locator(".title", { hasText: title }) });
@@ -489,5 +496,6 @@ test("a save from the ROM's !Edit into OSSys's Edit and back, through a pipe wit
   await term.locator(".title").click();
   await expect.poll(() => typeCommand(page, text, "grep -c 'RAMTransmit of 29 bytes' /tmp/r4d-edit.log"), { timeout: 30_000 }).toMatch(/^[1-9]/);
   // Both ways through the pipe: nothing was made in /tmp.
+  await term.locator(".title").click();
   expect(await typeCommand(page, text, "grep -c \"through the transfer's pipe\" /tmp/r4d-edit.log; grep -c 'handed over through a pipe' /tmp/r4d-edit.log; ls /tmp/Scrap /tmp/Untitled.txt 2>&1 | grep -c 'No such'")).toMatch(/^1\n1\n2\n/);
 });

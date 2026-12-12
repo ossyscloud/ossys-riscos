@@ -384,7 +384,7 @@ static err_t enter(Mod *m, const char *params) {
   uint32_t fo = hdr(m, 48), flags = fo ? mem_rd32(m->base + fo) : 0;
   extern int task_is26;
   task_is26 = !(flags & 1);
-  env_defaults();
+  env_defaults(); shim26_reset();
   cpu.r[12] = m->pw;
   cpu.r[0] = 0;
   enter_user(m->base + start, task_is26 ? MODE_USR26 : MODE_USR);
