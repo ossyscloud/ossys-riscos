@@ -358,6 +358,20 @@ static void open_window(int i, uint8_t nb[28]) {
   if (ex1 > ex0 && vw > ex1 - ex0) wrw(nb, 8, (uint32_t)(rdw(nb, 0) + (ex1 - ex0)));
   if (ey1 > ey0 && vh > ey1 - ey0) wrw(nb, 4, (uint32_t)(rdw(nb, 12) - (ey1 - ey0)));
   vw = rdw(nb, 8) - rdw(nb, 0); vh = rdw(nb, 12) - rdw(nb, 4);
+  /* On the screen, as the Wimp keeps a window unless its flags let it go off (bit 6): templates made on a bigger
+     screen (WinEd's Monitor and Icon picker) ask for places beyond this one. Room is left for the title bar. */
+  if (!(win_flags(w) & 0x40)) {
+    int32_t sw = 2 * wimp_scr_w, sh = 2 * wimp_scr_h - ((win_flags(w) & 0x04000000u) ? 44 : 0);
+    int32_t x0 = rdw(nb, 0), y1 = rdw(nb, 12);
+    if (x0 + vw > sw) x0 = sw - vw;
+    if (x0 < 0) x0 = 0;
+    if (y1 > sh) y1 = sh;
+    if (y1 - vh < 0) y1 = vh < sh ? vh : sh;
+    if (x0 != rdw(nb, 0) || y1 != rdw(nb, 12)) {
+      wlog("  (kept on the screen: &%X at %d,%d rather than %d,%d)", w->handle, x0, y1, rdw(nb, 0), rdw(nb, 12));
+      wrw(nb, 0, (uint32_t)x0); wrw(nb, 8, (uint32_t)(x0 + vw)); wrw(nb, 12, (uint32_t)y1); wrw(nb, 4, (uint32_t)(y1 - vh));
+    }
+  }
   int32_t sx = rdw(nb, 16), sy = rdw(nb, 20);
   if (ex1 > ex0) { if (sx > ex1 - vw) sx = ex1 - vw; if (sx < ex0) sx = ex0; }
   if (ey1 > ey0) { if (sy < ey0 + vh) sy = ey0 + vh; if (sy > ey1) sy = ey1; }
@@ -922,10 +936,18 @@ err_t wimp_iconsprites(const char *file) {
 
 /* ------------------------------------------------------------------------------------------------ messages */
 
+/* A task handle cut to its low half, as RISC OS's Wimp takes one (the ColourPicker module keeps only that much of its
+   client's): every task's low half is the same here, so it can name only the task asking, in whose process the module
+   runs. */
+static uint32_t whole_task(uint32_t h) {
+  return h && !(h >> 16) && h == (task_handle & 0xFFFF) && wimp_by_handle(h) < 0 ? task_handle : h;
+}
+
 static err_t send_message(void) {
   uint32_t reason = cpu.r[0], b = cpu.r[1], to = cpu.r[2];
   int32_t icon = (int32_t)cpu.r[3];
   wlog("Wimp_SendMessage %s action &%X to &%X icon %d", reason_name(reason), reason >= 17 ? mem_rd32(b + 16) : 0, to, icon);
+  to = whole_task(to);
   uint8_t m[256]; memset(m, 0, sizeof m);
   uint32_t size = reason >= 17 ? mem_rd32(b) : 256;
   if (size > 256) size = 256;
@@ -1494,6 +1516,7 @@ err_t swi_taskmanager(uint32_t n) {
   switch (n & 63) {
     case 0: {                                                     /* TaskNameFromHandle */
       uint32_t hs[64]; char nm[64][32]; int c = tasks_list(hs, nm, 64);
+      cpu.r[0] = whole_task(cpu.r[0]);
       for (int i = 0; i < c; i++) if (hs[i] == cpu.r[0]) { uint32_t a = KBUF_BASE + 0x5300; mem_write(a, nm[i], (uint32_t)strlen(nm[i]) + 1); cpu.r[0] = a; return 0; }
       return mkerr(0x288, "Task not known");
     }

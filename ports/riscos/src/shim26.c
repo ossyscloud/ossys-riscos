@@ -28,9 +28,10 @@
 
 #define MAX_VENEERS 4096
 static uint32_t target[MAX_VENEERS];
+static uint8_t splits[MAX_VENEERS];          /* the stack-extension entries, after which the stack pointer has moved */
 static int nveneers;
 
-typedef struct { uint32_t ret, flags, mode, sp; } Frame;
+typedef struct { uint32_t ret, flags, mode, sp, split; } Frame;
 static Frame shadow[512];
 static int nshadow;
 
@@ -48,7 +49,7 @@ void shim26_call(uint32_t num) {
   f.mode = cpu.cpsr & 0x1F;
   if (arm_is26(&cpu)) { f.ret = cpu.r[14] & PC26_MASK; f.flags = cpu.r[14] & 0xF0000000u; }
   else { f.ret = cpu.r[14]; f.flags = cpu.cpsr & 0xF0000000u; }
-  f.sp = cpu.r[13];
+  f.sp = cpu.r[13]; f.split = splits[k];
   /* Frames deeper than this call's stack pointer are dead (a longjmp went past them). */
   while (nshadow && shadow[nshadow - 1].sp < f.sp) nshadow--;
   if (nshadow == (int)(sizeof shadow / sizeof *shadow)) { memmove(shadow, shadow + 1, sizeof shadow - sizeof *shadow); nshadow--; }
@@ -60,8 +61,10 @@ void shim26_call(uint32_t num) {
 
 void shim26_return(void) {
   uint32_t sp = cpu.r[13];
-  while (nshadow && shadow[nshadow - 1].sp < sp) nshadow--;
-  if (!nshadow || shadow[nshadow - 1].sp != sp) {
+  /* The stack extension comes back on a new chunk of stack, its frame's stack pointer left behind on the old. */
+  int split = nshadow && shadow[nshadow - 1].split;
+  while (!split && nshadow && shadow[nshadow - 1].sp < sp) nshadow--;
+  if (!nshadow || (!split && shadow[nshadow - 1].sp != sp)) {
     err_t e = mkerr(0x1E6, "Internal error: a library call from 26-bit code returned with its stack changed");
     raise_error(e, cpu.r[15]);
   }
@@ -77,7 +80,7 @@ void kernel_enter26(Arm *s) {
   uint32_t lr = s->r[14];
   arm_set_mode(s, MODE_USR26);                                    /* (the same registers as the 32-bit user mode) */
   if (lr & ~PC26_MASK & ~3u) {                                    /* beyond a 26-bit PC: a call from the library */
-    Frame f = { lr, s->cpsr & 0xF0000000u, MODE_USR, s->r[13] };
+    Frame f = { lr, s->cpsr & 0xF0000000u, MODE_USR, s->r[13], 0 };
     while (nshadow && shadow[nshadow - 1].sp < f.sp) nshadow--;
     if (nshadow == (int)(sizeof shadow / sizeof *shadow)) { memmove(shadow, shadow + 1, sizeof shadow - sizeof *shadow); nshadow--; }
     shadow[nshadow++] = f;
@@ -123,6 +126,10 @@ err_t shim26_lib_init(void) {
     for (uint32_t i = 0; i < n[c]; i++) {
       if (nveneers == MAX_VENEERS) return mkerr(0x1E6, "Too many library entries for the 26-bit shim");
       target[nveneers] = mem_rd32(vec[c] + 4 * n[c] + 4 * i);
+      /* (_kernel_stkovf_split_0frame and _kernel_stkovf_split in the kernel's chunk, and the C library's names for
+         them, x$stack_overflow and x$stack_overflow_1) */
+      uint32_t id = mem_rd32(desc + 20u * (uint32_t)c);
+      splits[nveneers] = (id == 1 && (i == 27 || i == 28)) || (id == 2 && (i == 4 || i == 5));
       mem_wr32(base + 4 * i, 0xEF000000u | (VENEER_SWI_BASE + (uint32_t)nveneers));
       nveneers++;
     }

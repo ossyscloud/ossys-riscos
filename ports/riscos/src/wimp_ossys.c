@@ -93,7 +93,12 @@ static int press_win = -1; static int32_t menu_x = 200, menu_y = 600;
 static struct { int on, win; Box box; uint32_t window; int32_t x, y, icon; uint32_t at; int held; } after;   /* where a drag out ended */
 
 static BeEvent out[64]; static int nout;
-static void emit(const BeEvent *e) { if (nout < 64) out[nout++] = *e; }
+/* (A move after a move still waiting replaces it: a task following a stroke between polls takes input often, and only
+   where the pointer is now matters to what a move does.) */
+static void emit(const BeEvent *e) {
+  if (e->kind == BE_MOVE && nout && out[nout - 1].kind == BE_MOVE && out[nout - 1].win == e->win) { out[nout - 1] = *e; return; }
+  if (nout < 64) out[nout++] = *e;
+}
 
 /* RISC OS's alphabet (Latin-1) to OSSys's text (UTF-8), in place in a buffer of `size`; and back. */
 static void to_utf8(char *s, int size) {
@@ -671,7 +676,12 @@ static void drag_sent(const ossys_desktop_event_t *ev) {
       Box v = win_visible(&wins[j]);
       after.window = wins[j].handle; after.x = v.x0 + 2 * ev->x; after.y = v.y1 - 1 - 2 * ev->y;
       after.icon = wimp_which_icon(j, after.x, after.y);
+    } else if ((j = wimp_window_at(after.x, after.y)) >= 0 && wins[j].used && !wins[j].as_menu) {
+      /* Dropped where the desktop names no window: one of the task's own under the pointer, which followed the drag
+         (WinEd's icon picker, dragged to the window being edited). */
+      after.window = wins[j].handle; after.icon = wimp_which_icon(j, after.x, after.y);
     }
+    wlog("  (the drag ended: desktop window %d at %d,%d; for the task &%X icon %d at %d,%d)", (int)ev->index, ev->x, ev->y, after.window, after.icon, after.x, after.y);
   }
   int32_t mx = after.x - drag.x0, my = after.y - drag.y0;
   BeEvent e; memset(&e, 0, sizeof e); e.kind = BE_DRAG_END;
@@ -1083,10 +1093,10 @@ static void take(const ossys_desktop_input_event_t *ie) {
   switch (ev->kind) {
     case OSSYS_DESKTOP_EVENT_KIND_POINTER_DOWN: case OSSYS_DESKTOP_EVENT_KIND_POINTER_UP: case OSSYS_DESKTOP_EVENT_KIND_POINTER_MOVE: {
       if (i < 0) return;
-      /* (Where a drag out ended over another task's window stands until the next press, or a second: the moves and
-       * the release that follow it on the source's canvas are the desktop's own, and the task asks Wimp_GetPointerInfo
-       * after them to know where to send DataSave.) */
-      if (!after.held || ev->kind == OSSYS_DESKTOP_EVENT_KIND_POINTER_DOWN || monotonic_cs() - after.at > 100) after.on = 0;
+      /* (Where a drag out ended stands until the next press, or a second: the moves and the release that follow it on
+       * the source's canvas are the desktop's own, and the task asks Wimp_GetPointerInfo after them to know where to
+       * send DataSave, or which of its windows the drag ended in; Wimp_GetPointerInfo takes input itself.) */
+      if (ev->kind == OSSYS_DESKTOP_EVENT_KIND_POINTER_DOWN || monotonic_cs() - after.at > 100) after.on = 0;
       pointer_in(i, ev->x, ev->y);
       win_key_state(0, ie->modifiers, 1);
       int before = held, now = buttons_of(ie->buttons, ie->modifiers);
@@ -1255,6 +1265,9 @@ static int be_poll(int timeout_cs, BeEvent *e) {
 }
 
 static void be_pointer(PointerInfo *p) {
+  /* A task that follows the pointer while a button is held (Paint's and Draw's strokes) asks again and again without
+     polling: the desktop's input is taken here too, or the pointer would stand still until the next poll. */
+  if (started) pump();
   p->x = ptr.x; p->y = ptr.y; p->buttons = ptr.buttons; p->window = 0xFFFFFFFFu; p->icon = -1;
   if (after.on) { p->x = after.x; p->y = after.y; p->window = after.window; p->icon = after.icon; return; }
   if (ptr.bar >= 0) { p->window = 0xFFFFFFFEu; p->icon = bar_handle(ptr.bar); return; }
