@@ -66,7 +66,7 @@ err_t cli_run_file(const char *name, const char *tail) {
       uint32_t size;
       e = fs_load(name, 0xFFFFFFFFu, &size, 0); if (e) return e;
       if (APP_BASE + size > app_end) return mkerr(0x1E5, "No writeable memory at this address");
-      e = fs_load(host, APP_BASE, 0, 0); if (e) return e;
+      e = fs_load(name, APP_BASE, 0, 0); if (e) return e;   /* (by its RISC OS name: the host path is no RISC OS name outside $) */
       /* AIF: SWI OS_Exit at +16; its address mode word says 26 or 32 bits. */
       int is26 = 0;
       if (mem_rd32(APP_BASE + 16) == 0xEF000011u) {

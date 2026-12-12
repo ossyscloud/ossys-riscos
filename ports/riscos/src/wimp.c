@@ -43,6 +43,7 @@ uint8_t baricons[MAXBAR][36];
 int nbaricons;
 int wimp_inited;
 uint32_t task_handle = 0x00010001u;
+static int polled_since_start;                    /* whether the task has called Wimp_Poll since its Wimp_Initialise */
 char task_name[64];
 int menu_win = -1;
 uint32_t menu_tree;
@@ -1004,6 +1005,7 @@ err_t swi_wimp(uint32_t n) {
       wimp_start();
       tasks_join();
       task_handle = tasks_slot() == 0xF ? 0x00010001u : ((uint32_t)tasks_slot() << 24) | 0x10001u;
+      polled_since_start = 0;
       if (tasks_slot() != 0xF) next_ref = (uint32_t)tasks_slot() << 24 | 0x100;   /* references unique between tasks */
       vars_set("Wimp$State", "desktop", 0);
       ensure_pool();
@@ -1101,7 +1103,7 @@ err_t swi_wimp(uint32_t n) {
       wins[i].held = 0;
       return 0;
     }
-    case 7: case 33: return poll(k == 33);                        /* Poll, PollIdle */
+    case 7: case 33: polled_since_start = 1; return poll(k == 33);   /* Poll, PollIdle */
     case 8: {                                                     /* RedrawWindow */
       uint32_t h = mem_rd32(cpu.r[1]); int i = wimp_by_handle(h); if (i < 0) return bad_window(h);
       wlog("Wimp_RedrawWindow &%X", h);
@@ -1483,7 +1485,10 @@ err_t swi_hourglass(uint32_t n) {
   return 0;
 }
 
-/* TaskManager's SWIs (the TaskManager itself is OSSys's Tasks): the tasks the channel knows. */
+/* TaskManager's SWIs (the TaskManager itself is OSSys's Tasks): the tasks the channel knows. A task is not among them
+   to itself until it has polled once: RISC OS's TaskManager hears of a new task by the message its start broadcasts,
+   which it reads only when the new task gives way, and programs count on that (WinEd looks for another WinEd so, just
+   after its Wimp_Initialise, and would otherwise find itself). */
 err_t swi_taskmanager(uint32_t n) {
   wimp_setup();
   switch (n & 63) {
@@ -1494,6 +1499,7 @@ err_t swi_taskmanager(uint32_t n) {
     }
     case 1: {                                                     /* EnumerateTasks: R0 the index, R1 the buffer, R2 its size */
       uint32_t hs[64]; char nm[64][32]; int c = tasks_list(hs, nm, 64);
+      if (!polled_since_start) for (int k = 0; k < c; k++) if (hs[k] == task_handle) { memmove(hs + k, hs + k + 1, (size_t)(c - k - 1) * sizeof *hs); memmove(nm[k], nm[k + 1], (size_t)(c - k - 1) * sizeof nm[0]); c--; break; }
       int i = (int)cpu.r[0]; uint32_t b = cpu.r[1], left = cpu.r[2];
       for (; i < c && left >= 16; i++, b += 16, left -= 16) {
         uint32_t a = KBUF_BASE + 0x5400 + 32u * (uint32_t)(i & 31);

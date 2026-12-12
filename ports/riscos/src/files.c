@@ -874,6 +874,12 @@ static err_t os_fscontrol(void) {
     }
     case 5: case 6: case 7: case 8: case 9: case 24: case 32:
       return os_cli(r == 5 ? "Cat" : r == 9 ? "Info" : "Cat");
+    case 12: case 35: {
+      /* A filing system of a module's own (AddFS; RegisterImageFS for an image filing system such as ArcFS's archives):
+         FileSwitch here is the personality's, over OSSys's files, and takes none. */
+      return mkerr(0x1E6, r == 12 ? "Filing systems in modules are not supported: RISC OS files here are OSSys's own (OS_FSControl 12)"
+                                  : "Image filing systems in modules are not supported: RISC OS files here are OSSys's own (OS_FSControl 35)");
+    }
     default: return mkerr(0x1E6, "OS_FSControl %u not supported", r);
   }
 }

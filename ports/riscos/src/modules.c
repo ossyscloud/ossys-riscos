@@ -69,13 +69,78 @@ static void describe(Mod *m, const uint8_t *d, uint32_t len) {
   #undef W
 }
 
+static uint32_t le32(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+
+/* One of a squeezed module's two tables of words, each entry a step from the one before (the first from -1): a byte
+ * below 10 is a run of steps of one (0: a literal step follows, in four bytes for the first table, three for the
+ * second), up to 91 a step of 0 to 81, up to 173 a step in that byte and the next, and above in that byte and two more (the low byte first).
+ * Gives the position after it, or 0 if it runs past `end`. */
+static const uint8_t *sqz_table(const uint8_t *p, const uint8_t *end, uint32_t *t, uint32_t n, int four) {
+  uint32_t prev = 0xFFFFFFFFu, k = 0;
+  while (k < n) {
+    if (p >= end) return 0;
+    uint32_t b = *p++;
+    if (b == 0) {
+      if (p + 3 + four > end) return 0;
+      uint32_t v = p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (four ? (uint32_t)p[3] << 24 : 0); p += 3 + four;
+      t[k++] = prev += v;
+    } else if (b < 10) {
+      for (; b && k < n; b--) t[k++] = ++prev;
+    } else if (b < 92) t[k++] = prev += b - 10;
+    else if (b < 174) { if (p >= end) return 0; t[k++] = prev += (b - 92) << 8 | p[0]; p++; }
+    else { if (p + 2 > end) return 0; t[k++] = prev += (b - 174) << 16 | (uint32_t)p[1] << 8 | p[0]; p += 2; }
+  }
+  return p;
+}
+
+/* A squeezed module (the init entry's offset with its top bit set: the rest is the size of the squeezed module, whose
+ * last five words give the sizes of the module, of the code and of the tables, and the tables' lengths) as the module
+ * itself, as RISC OS's kernel expands one when it is loaded; 0 if it is not one or does not decode. The code is read
+ * backwards, a byte at a time, each byte two nibbles saying how the next two words (from the top down) are made:
+ * 0 a zero word, 1 a literal word, 2 to 8 an entry of the second table (with the next byte for its index's low half)
+ * shifted up a byte with a byte more, 9 to 15 an entry of the first table. */
+static uint8_t *unsqueeze(const uint8_t *d, uint32_t len, uint32_t *out_len) {
+  if (len < 28 || !(le32(d + 4) & 0x80000000u)) return 0;
+  uint32_t size = le32(d + 4) & 0x7FFFFFFFu;
+  if (size < 20 || size > len) return 0;
+  const uint8_t *end = d + size - 20;
+  uint32_t dsize = le32(end), esize = le32(end + 4), tsize = le32(end + 8), nshort = le32(end + 12), nlong = le32(end + 16);
+  if (tsize > (uint32_t)(end - d) || esize > (uint32_t)(end - d) - tsize || (dsize & 7) || dsize > 64u << 20 || nshort > 0x700 || nlong > 0x700) return 0;
+  const uint8_t *tab = end - tsize, *code = tab - esize;
+  uint32_t *shorts = calloc(nshort + nlong + 1, 4), *longs = shorts + nshort;
+  uint8_t *m = malloc(dsize + 1);
+  const uint8_t *rest = shorts && m ? sqz_table(tab, end, shorts, nshort, 1) : 0;
+  int ok = rest && sqz_table(rest, end, longs, nlong, 0);
+  uint8_t *at = m + dsize;
+  for (const uint8_t *q = tab; ok && q > code;) {
+    uint32_t pair = *--q, w[2];
+    for (int h = 0; h < 2 && ok; h++) {
+      uint32_t nib = h ? pair >> 4 : pair & 15;
+      if (nib >= 9) { if (q <= code) { ok = 0; break; } uint32_t i = (nib - 9) << 8 | *--q; ok = i < nshort; w[h] = ok ? shorts[i] : 0; }
+      else if (nib >= 2) { if (q - 2 < code) { ok = 0; break; } uint32_t i = (nib - 2) << 8 | *--q; ok = i < nlong; w[h] = ok ? longs[i] << 8 | *--q : 0; }
+      else if (nib == 0) w[h] = 0;
+      else { if (q - 4 < code) { ok = 0; break; } uint32_t v = *--q; v |= (uint32_t)*--q << 8; v |= (uint32_t)*--q << 16; v |= (uint32_t)*--q << 24; w[h] = v; }
+    }
+    if (!ok || at - 8 < m) { ok = 0; break; }
+    at -= 8;
+    for (int h = 0; h < 2; h++) { at[4 * h] = (uint8_t)w[h]; at[4 * h + 1] = (uint8_t)(w[h] >> 8); at[4 * h + 2] = (uint8_t)(w[h] >> 16); at[4 * h + 3] = (uint8_t)(w[h] >> 24); }
+  }
+  free(shorts);
+  if (!ok || at != m) { free(m); return 0; }
+  *out_len = dsize;
+  return m;
+}
+
 static uint8_t *read_host(const char *path, uint32_t *len) {
   int fd = open(path, O_RDONLY); if (fd < 0) return 0;
   struct stat st; if (fstat(fd, &st)) { close(fd); return 0; }
   uint8_t *d = malloc((size_t)st.st_size + 1);
   ssize_t n = read(fd, d, (size_t)st.st_size); close(fd);
   if (n != st.st_size) { free(d); return 0; }
-  *len = (uint32_t)n; return d;
+  *len = (uint32_t)n;
+  uint32_t ulen; uint8_t *u = unsqueeze(d, *len, &ulen);
+  if (u) { free(d); *len = ulen; return u; }
+  return d;
 }
 
 /* The index the fetch tool writes: one module a line, tab-separated: title, file, SWI base, prefix,
@@ -207,10 +272,26 @@ err_t module_ensure(const char *title) {
   return ensure_loaded(m);
 }
 
+/* Whether a module says it is 32-bit, as RISC OS 5's kernel asks before it takes one: a SWI chunk of the usual form,
+ * the later header fields word-aligned offsets within it, and bit 0 of the word its flags field points to. */
+static int says_32bit(const uint8_t *d, uint32_t len) {
+  if (len < 0x34) return 0;
+  uint32_t chunk = le32(d + 0x1C);
+  if ((chunk & 0xFF000000u) || (chunk & 63)) return 0;
+  for (uint32_t at = 0x20; at <= 0x30; at += 4) {
+    uint32_t o = le32(d + at);
+    if ((at != 0x24 && (o & 3)) || o >= len) return 0;
+  }
+  uint32_t f = le32(d + 0x30);
+  return f + 4 <= len && (le32(d + f) & 1);
+}
+
 err_t module_load_file(const char *host, const char *tail, uint32_t *base) {
   uint32_t len; uint8_t *d = read_host(host, &len);
   if (!d) return mkerr(0xD6, "File not found");
   Mod probe; memset(&probe, 0, sizeof probe); describe(&probe, d, len);
+  /* RISC OS 5 refuses a 26-bit module so, rather than have it fail when it runs. */
+  if (!says_32bit(d, len)) { free(d); return mkerr(0x10D, "Module '%s' is not 32-bit compatible", probe.title); }
   Mod *m = by_title(probe.title);
   if (m && m->base) { free(d); return mkerr(0x101, "Module %s is already loaded", probe.title); }   /* (RISC OS replaces it) */
   if (!m) { m = add_mod(probe.title); m->swibase = probe.swibase; snprintf(m->prefix, sizeof m->prefix, "%s", probe.prefix); m->swis = probe.swis; m->nswis = probe.nswis; m->cmds = probe.cmds; m->ncmds = probe.ncmds; }

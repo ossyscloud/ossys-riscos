@@ -56,7 +56,28 @@ typedef struct {
   int popup, top;
   uint32_t pane;                          /* a pane: the OSSys window it is stacked with (0: none) */
   uint32_t scrolled_at; int32_t told_x, told_y;   /* a scroll asked of the desktop: its own reports of older ones are stale */
+  int32_t moved_x[4], moved_y[4]; int nmoved;     /* places asked of the desktop, oldest first: its reports of them are echoes */
 } OWin;
+
+/* A place asked of the desktop for a window, noted so that its report of the move is not taken for the user's. */
+static void asked_at(OWin *o, int32_t x, int32_t y) {
+  if (o->nmoved == 4) { memmove(o->moved_x, o->moved_x + 1, 3 * sizeof *o->moved_x); memmove(o->moved_y, o->moved_y + 1, 3 * sizeof *o->moved_y); o->nmoved--; }
+  o->moved_x[o->nmoved] = x; o->moved_y[o->nmoved++] = y;
+}
+
+/* Whether a move the desktop reports is the echo of one asked of it: that place and any asked before it are then done
+   with. (A task that opens a window at two places in turn would otherwise have each echo sent back to it as the user's
+   move, and the window go to and fro.) */
+static int echo_of_asked(OWin *o, int32_t x, int32_t y) {
+  for (int k = 0; k < o->nmoved; k++) {
+    if (o->moved_x[k] != x || o->moved_y[k] != y) continue;
+    memmove(o->moved_x, o->moved_x + k + 1, (size_t)(o->nmoved - k - 1) * sizeof *o->moved_x);
+    memmove(o->moved_y, o->moved_y + k + 1, (size_t)(o->nmoved - k - 1) * sizeof *o->moved_y);
+    o->nmoved -= k + 1;
+    return 1;
+  }
+  return 0;
+}
 static OWin ow[MAXWIN];
 static int fb_owner = -1;                 /* whose picture the framebuffer holds */
 static ossys_handle desk;
@@ -351,7 +372,7 @@ static void be_opened(int i, int first) {
     if (w->as_menu) ossys_desktop_window_focus(o->h);
   } else {
     if (sw != o->sw || sh != o->sh) { remake(i, sw, sh); ossys_desktop_window_set_size(o->h, (uint32_t)sw, (uint32_t)sh); }
-    if (abs(v.x0 - o->vis.x0) > 1 || abs(v.y1 - o->vis.y1) > 1) { ossys_desktop_window_set_position(o->h, desk_x(v), desk_y(v)); if (fb_owner == i) fb_owner = -1; }
+    if (abs(v.x0 - o->vis.x0) > 1 || abs(v.y1 - o->vis.y1) > 1) { ossys_desktop_window_set_position(o->h, desk_x(v), desk_y(v)); asked_at(o, desk_x(v), desk_y(v)); if (fb_owner == i) fb_owner = -1; }
     if (nstack && stack[0] == i && !o->top) ossys_desktop_window_raise(o->h);
   }
   if (ew != o->ew || eh != o->eh) {
@@ -950,6 +971,7 @@ static uint32_t be_report(uint32_t error, uint32_t flags, const char *title, uin
   char head[128];
   if (flags & 0x10) snprintf(head, sizeof head, "%s", title && *title ? title : task_name);
   else snprintf(head, sizeof head, "%s from %s", (flags & 0x100) && ((flags >> 9) & 7) == 1 ? "Message" : "Error", title && *title ? title : task_name);
+  if (!head[0]) snprintf(head, sizeof head, "Error");   /* (a task not yet started with the Wimp has no name) */
   const char *names[8]; uint32_t codes[8]; int n = 0;
   if (flags & 1) { names[n] = "OK"; codes[n++] = 1; }
   if (flags & 2) { names[n] = "Cancel"; codes[n++] = 2; }
@@ -964,7 +986,11 @@ static uint32_t be_report(uint32_t error, uint32_t flags, const char *title, uin
   ossys_string_list_t buttons = { names, (uint32_t)n };
   ossys_string_option_t none = { false, 0 };
   ossys_handle box; ossys_desktop_error_t err;
-  if (ossys_desktop_wimp_create_box(desk, head, msg, none, buttons, &box, &err) != 0) return codes[0];
+  /* A task may report an error before it has started with the Wimp (a missing resource, at its start): the desktop is
+     looked up for the box then. Without one it is said on the task's output, so a start that fails never fails
+     silently. */
+  if (!desk && ossys_lookup(OSSYS_DESKTOP_WIMP, &desk) != 0) desk = 0;
+  if (!desk || ossys_desktop_wimp_create_box(desk, head, msg, none, buttons, &box, &err) != 0) { fprintf(stderr, "%s: %s\n", head, msg); return codes[0]; }
   ossys_desktop_window_id(box, &box_id);
   waiting_box = 1; box_answer = 0;
   caret_hide();
@@ -1129,6 +1155,7 @@ static void take(const ossys_desktop_input_event_t *ie) {
     case OSSYS_DESKTOP_EVENT_KIND_WINDOW_MOVED: {
       if (i < 0) return;
       Box v = win_visible(&wins[i]); int32_t nx = 2 * ev->x, ny = 2 * (roomh - ev->y);
+      if (echo_of_asked(&ow[i], ev->x, ev->y)) return;
       if (abs(nx - ow[i].vis.x0) <= 1 && abs(ny - ow[i].vis.y1) <= 1) return;
       Box nv = { nx, ny - (v.y1 - v.y0), nx + (v.x1 - v.x0), ny };
       told(i, nv, rdw(wins[i].def, 16), rdw(wins[i].def, 20));
@@ -1239,7 +1266,7 @@ static void be_pointer(PointerInfo *p) {
 static int be_start(void) {
   if (started) return 0;
   if (getenv("RISCOS_SCREEN") && !strcmp(getenv("RISCOS_SCREEN"), "none")) return -1;
-  if (ossys_lookup(OSSYS_DESKTOP_WIMP, &desk) != 0) { desk = 0; return -1; }
+  if (!desk && ossys_lookup(OSSYS_DESKTOP_WIMP, &desk) != 0) { desk = 0; return -1; }
   const char *s = 0;
   if (ossys_desktop_wimp_get_option(desk, "theme.desktop-width", &s) == 0 && s && atoi(s) > 0) roomw = atoi(s);
   if (ossys_desktop_wimp_get_option(desk, "theme.desktop-height", &s) == 0 && s && atoi(s) > 0) roomh = atoi(s);
