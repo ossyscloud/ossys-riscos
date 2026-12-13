@@ -117,6 +117,23 @@ static ObeyFrame obey_stack[16]; static int obey_depth;
 void obey_abandon(int base) { while (obey_depth > base) free(obey_stack[--obey_depth].text); }
 int obey_pending(void) { return obey_depth > 0; }
 
+/* A line of an Obey file, as RISC OS's Obey gives it to OS_CLI: through CliV when a module has claimed it (an
+ * emulator that takes the programs it runs), else to the command interpreter. */
+static err_t obey_line(const char *cmd) {
+  if (!vector_has_claimants(5)) return os_cli(cmd);
+  uint32_t n = (uint32_t)strlen(cmd) + 1, b = heap_alloc(SYSHEAP_BASE, n);
+  if (!b) return os_cli(cmd);
+  mem_write(b, cmd, n);
+  uint32_t regs[13]; memcpy(regs, cpu.r, sizeof regs);
+  cpu.r[0] = b;
+  err_t e;
+  if (call_vector(5)) e = (cpu.cpsr & PSR_V) ? cpu.r[0] : 0;
+  else e = os_cli(cmd);
+  memcpy(cpu.r, regs, sizeof regs);
+  heap_free(SYSHEAP_BASE, b);
+  return e;
+}
+
 static err_t obey_run(int base) {
   while (obey_depth > base) {
     ObeyFrame *f = &obey_stack[obey_depth - 1];
@@ -130,7 +147,7 @@ static err_t obey_run(int base) {
     /* substitute_args appends the unused arguments; an Obey line takes only what it names. */
     if (!strchr(line, '%') || substitute_obey(f->args, line, cmd, sizeof cmd)) snprintf(cmd, sizeof cmd, "%s", line);
     if (f->verbose) printf_vdu("%s\n", cmd);
-    err_t e = os_cli(cmd);
+    err_t e = obey_line(cmd);
     if (e) { obey_abandon(base); return e; }
   }
   return 0;
