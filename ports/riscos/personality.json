@@ -3,6 +3,7 @@
   "title": "RISC OS programs",
   "version": "0.7.0",
   "kind": "confined",
+  "group": "riscos",
   "program": "/usr/bin/riscos",
   "launch": ["/usr/bin/riscos", "-run"],
   "recognise": [
