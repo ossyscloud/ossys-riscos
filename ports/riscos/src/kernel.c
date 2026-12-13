@@ -115,7 +115,10 @@ static void reset_stacks(void) {
   arm_set_mode(&cpu, mode);
 }
 
+int arm_depth;
+
 void enter_user(uint32_t pc, uint32_t mode) {
+  arm_depth = 0;
   reset_stacks();
   arm_set_mode(&cpu, mode);
   cpu.cpsr &= ~(PSR_I | PSR_F);
@@ -126,6 +129,7 @@ void enter_user(uint32_t pc, uint32_t mode) {
 }
 
 __attribute__((noreturn)) static void to_supervisor(int status) {
+  arm_depth = 0;
   top_status = status;
   cpu.abort_jmp = 0;
   longjmp(top_jb, TOP_SUPERVISOR);
@@ -146,13 +150,15 @@ void raise_error(err_t e, uint32_t pc) {
 
 uint32_t call_arm(uint32_t addr, uint32_t mode) {
   uint32_t saved_pc = cpu.r[15], saved_mode = cpu.cpsr & 0x1F;
-  /* A 26-bit module's code is entered in the 26-bit SVC mode, its return address carrying the flags. */
-  int m26 = mode == MODE_SVC && is_mod26(addr);
-  arm_set_mode(&cpu, m26 ? MODE_SVC26 : mode);
+  /* A 26-bit module's code is entered in the 26-bit SVC (or IRQ) mode, its return address carrying the flags. */
+  int m26 = (mode == MODE_SVC || mode == MODE_IRQ) && is_mod26(addr);
+  arm_set_mode(&cpu, m26 ? mode & ~0x10u : mode);
   uint32_t saved_r14 = cpu.r[14];
   cpu.r[14] = m26 ? arm_r15_26(&cpu, TRAP_ADDR(TRAP_RETURN)) : TRAP_ADDR(TRAP_RETURN);
   cpu.r[15] = addr;
+  arm_depth++;
   arm_run(&cpu);
+  arm_depth--;
   uint32_t psr = cpu.cpsr;
   cpu.r[14] = saved_r14;
   arm_set_mode(&cpu, saved_mode);
@@ -400,13 +406,15 @@ void kernel_poll(Arm *s) {
     if (now - last >= 2) { last = now; screen_present(0); win_poll(0); }
   }
   if (escape_pending) escape_event();
+  if (sound_live) sound_pump(0);
 }
 
 /* ------------------------------------------------------------------------------------------------ OS_Byte, OS_Word */
 
 /* CMOS RAM as RISC OS 5 resets it, where it matters to a module run here: the font cache (FontSize &86, 64 pages
- * of 4K; FontMax &C8 to &CB, stored as the kernel's table has them). */
-static uint8_t cmos[256] = { [0x86] = 64, [0xC8] = 64, [0xCA] = 36 ^ 12, [0xCB] = 36 ^ 24, [0xCC] = 16 };
+ * of 4K; FontMax &C8 to &CB, stored as the kernel's table has them); the sound (SoundCMOS &94: speaker on, loudness 7,
+ * voice 1). */
+static uint8_t cmos[256] = { [0x86] = 64, [0x94] = 0xF0, [0xC8] = 64, [0xCA] = 36 ^ 12, [0xCB] = 36 ^ 24, [0xCC] = 16 };
 
 static err_t os_byte(void) {
   uint32_t a = cpu.r[0] & 0xFF, x = cpu.r[1], y = cpu.r[2];
@@ -499,6 +507,12 @@ static err_t os_word(void) {
       if (r == 3) { uint8_t t[5]; time_5byte(t); mem_write(b, t, 5); return 0; }
       if (r == 1 || r == 2) { /* BCD forms: rare */ uint8_t z[7] = { 0 }; mem_write(b, z, 7); return 0; }
       return 0;
+    }
+    case 7: {                                         /* SOUND: Sound_ControlPacked with the block's two words */
+      uint32_t w[2] = { 0, 0 };
+      for (uint32_t i = 0; i < 8; i++) w[i / 4] |= (uint32_t)mem_rd8(b + i) << (8 * (i & 3));
+      cpu.r[0] = w[0]; cpu.r[1] = w[1];
+      return swi_call(0x40186u);
     }
     case 15: return 0;                                /* setting the clock is refused quietly */
     case 10: { uint8_t z[8] = { 0 }; mem_write(b + 1, z, 8); return 0; }   /* character definitions */
@@ -616,6 +630,7 @@ static err_t os_read_unsigned(void) {
   int base = (int)(flags & 0x7F); if (base < 2 || base > 36) base = 10;
   char s[64]; mem_str(s, sizeof s, p, 1);
   const char *q = s;
+  while (*q == ' ') q++;                               /* (leading spaces skipped, as RISC OS does: *ChannelVoice 2 1) */
   /* A base prefix: &hex, base_digits. */
   if (*q == '&') { base = 16; q++; }
   else { const char *u = strchr(q, '_'); if (u && u - q <= 2 && isdigit((unsigned char)*q)) { base = atoi(q); q = u + 1; } }
@@ -1177,8 +1192,8 @@ static err_t swi_native(uint32_t num, int *found) {
       break;                                                    /* (else the library's own, which refuses it) */
     case 0x80682: return shim26_lib_init(1);                    /* SharedCLibrary_LibInitModule: the same for a module */
   }
-  if ((num & ~63u) == 0x400C0u) return swi_wimp(num);
-  if ((num & ~63u) == 0x40140u) return swi_sound0(num);         /* SoundDMA is ours (sound.c): there is no sound controller */           /* the Wimp is ours (wimp.c): never RISC OS's WindowManager */
+  if ((num & ~63u) == 0x400C0u) return swi_wimp(num);           /* the Wimp is ours (wimp.c): never RISC OS's WindowManager */
+  if ((num & ~63u) == 0x40140u) return swi_sound0(num);         /* SoundDMA is ours (sound.c): there is no sound controller */
   if ((num & ~63u) == 0x42680u && wimp_task_active()) return swi_taskmanager(num);  /* TaskManager's, from the task list */
   if ((num & ~63u) == 0x406C0u && wimp_task_active()) return swi_hourglass(num);  /* Hourglass: the desktop's busy pointer */
   if (num == 0x43380u) { cpu.r[0] = 0; return 0; }               /* TaskWindow_TaskInfo: a task is never in a task window */
@@ -1189,6 +1204,7 @@ static err_t swi_native(uint32_t num, int *found) {
 err_t swi_call(uint32_t n) {
   uint32_t num = n & ~0x20000u;
   if (num < 0x200) return swi_os(num);
+  if (num - 0x40140u < 0xC0u) sound_touch();                    /* SoundDMA's, SoundChannels' or SoundScheduler's */
   int native;
   err_t ne = swi_native(num, &native);
   if (native) return ne;

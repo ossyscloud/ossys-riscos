@@ -96,6 +96,7 @@ extern int verbose;                 /* RISCOS_TRACE: report SWIs and module load
 /* Calls ARM code at addr in the given mode, returning when it returns to the stop trap. The registers going in
  * and coming back are cpu.r[]; the caller's PC, mode and R13/R14 are kept. Returns the callee's PSR. */
 uint32_t call_arm(uint32_t addr, uint32_t mode);
+extern int arm_depth;               /* call_arm's nesting: 0 when the program runs at its own top level */
 
 /* Starts a program afresh at the top level (never returns): an application's entry, a handler. */
 __attribute__((noreturn)) void enter_user(uint32_t pc, uint32_t mode);
@@ -134,6 +135,10 @@ err_t swi_taskmanager(uint32_t n);
 err_t swi_hourglass(uint32_t n);
 err_t swi_sound0(uint32_t n);                                       /* sound.c: SoundDMA's SWIs */
 err_t sound_command(const char *name, const char *tail);
+extern int sound_live;                    /* sound is being made: sound_pump is to be called at safe points */
+void sound_pump(int at_wait);             /* the sound interrupt, if due: from the poll (at_wait 0) or a wait of ours (1) */
+void sound_touch(void);                   /* a sound SWI: the sound system wakes if it has gone quiet */
+void sound_finish(void);                  /* the program's end: what sounds plays out */
 int wimp_task_active(void);                                        /* wimp.c */
 err_t wimp_iconsprites(const char *file);
 uint32_t heap_alloc(uint32_t heap, uint32_t size);

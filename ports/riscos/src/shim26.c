@@ -92,6 +92,14 @@ void shim26_return(void) {
  * to the 26-bit mode, and a call's return through the trap. */
 void kernel_enter26(Arm *s) {
   uint32_t lr = s->r[14], pc = s->r[15];
+  if ((s->cpsr & 0x1F) == MODE_IRQ) {
+    /* A voice entered by the sound system's channel handler, which stacked the address to return to (out of a 26-bit
+       PC's reach) and jumped: the voice's return through it is noted, as a call's, for kernel_leave26. */
+    arm_set_mode(s, MODE_IRQ26);
+    uint32_t ret = mem_rd32(s->r[13]);
+    if (ret & ~PC26_MASK & ~3u) { Frame f = { ret, s->cpsr & 0xF0000000u, MODE_IRQ, s->r[13], 0 }; push(&shadow[1], f); }
+    return;
+  }
   int svc = (s->cpsr & 0x1F) == MODE_SVC;
   arm_set_mode(s, svc ? MODE_SVC26 : MODE_USR26);                /* (the same registers as the 32-bit mode) */
   if (pc & ~PC26_MASK) {
@@ -121,11 +129,11 @@ void kernel_leave26(Arm *s) {
   Shadow *sh = &shadow[1];
   if (!sh->n) return;
   Frame *f = &sh->f[sh->n - 1];
-  if (f->mode != MODE_SVC || !(f->ret & ~PC26_MASK & ~3u)) return;
+  if (f->mode != ((s->cpsr & 0x1F) | 0x10u) || !(f->ret & ~PC26_MASK & ~3u)) return;
   uint32_t pc = (f->ret & ~PC26_MASK) | (s->r[15] & PC26_MASK);
   if (pc - f->ret + 8u > 16u) return;
   sh->n--;
-  arm_set_mode(s, MODE_SVC);
+  arm_set_mode(s, f->mode);
   s->r[15] = pc;
 }
 

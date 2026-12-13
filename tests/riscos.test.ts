@@ -359,6 +359,52 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(readFileSync(join(dir, "sd", "to", "in", "f,ffd"), "utf8")).toBe("x");
   }, 60_000);
 
+  // Sound made: SoundChannels and WaveSynth fill the 8-bit buffer when our level 0 asks (as SoundDMA's interrupt did),
+  // and it is turned into 16-bit stereo by each channel's position. What would go to the Audio module is kept in a WAV
+  // file: A (pitch 89) hard left and C above it (101) hard right, half a second each, at 20833 Hz (48 microseconds).
+  // Meanwhile an assembler loop checks its registers and flags on every turn: the sound's interrupts, taken while it
+  // runs (the channel's duration counts down), change nothing of it.
+  it("plays SOUND at its pitch and stereo position, and the interrupted program's registers are kept", () => {
+    mkdirSync(join(dir, "snd"), { recursive: true });
+    const wav = join(dir, "snd", "out.wav");
+    writeFileSync(join(dir, "snd", "p,fff"), [
+      "DIM c% 400", "FOR p%=0 TO 2 STEP 2", "P%=c%", "[OPT p%", " STMFD r13!,{r14}",
+      " MOV r0,#1:MOV r1,#2:MOV r2,#3:MOV r3,#4:MOV r4,#5:MOV r5,#6:MOV r6,#7:MOV r7,#8:MOV r8,#9:MOV r9,#10:MOV r10,#11:MOV r11,#12",
+      " MOV r12,#&200000", ".loop",
+      " TEQ r0,#1:TEQEQ r1,#2:TEQEQ r2,#3:TEQEQ r3,#4:TEQEQ r4,#5:TEQEQ r5,#6",
+      " TEQEQ r6,#7:TEQEQ r7,#8:TEQEQ r8,#9:TEQEQ r9,#10:TEQEQ r10,#11:TEQEQ r11,#12",
+      " BNE fail", " SUBS r12,r12,#1", " BGT loop", " MOV r0,r12", " LDMFD r13!,{pc}", ".fail", " MVN r0,#0", " LDMFD r13!,{pc}", "]", "NEXT",
+      "VOICES 2", "*ChannelVoice 2 1", "STEREO 1,-127", "STEREO 2,127", "SOUND 1,-15,89,10", "SOUND 2,-15,101,10",
+      'SYS "Sound_ReadControlBlock",1,12 TO ,,a%', "r%=USR(c%)", 'SYS "Sound_ReadControlBlock",1,12 TO ,,b%',
+      'PRINT "loop ";r%;" interrupted ";a%<>b%', "",
+    ].join("\n"));
+    const r = runNative(dir, ["-quit", "$.snd.p"], { RISCOS_SOUND_WAV: wav });
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("loop 0 interrupted -1\n");
+    const d = readFileSync(wav);
+    expect(d.readUInt32LE(24)).toBe(20833);
+    const frames = (d.length - 44) / 4, s = new Int16Array(d.buffer, d.byteOffset + 44, frames * 2);
+    const side = (c: number) => Array.from({ length: frames }, (_, i) => s[2 * i + c]!);
+    const [left, right] = [side(0), side(1)];
+    const loud = (x: number[]) => { const on = x.flatMap((v, i) => (v ? [i] : [])); return (on.at(-1)! - on[0]!) / 20833; };
+    // The strongest frequency in the first quarter second (a sum over 1 Hz steps).
+    const pitch = (x: number[]) => {
+      let best = 0, at = 0;
+      for (let f = 300; f <= 700; f++) {
+        let c = 0, q = 0;
+        for (let i = 0; i < 5208; i++) { const w = (2 * Math.PI * f * i) / 20833; c += x[i]! * Math.cos(w); q += x[i]! * Math.sin(w); }
+        if (c * c + q * q > best) { best = c * c + q * q; at = f; }
+      }
+      return at;
+    };
+    expect(Math.abs(pitch(left) - 440)).toBeLessThanOrEqual(2);
+    expect(Math.abs(pitch(right) - 523)).toBeLessThanOrEqual(2);
+    expect(loud(left)).toBeGreaterThan(0.45);
+    expect(loud(left)).toBeLessThan(0.6);
+    // Hard left and hard right: each channel is heard on its own side alone (so the two sides differ in pitch).
+    expect(Math.max(...left.map(Math.abs))).toBeGreaterThan(10000);
+  }, 60_000);
+
   // What older applications ask (an organiser, a database, a BASIC program of the 1990s): the state of an icon the
   // window does not have (-1), pages found and protected where they are, a shrink of a dynamic area by less than its
   // pages, *ADFS, *RMEnsure ADFS and a command's name run into a variable.

@@ -293,10 +293,11 @@ void arm_run(Arm *s) {
              extension's exit, through the program's frame): the flags are put back, as the program's own return
              would have. */
           arm_set_mode(s, MODE_USR26); arm_set_flags(s, pc); pc &= PC26_MASK;
-        } else if (m == MODE_SVC && (pc & PC26_MASK) - s->svc26_lo < s->svc26_hi - s->svc26_lo) {
-          /* (a call, or the library returning through a 26-bit return address the module stacked, flags and all) */
+        } else if ((m == MODE_SVC || m == MODE_IRQ) && (pc & PC26_MASK) - s->svc26_lo < s->svc26_hi - s->svc26_lo) {
+          /* (a call, or the library returning through a 26-bit return address the module stacked, flags and all; or
+             in the IRQ mode, the sound system calling a voice) */
           R[15] = pc; kernel_enter26(s); pc = R[15];
-        } else if (m == MODE_SVC26 && s->svc26_hi && pc - s->svc26_lo >= s->svc26_hi - s->svc26_lo) {
+        } else if ((m == MODE_SVC26 || m == MODE_IRQ26) && s->svc26_hi && pc - s->svc26_lo >= s->svc26_hi - s->svc26_lo) {
           /* (perhaps a return to the 32-bit code that called the module, through the PC that code stacked) */
           R[15] = pc; kernel_leave26(s); pc = R[15];
         }

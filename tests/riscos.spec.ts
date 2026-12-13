@@ -50,6 +50,34 @@ test("BBC BASIC runs at the console, and how fast", async ({ page, browserName }
   console.log(`riscos in ${browserName}: BASIC loop ${bench.trim().split("\n").at(-2)} s; whole session ${m![1]} instructions, ${m![2]} s, ${m![3]} million a second`);
 });
 
+// Sound: BASIC's SOUND, filled by SoundChannels at our level 0's interrupts and played through OSSys's Audio module as
+// a stream at 20833 Hz (48 microseconds), measured by the page's tap on its output (window.__ossysAudio). A browser
+// that cannot run an audio context headlessly (Firefox here: no sound server) is skipped, as the base's audio test is.
+test("BASIC's SOUND is played through the Audio module at its pitch", async ({ page }, info) => {
+  await page.goto("/?safe");
+  await expect(page.locator("body")).toHaveAttribute("data-boot", "ok", { timeout: 30_000 });
+  await expect(consoleText(page)).toHaveText(/\*$/);
+  await page.locator("#console").click();
+  const banner = await type(page, "/usr/bin/riscos BASIC", /\n>$|\n\*$/);
+  test.skip(!banner.includes("BBC BASIC"), "riscos or the RISC OS modules are not in this image");
+  await page.keyboard.type("VOICES 1:SOUND 1,-15,89,60");
+  await page.keyboard.press("Enter");
+  type Probe = { state(): string; streams(): { rate: number; framesTaken: number }[]; measure(): { peak: number; hz: number } };
+  const probe = <T>(fn: (a: Probe) => T): Promise<T> => page.evaluate(`(${fn.toString()})(window.__ossysAudio)`) as Promise<T>;
+  await expect.poll(() => probe((a) => a.streams().length), { timeout: 20_000 }).toBeGreaterThan(0);
+  const state = await probe((a) => a.state());
+  test.skip(state !== "running", `${info.project.name} did not start an AudioContext headlessly (state "${state}")`);
+  expect((await probe((a) => a.streams()))[0]!.rate).toBe(20833);
+  let best = { peak: 0, hz: 0 };
+  for (const until = Date.now() + 2000; Date.now() < until; await page.waitForTimeout(100)) {
+    const m = await probe((a) => a.measure());
+    if (m.peak > best.peak) best = m;
+  }
+  expect(best.peak).toBeGreaterThan(0.1);
+  expect(Math.abs(best.hz - 440)).toBeLessThan(25);
+  await type(page, "QUIT", /\n\*$/);
+});
+
 // A drawing program's screen is a window of its own on the desktop: BASIC fills it, and it stays up when the program
 // ends, until a key is pressed in it. The program, gfx,ffb, is run from a viewer by its RISC OS type.
 test("a BASIC program's screen is a window on the desktop", async ({ page }) => {

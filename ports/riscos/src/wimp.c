@@ -870,6 +870,7 @@ static err_t poll(int idle) {
         caret_show();
         if (be->flush) be->flush();
         int wait = want_null ? (left > 2 ? 2 : left) : 2;
+        if (sound_live) sound_pump(1);
         BeEvent ev; memset(&ev, 0, sizeof ev);
         int got = be->poll ? be->poll(wait, &ev) : 0;
         caret_hide();

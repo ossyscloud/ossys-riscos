@@ -61,7 +61,6 @@ static const int ansi[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };   /* RISC OS's first eigh
 static void control(uint8_t c) {
   char b[32];
   switch (c) {
-    case 7: out_str("\a"); break;
     case 8: if (col > 0) col--; out_str("\b"); break;
     case 9: col++; out_str("\x1b[C"); break;
     case 10: out_str("\n"); break;
@@ -90,7 +89,18 @@ static void control(uint8_t c) {
 static const uint8_t qlen[32] = { 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 5, 0, 0, 1, 9, 8, 5, 0, 0, 4, 4, 0, 2 };
 
 /* A control code goes to the screen's state always, and to the terminal unless a window shows the screen. */
+/* VDU 7: the bell, as RISC OS's kernel makes it: SOUND on the bell's channel (1), amplitude -13, pitch 100, for six
+ * twentieths of a second, through the sound system; where there is none (no modules), the terminal's bell. */
+static void bell(void) {
+  uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs); uint32_t flags = cpu.cpsr & 0xF0000000u;
+  cpu.r[0] = 0xFFF30001u; cpu.r[1] = 0x00060064u;
+  err_t e = modules_dir[0] ? swi_call(0x60186u) : 1;              /* XSound_ControlPacked */
+  memcpy(cpu.r, regs, sizeof regs); arm_set_flags(&cpu, flags);
+  if (e && !(screen_on && (win_is_open() || win_wimp_mode)) && tgt.is_screen) out_str("\a");
+}
+
 static void dispatch(uint8_t code) {
+  if (code == 7) { bell(); return; }
   screen_control(code, queue);
   if (!(screen_on && (win_is_open() || win_wimp_mode)) && tgt.is_screen) control(code);
 }
@@ -143,6 +153,7 @@ static int read_byte_wait(int timeout_cs) {
       int k = key_take();
       if (k >= 0) { from_window = 1; return k; }
       screen_present(1);
+      if (sound_live) sound_pump(1);
       win_poll(20);
       k = key_take();
       if (k >= 0) { from_window = 1; return k; }
@@ -153,13 +164,18 @@ static int read_byte_wait(int timeout_cs) {
       if (!win_is_open()) break;
     }
   }
+  double end = timeout_cs == INT_MAX ? 0 : now_s() + timeout_cs / 100.0;
   for (;;) {
     if (escape_pending) return -2;
     struct pollfd p = { 0, POLLIN, 0 };
-    int ms = timeout_cs == INT_MAX ? 200 : timeout_cs * 10;
+    /* (While sound is made, every 20 ms at most: the sound system is filled at each.) */
+    if (sound_live) sound_pump(1);
+    int ms = timeout_cs == INT_MAX ? 200 : (int)((end - now_s()) * 1000);
+    if (ms < 0) ms = 0;
+    if (sound_live && ms > 20) ms = 20;
     int r = poll(&p, 1, ms);
     if (r < 0) { if (errno == EINTR) continue; return -3; }
-    if (r == 0) { if (timeout_cs == INT_MAX) continue; return -1; }
+    if (r == 0) { if (timeout_cs == INT_MAX || now_s() < end) continue; return -1; }
     unsigned char c; ssize_t n = read(0, &c, 1);
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) return -3;

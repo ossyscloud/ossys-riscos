@@ -1216,7 +1216,11 @@ void screen_entry(void) { exported_hline(); }
 err_t screen_osbyte(uint32_t a, uint32_t x, uint32_t y, int *handled) {
   *handled = 1;
   switch (a) {
-    case 19: screen_present(1); if (win_is_open()) win_wait_frame(40); return 0;
+    case 19:
+      screen_present(1);
+      if (sound_live) sound_pump(1);
+      if (win_is_open()) win_wait_frame(40);
+      return 0;
     case 106: case 112: case 113: case 114: return 0;
     case 117: cpu.r[1] = (v.vdu5 ? 0x20 : 0) | (paged ? 0x04 : 0) | (cursor_on ? 0 : 0x40); return 0;
     case 134: {

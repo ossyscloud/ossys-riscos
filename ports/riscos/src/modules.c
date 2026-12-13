@@ -306,6 +306,14 @@ static err_t ensure_loaded(Mod *m) {
       if (c && !c->base) { err_t ce = ensure_loaded(c); if (ce && verbose) fprintf(stderr, "[riscos] %s: %s\n", classes[i], errmsg(ce)); }
     }
   }
+  /* The ROM's voices (no SWIs of their own) install themselves with SoundChannels as it starts, as in a ROM. */
+  if (!e && !strcmp(m->title, "SoundChannels")) {
+    static const char *const voices[] = { "WaveSynth", "StringLib", "Percussion", 0 };
+    for (int i = 0; voices[i]; i++) {
+      Mod *c = by_title(voices[i]);
+      if (c && !c->base) { err_t ce = ensure_loaded(c); if (ce && verbose) fprintf(stderr, "[riscos] %s: %s\n", voices[i], errmsg(ce)); }
+    }
+  }
   return e;
 }
 

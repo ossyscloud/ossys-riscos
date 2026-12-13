@@ -165,6 +165,7 @@ int main(int argc, char **argv) {
   if (given && *given) { vars_load(given); unsetenv("RISCOS_VARS"); }
   struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
   int status = kernel_main(*command ? command : 0);
+  sound_finish();
   if (open_app) unlink(obey);
   screen_end();
   vdu_end();
