@@ -137,9 +137,11 @@ void raise_error(err_t e, uint32_t pc) {
 
 uint32_t call_arm(uint32_t addr, uint32_t mode) {
   uint32_t saved_pc = cpu.r[15], saved_mode = cpu.cpsr & 0x1F;
-  arm_set_mode(&cpu, mode);
+  /* A 26-bit module's code is entered in the 26-bit SVC mode, its return address carrying the flags. */
+  int m26 = mode == MODE_SVC && is_mod26(addr);
+  arm_set_mode(&cpu, m26 ? MODE_SVC26 : mode);
   uint32_t saved_r14 = cpu.r[14];
-  cpu.r[14] = TRAP_ADDR(TRAP_RETURN);
+  cpu.r[14] = m26 ? arm_r15_26(&cpu, TRAP_ADDR(TRAP_RETURN)) : TRAP_ADDR(TRAP_RETURN);
   cpu.r[15] = addr;
   arm_run(&cpu);
   uint32_t psr = cpu.cpsr;
@@ -632,7 +634,7 @@ static err_t os_dynamic_area(void) {
     case 1: for (int i = 0; i < nareas; i++) if (areas[i].number == (int)cpu.r[1]) { areas[i] = areas[--nareas]; return 0; } return mkerr(0x1E5, "Unknown dynamic area");
     case 2: {
       for (int i = 0; i < nareas; i++) if (areas[i].number == (int)cpu.r[1]) {
-        cpu.r[2] = areas[i].base; cpu.r[3] = 0; cpu.r[4] = 0; cpu.r[5] = areas[i].max; cpu.r[6] = areas[i].handler; cpu.r[7] = areas[i].ws;
+        cpu.r[2] = areas[i].size; cpu.r[3] = areas[i].base; cpu.r[4] = 0; cpu.r[5] = areas[i].max; cpu.r[6] = areas[i].handler; cpu.r[7] = areas[i].ws;
         cpu.r[8] = KBUF_BASE + 0x1800; mem_write(cpu.r[8], areas[i].name, 32);
         return 0;
       }
@@ -755,7 +757,10 @@ int call_vector(uint32_t vec) {
   for (int i = nclaims - 1; i >= 0 && !claimed; i--) {
     if (claims[i].vec != vec) continue;
     cpu.r[13] -= 4; mem_wr32(cpu.r[13], TRAP_ADDR(TRAP_VEC_CLAIM));
-    cpu.r[12] = claims[i].r12; cpu.r[14] = TRAP_ADDR(TRAP_VEC_PASS); cpu.r[15] = claims[i].code;
+    int m26 = is_mod26(claims[i].code);
+    arm_set_mode(&cpu, m26 ? MODE_SVC26 : MODE_SVC);
+    cpu.r[12] = claims[i].r12; cpu.r[15] = claims[i].code;
+    cpu.r[14] = m26 ? arm_r15_26(&cpu, TRAP_ADDR(TRAP_VEC_PASS)) : TRAP_ADDR(TRAP_VEC_PASS);
     vec_claimed = 0;
     arm_run(&cpu);
     if (vec_claimed) claimed = 1; else cpu.r[13] += 4;
@@ -930,8 +935,10 @@ static err_t swi_os(uint32_t n) {
     case 0x6E: return 0;                                      /* OS_SynchroniseCodeAreas: no code is cached */
     case 0x6F: case 0x71: {                                  /* OS_CallASWI, OS_CallASWIR12 */
       uint32_t num = n == 0x6F ? cpu.r[10] : cpu.r[12];
-      if (verbose > 1) { char b[64]; fprintf(stderr, "[swi]  = %s\n", swi_name(num, b, sizeof b)); }
-      return swi_call(num);
+      if (verbose > 1) { char b[64]; fprintf(stderr, "[swi]  = %s r4=%08X r5=%08X\n", swi_name(num, b, sizeof b), cpu.r[4], cpu.r[5]); }
+      err_t e = swi_call(num);
+      if (verbose > 2) fprintf(stderr, "[swi]  -> r0=%08X r1=%08X r2=%08X r3=%08X r4=%08X r5=%08X\n", cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3], cpu.r[4], cpu.r[5]);
+      return e;
     }
     case 0x76: cpu.r[1] = 0; return 0;
     case 0xC0: return convert_time(1);
@@ -950,7 +957,8 @@ static err_t swi_native(uint32_t num, int *found) {
     case 0x41B41: resfs_deregister(cpu.r[0]); return 0;         /* ResourceFS_DeregisterFiles */
     case 0x41B42: case 0x41B43: return 0;                       /* ResourceFS_(De)RegisterFilesExternal... */
     case 0x40480: cpu.r[0] = 0x430; return 0;                   /* FPEmulator_Version: the FPA is the interpreter's */
-    case 0x80681: return shim26_lib_init();                     /* SharedCLibrary_LibInitAPCS_R: the 26-bit shim */
+    case 0x80681: return shim26_lib_init(0);                    /* SharedCLibrary_LibInitAPCS_R: the 26-bit shim */
+    case 0x80682: return shim26_lib_init(1);                    /* SharedCLibrary_LibInitModule: the same for a module */
   }
   if ((num & ~63u) == 0x400C0u) return swi_wimp(num);           /* the Wimp is ours (wimp.c): never RISC OS's WindowManager */
   if ((num & ~63u) == 0x42680u && wimp_task_active()) return swi_taskmanager(num);  /* TaskManager's, from the task list */
@@ -983,7 +991,8 @@ void kernel_init(void) {
   mem_map(STACK_BASE, 2 * PAGE_SIZE);
   mem_map(KPAGE, PAGE_SIZE);
   for (uint32_t i = 0; i < TRAP_COUNT; i++) mem_wr32(TRAP_ADDR(i), 0xEF000000u | (TRAP_SWI_BASE + i));
-  heap_init(RMA_BASE, RMA_SIZE);
+  heap_init(RMA_BASE, RMA_SIZE - MOD26_SIZE);
+  heap_init(MOD26_BASE, MOD26_SIZE);
   heap_init(SYSHEAP_BASE, SYSHEAP_SIZE);
   env_defaults();
   reset_stacks();

@@ -214,11 +214,11 @@ static err_t c_rmkill(const char *t) { char n[256]; split(t, n, sizeof n); uint3
 static err_t c_dir(const char *t) { char n[1024]; split(t, n, sizeof n); uint32_t nb = KBUF_BASE + 0x1F00; mem_write(nb, n, (uint32_t)strlen(n) + 1); cpu.r[0] = 0; cpu.r[1] = *n ? nb : 0; return swi_files(0x29); }
 static err_t c_cat(const char *t) { char n[1024]; split(t, n, sizeof n); fs_catalogue(n, line_out); return 0; }
 static err_t c_type(const char *t) {
-  char n[1024]; split(t, n, sizeof n); char h[2048]; err_t e = fs_resolve(n, h, sizeof h, 0, 1); if (e) return e;
-  FILE *f = fopen(h, "rb"); if (!f) return mkerr(0xD6, "File '%s' not found", n);
-  int c, prev = 0;
-  while ((c = fgetc(f)) != EOF) { if (c == '\n') { vdu_wrch(10); vdu_wrch(13); } else if (c == '\r') { if (prev != '\n') { vdu_wrch(10); vdu_wrch(13); } } else if (c == '\t' || c >= 32) vdu_wrch((uint8_t)c); prev = c; }
-  fclose(f); return 0;
+  char n[1024]; split(t, n, sizeof n);
+  uint8_t *d; uint32_t len; err_t e = fs_read_all(n, &d, &len); if (e) return e;   /* (by name: also inside an image) */
+  int prev = 0;
+  for (uint32_t i = 0; i < len; i++) { int c = d[i]; if (c == '\n') { vdu_wrch(10); vdu_wrch(13); } else if (c == '\r') { if (prev != '\n') { vdu_wrch(10); vdu_wrch(13); } } else if (c == '\t' || c >= 32) vdu_wrch((uint8_t)c); prev = c; }
+  free(d); return 0;
 }
 static err_t file_op(int reason, const char *t) {
   char n[1024]; split(t, n, sizeof n); uint32_t nb = KBUF_BASE + 0x1F00; mem_write(nb, n, (uint32_t)strlen(n) + 1);
@@ -328,6 +328,43 @@ static err_t c_quit(const char *t) {
 }
 static err_t c_ignore(const char *t) { (void)t; return 0; }
 static err_t c_iconsprites(const char *t) { char n[1024]; split(t, n, sizeof n); return wimp_iconsprites(n); }
+/* Whether a command only loads a module (*RMLoad, *RMEnsure, *Run of a module file) or sets one up (an Obey file of
+ * nothing but commands of modules loaded here): a Wimp_StartTask of one is done in this process, since a module is the
+ * task's that loads it (one process a task), as an application's !RunImage loads its helpers by *WimpTask. */
+int cli_loads_module(const char *line) {
+  char w[1024]; const char *r = split(line, w, sizeof w);
+  const char *n = w; while (*n == '*') n++;
+  if (!strcasecmp(n, "RMLoad") || !strcasecmp(n, "RMRun") || !strcasecmp(n, "RMEnsure")) return 1;
+  if (!strcasecmp(n, "Run")) split(r, w, sizeof w);              /* (else the command is the file's name) */
+  else if (n != w) memmove(w, n, strlen(n) + 1);
+  char x[1024]; int l;
+  if (strchr(w, '<') && !gstrans(w, x, sizeof x - 1, 0x80000000, &l)) { x[l] = 0; snprintf(w, sizeof w, "%s", x); }
+  uint32_t type; int is_res;
+  if (fs_type(w, &type, &is_res)) return 0;
+  if (type == 0xFFA) return 1;
+  if (type != 0xFEB) return 0;
+  /* An Obey file of nothing but commands of modules loaded here (an application's settings for its helpers). */
+  uint8_t *d; uint32_t len; if (fs_read_all(w, &d, &len)) return 0;
+  int ok = 1, any = 0;
+  for (uint32_t i = 0; i < len && ok;) {
+    uint32_t e = i; while (e < len && d[e] != '\n' && d[e] != '\r') e++;
+    char ln[256]; uint32_t n = e - i < sizeof ln - 1 ? e - i : sizeof ln - 1; memcpy(ln, d + i, n); ln[n] = 0;
+    char c[256]; split(ln, c, sizeof c);
+    const char *cn = c; while (*cn == '*') cn++;
+    if (*cn && *cn != '|') { any = 1; ok = module_loaded_command(cn); }
+    i = e + 1;
+  }
+  free(d);
+  return ok && any;
+}
+static err_t c_wimptask(const char *t) {
+  while (*t == ' ') t++;
+  uint32_t nb = KBUF_BASE + 0x1F00; mem_write(nb, t, (uint32_t)strlen(t) + 1);
+  uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs);
+  cpu.r[0] = nb; err_t e = swi_call(0x400DE);                     /* Wimp_StartTask */
+  memcpy(cpu.r, regs, sizeof regs);
+  return e;
+}
 static err_t c_desktop(const char *t) { (void)t; return mkerr(0x1E5, "The desktop is OSSys's own: RISC OS applications in windows come in a later stage"); }
 
 static const struct { const char *name; Cmd fn; } commands[] = {
@@ -342,6 +379,7 @@ static const struct { const char *name; Cmd fn; } commands[] = {
   { "Access", c_ignore }, { "Stamp", c_ignore }, { "Opt", c_ignore }, { "Shut", c_ignore }, { "Spool", c_ignore },
   { "SpoolOn", c_ignore }, { "IconSprites", c_iconsprites }, { "Pointer", c_ignore }, { "Desktop", c_desktop },
   { "Unplug", c_ignore }, { "RMReInit", c_ignore }, { "RMTidy", c_ignore }, { "Filer_Run", c_run },
+  { "WimpTask", c_wimptask },
   { 0, 0 },
 };
 

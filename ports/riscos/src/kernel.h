@@ -12,6 +12,8 @@
 #define APP_MAX       0x01C00000u
 #define RMA_BASE      0x02000000u
 #define RMA_SIZE      0x00C00000u
+#define MOD26_SIZE    0x00200000u   /* the RMA's top 2 MiB: 26-bit modules' code, a heap of its own (see svc26_lo) */
+#define MOD26_BASE    (RMA_BASE + RMA_SIZE - MOD26_SIZE)
 #define SYSHEAP_BASE  0x02C00000u
 #define SYSHEAP_SIZE  0x00100000u
 #define KBUF_BASE     0x02D00000u   /* the kernel's buffers in guest memory */
@@ -41,8 +43,9 @@ const char *errmsg(err_t e);        /* the message of an error, as a host string
 int shim26_is_veneer(uint32_t num);
 void shim26_call(uint32_t num);
 void shim26_return(void);
-err_t shim26_lib_init(void);
+err_t shim26_lib_init(int module);  /* SharedCLibrary_LibInitAPCS_R, or (module) LibInitModule */
 void shim26_reset(void);
+static inline int is_mod26(uint32_t a) { return a - MOD26_BASE < MOD26_SIZE; }
 
 /* The environment handlers of OS_ChangeEnvironment. */
 enum { ENV_MEMLIMIT, ENV_UNDEF, ENV_PABORT, ENV_DABORT, ENV_ADDREX, ENV_OTHER, ENV_ERROR, ENV_CALLBACK, ENV_BREAK,
@@ -73,6 +76,7 @@ const char *swi_name(uint32_t number, char *buf, int size);
 /* Pieces in other files. */
 err_t os_cli(const char *line);                                   /* cli.c */
 err_t cli_run_file(const char *name, const char *tail);
+int cli_loads_module(const char *line);
 void cli_supervisor(void);
 err_t vars_set(const char *name, const char *value, int type);   /* vars.c: type 0 string, 1 number, 2 macro, 4 literal */
 const char *vars_get(const char *name, int expand);              /* null when unset; a static buffer */
@@ -121,6 +125,7 @@ int call_vector(uint32_t vec);                                   /* through its 
 void service_call(uint32_t service);                              /* to every module, with cpu.r[] */
 err_t module_ensure(const char *title);
 int module_help(const char *topic);
+int module_loaded_command(const char *name);
 extern char modules_dir[1024];
 
 /* The terminal (vdu.c). */

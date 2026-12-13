@@ -22,26 +22,42 @@
  * A jump that is no call (a longjmp, whose R14 is the program's own) only changes the mode. A longjmp out of nested
  * calls leaves entries on the shadow stack; a return finds its own by the stack pointer (APCS keeps it across a
  * call), so stale entries are dropped then.
+ *
+ * A 26-bit C module (linked with the old module stubs) is served the same way: SharedCLibrary_LibInitModule is
+ * answered by LibInitModuleAPCS_32 on our vectors, its calls into the library leave the 26-bit SVC mode for the
+ * 32-bit one through the same veneers, and the library's calls back into it (its handlers, qsort's comparison) put it
+ * back in the 26-bit SVC mode: its code lies in a part of the RMA of its own (svc26_lo), so the interpreter knows it.
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #include "kernel.h"
 #include <string.h>
 
+/* A library entry's veneer is fixed by its chunk and index (the library's routines do not move), so the veneers are
+ * shared by every client, programs and modules alike, and outlive each program. */
 #define MAX_VENEERS 4096
+#define CHUNK_SLOTS 455                      /* chunks 1 to 9, each its own run of veneers */
 static uint32_t target[MAX_VENEERS];
 static uint8_t splits[MAX_VENEERS];          /* the stack-extension entries, after which the stack pointer has moved */
-static int nveneers;
 
+/* Two shadow stacks: the user mode's (a program, on its own stack) and the SVC mode's (modules, on the SVC stack),
+ * each kept in its stack's order. */
 typedef struct { uint32_t ret, flags, mode, sp, split; } Frame;
-static Frame shadow[512];
-static int nshadow;
+typedef struct { Frame f[512]; int n; } Shadow;
+static Shadow shadow[2];
 
 int shim26_active;
 
 int shim26_is_veneer(uint32_t num) { return num >= VENEER_SWI_BASE && num < VENEER_SWI_BASE + MAX_VENEERS; }
 
+static void push(Shadow *sh, Frame f) {
+  /* Frames deeper than this call's stack pointer are dead (a longjmp went past them). */
+  while (sh->n && sh->f[sh->n - 1].sp < f.sp) sh->n--;
+  if (sh->n == (int)(sizeof sh->f / sizeof *sh->f)) { memmove(sh->f, sh->f + 1, sizeof sh->f - sizeof *sh->f); sh->n--; }
+  sh->f[sh->n++] = f;
+}
+
 void shim26_call(uint32_t num) {
   uint32_t k = num - VENEER_SWI_BASE;
-  if (k >= (uint32_t)nveneers) {
+  if (!target[k]) {
     err_t e = mkerr(0x1E6, "SWI &%X not known", num);
     raise_error(e, cpu.r[15]);
   }
@@ -50,62 +66,75 @@ void shim26_call(uint32_t num) {
   if (arm_is26(&cpu)) { f.ret = cpu.r[14] & PC26_MASK; f.flags = cpu.r[14] & 0xF0000000u; }
   else { f.ret = cpu.r[14]; f.flags = cpu.cpsr & 0xF0000000u; }
   f.sp = cpu.r[13]; f.split = splits[k];
-  /* Frames deeper than this call's stack pointer are dead (a longjmp went past them). */
-  while (nshadow && shadow[nshadow - 1].sp < f.sp) nshadow--;
-  if (nshadow == (int)(sizeof shadow / sizeof *shadow)) { memmove(shadow, shadow + 1, sizeof shadow - sizeof *shadow); nshadow--; }
-  shadow[nshadow++] = f;
+  push(&shadow[(f.mode & 3) != 0], f);
   if (arm_is26(&cpu)) arm_set_mode(&cpu, (f.mode & 3) == 0 ? MODE_USR : MODE_SVC);
   cpu.r[14] = TRAP_ADDR(TRAP_VENEER_RET);
   cpu.r[15] = target[k];
 }
 
 void shim26_return(void) {
+  Shadow *sh = &shadow[(cpu.cpsr & 3) != 0];
   uint32_t sp = cpu.r[13];
   /* The stack extension comes back on a new chunk of stack, its frame's stack pointer left behind on the old. */
-  int split = nshadow && shadow[nshadow - 1].split;
-  while (!split && nshadow && shadow[nshadow - 1].sp < sp) nshadow--;
-  if (!nshadow || (!split && shadow[nshadow - 1].sp != sp)) {
+  int split = sh->n && sh->f[sh->n - 1].split;
+  while (!split && sh->n && sh->f[sh->n - 1].sp < sp) sh->n--;
+  if (!sh->n || (!split && sh->f[sh->n - 1].sp != sp)) {
     err_t e = mkerr(0x1E6, "Internal error: a library call from 26-bit code returned with its stack changed");
     raise_error(e, cpu.r[15]);
   }
-  Frame f = shadow[--nshadow];
+  Frame f = sh->f[--sh->n];
   arm_set_mode(&cpu, f.mode);
   arm_set_flags(&cpu, f.flags);
   cpu.r[15] = f.ret;
 }
 
-/* The 32-bit library entering the program's code (see the top): back to the 26-bit user mode, and a call's return
- * through the trap. */
+/* The 32-bit library entering 26-bit code (see the top): a program's in the user mode, a module's in SVC mode. Back
+ * to the 26-bit mode, and a call's return through the trap. */
 void kernel_enter26(Arm *s) {
-  uint32_t lr = s->r[14];
-  arm_set_mode(s, MODE_USR26);                                    /* (the same registers as the 32-bit user mode) */
+  uint32_t lr = s->r[14], pc = s->r[15];
+  int svc = (s->cpsr & 0x1F) == MODE_SVC;
+  arm_set_mode(s, svc ? MODE_SVC26 : MODE_USR26);                /* (the same registers as the 32-bit mode) */
+  if (pc & ~PC26_MASK) {
+    /* A 26-bit return address, flags and all, that the module stacked and the library returned through (as
+       _kernel_moduleinit does): the flags and I and F are put back, as the module's own return would have. */
+    s->cpsr = (s->cpsr & ~(0xF0000000u | PSR_I | PSR_F)) | (pc & 0xF0000000u) | ((pc >> 20) & (PSR_I | PSR_F));
+    s->r[15] = pc & PC26_MASK;
+    return;
+  }
   if (lr & ~PC26_MASK & ~3u) {                                    /* beyond a 26-bit PC: a call from the library */
-    Frame f = { lr, s->cpsr & 0xF0000000u, MODE_USR, s->r[13], 0 };
-    while (nshadow && shadow[nshadow - 1].sp < f.sp) nshadow--;
-    if (nshadow == (int)(sizeof shadow / sizeof *shadow)) { memmove(shadow, shadow + 1, sizeof shadow - sizeof *shadow); nshadow--; }
-    shadow[nshadow++] = f;
+    Frame f = { lr, s->cpsr & 0xF0000000u, svc ? MODE_SVC : MODE_USR, s->r[13], 0 };
+    push(&shadow[svc], f);
     s->r[14] = arm_r15_26(s, TRAP_ADDR(TRAP_VENEER_RET));
+  } else if (svc && (lr >> PAGE_SHIFT) == (KPAGE >> PAGE_SHIFT)) {
+    s->r[14] = arm_r15_26(s, lr);                                 /* a trap of ours: returned to in the same mode */
   }
 }
 
-/* A new program, or none: the shim is off until it starts the library through LibInitAPCS_R. */
+/* A new program, or none: the shim is off for programs until one starts the library through LibInitAPCS_R. (The
+ * veneers stay: modules' are in use, and every client's are the same.) The SVC stack starts again with the program. */
 void shim26_reset(void) {
-  shim26_active = 0; nveneers = 0; nshadow = 0;
+  shim26_active = 0; shadow[0].n = shadow[1].n = 0;
   cpu.enter26_lo = cpu.enter26_hi = 0;
 }
 
-/* SharedCLibrary_LibInitAPCS_R, answered by starting the library as for APCS-32 on vectors of ours. */
-err_t shim26_lib_init(void) {
+/* SharedCLibrary_LibInitAPCS_R (or LibInitModule, for a module), answered by starting the library as for APCS-32
+ * (LibInitAPCS_32, LibInitModuleAPCS_32) on vectors of ours. */
+err_t shim26_lib_init(int module) {
   uint32_t desc = cpu.r[0];
   int nchunks = 0;
   while (nchunks < 16 && mem_rd32(desc + 20u * (uint32_t)nchunks) != 0xFFFFFFFFu) nchunks++;
   if (nchunks == 16) return mkerr(0x800E86, "Application is not 32-bit compatible (bad stub description)");
-  uint32_t fake = heap_alloc(RMA_BASE, 20u * (uint32_t)nchunks + 4);
   uint32_t vec[16], n[16];
   for (int c = 0; c < nchunks; c++) {
+    uint32_t d = desc + 20u * (uint32_t)c, id = mem_rd32(d);
+    n[c] = (mem_rd32(d + 8) - mem_rd32(d + 4)) / 4;
+    if (id < 1 || id > MAX_VENEERS / CHUNK_SLOTS || n[c] > CHUNK_SLOTS)
+      return mkerr(0x1E6, "Library chunk %u is not known to the 26-bit shim", id);
+  }
+  uint32_t fake = heap_alloc(RMA_BASE, 20u * (uint32_t)nchunks + 4);
+  if (!fake) return mkerr(0x184, "Not enough room in the RMA for the 26-bit shim");
+  for (int c = 0; c < nchunks; c++) {
     uint32_t d = desc + 20u * (uint32_t)c;
-    uint32_t base = mem_rd32(d + 4), limit = mem_rd32(d + 8);
-    n[c] = (limit - base) / 4;
     vec[c] = n[c] ? heap_alloc(RMA_BASE, 8 * n[c]) : 0;
     if (n[c] && !vec[c]) return mkerr(0x184, "Not enough room in the RMA for the 26-bit shim");
     mem_wr32(fake + 20u * (uint32_t)c, mem_rd32(d));
@@ -117,25 +146,28 @@ err_t shim26_lib_init(void) {
   mem_wr32(fake + 20u * (uint32_t)nchunks, 0xFFFFFFFFu);
   cpu.r[0] = fake;
   int found = 0;
-  err_t e = module_swi(0x80683, &found);
-  if (!found) return mkerr(0x1E6, "SharedCLibrary is not available");
-  if (e) return e;
+  err_t e = module_swi(module ? 0x80684 : 0x80683, &found);
+  if (!found) e = mkerr(0x1E6, "SharedCLibrary is not available");
   uint32_t out0 = cpu.r[0];
-  for (int c = 0; c < nchunks; c++) {
-    uint32_t base = mem_rd32(desc + 20u * (uint32_t)c + 4);
+  int count = 0;
+  for (int c = 0; c < nchunks && !e; c++) {
+    uint32_t base = mem_rd32(desc + 20u * (uint32_t)c + 4), id = mem_rd32(desc + 20u * (uint32_t)c);
     for (uint32_t i = 0; i < n[c]; i++) {
-      if (nveneers == MAX_VENEERS) return mkerr(0x1E6, "Too many library entries for the 26-bit shim");
-      target[nveneers] = mem_rd32(vec[c] + 4 * n[c] + 4 * i);
+      uint32_t k = (id - 1) * CHUNK_SLOTS + i;
+      target[k] = mem_rd32(vec[c] + 4 * n[c] + 4 * i);
       /* (_kernel_stkovf_split_0frame and _kernel_stkovf_split in the kernel's chunk, and the C library's names for
          them, x$stack_overflow and x$stack_overflow_1) */
-      uint32_t id = mem_rd32(desc + 20u * (uint32_t)c);
-      splits[nveneers] = (id == 1 && (i == 27 || i == 28)) || (id == 2 && (i == 4 || i == 5));
-      mem_wr32(base + 4 * i, 0xEF000000u | (VENEER_SWI_BASE + (uint32_t)nveneers));
-      nveneers++;
+      splits[k] = (id == 1 && (i == 27 || i == 28)) || (id == 2 && (i == 4 || i == 5));
+      mem_wr32(base + 4 * i, 0xEF000000u | (VENEER_SWI_BASE + k));
+      count++;
     }
   }
-  if (verbose) fprintf(stderr, "[riscos] 26-bit shim: %d library entries in %d chunks\n", nveneers, nchunks);
+  for (int c = 0; c < nchunks; c++) if (vec[c]) heap_free(RMA_BASE, vec[c]);
+  heap_free(RMA_BASE, fake);
+  if (e) return e;
+  if (verbose) fprintf(stderr, "[riscos] 26-bit shim: %d library entries in %d chunks for a %s\n", count, nchunks, module ? "module" : "program");
   cpu.r[0] = out0;
+  if (module) return 0;
   /* The task's handlers are now the library's, which run in the 32-bit modes. */
   task_is26 = 0;
   shim26_active = 1;

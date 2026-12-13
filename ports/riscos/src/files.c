@@ -1,8 +1,10 @@
 /* FileSwitch over OSSys's files: RISC OS names (. and / swapped, $, @, ^, path variables) onto host paths, file
  * types as the ,xxx suffix (or from the extension), and ResourceFS in memory. OS_File, OS_Find, OS_GBPB, OS_Args,
- * OS_BGet, OS_BPut, OS_FSControl.
+ * OS_BGet, OS_BPut, OS_FSControl. A name that runs into an image file of a type an image filing system in a module
+ * takes (imagefs.c) goes on inside the image: what lies there is the image filing system's, and read only.
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #include "kernel.h"
+#include "imagefs.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -131,6 +133,7 @@ static int wild(const char *pat, const char *s) {
   if (*pat != '#' && tolower((unsigned char)*pat) != tolower((unsigned char)*s)) return 0;
   return wild(pat + 1, s + 1);
 }
+int fs_wild(const char *pat, const char *s) { return wild(pat, s); }
 
 /* Finds a RISC OS leaf in a host directory: the name itself, else a case-insensitive match with or without a
  * suffix. Writes the host leaf. */
@@ -179,7 +182,17 @@ static uint32_t res_len(uint32_t e) { return mem_rd32(e + 12); }
 
 /* ------------------------------------------------------------------------------------------------ names */
 
-typedef struct { int res; char host[2048]; char respath[512]; uint32_t entry; } Obj;
+/* An object: in ResourceFS (res), a host file or directory (host), or inside an image file (img, the image filing
+ * system's number + 1; host the image file and inner the path within it, "" for the image itself). */
+typedef struct { int res, img; char host[2048]; char respath[512]; uint32_t entry; char inner[512]; } Obj;
+
+/* The image filing system a host file is an image for, + 1; 0 if none (or no file). */
+static int image_of(const char *host) {
+  struct stat st;
+  if (stat(host, &st) || !S_ISREG(st.st_mode)) return 0;
+  const char *leaf = strrchr(host, '/');
+  return imagefs_for_type(type_of_name(leaf ? leaf + 1 : host, 0)) + 1;
+}
 
 /* Splits off a filing system or path variable prefix ("Name:"). Returns the rest. */
 static err_t resolve(const char *name, Obj *o, int must_exist, int depth);
@@ -200,7 +213,16 @@ static err_t resolve_in(const char *base_host, const char *rest, Obj *o, int mus
     else if (!strcmp(comp, "\\")) snprintf(cur, sizeof cur, "%s", fs_psd[0] ? fs_psd : fs_csd);
     else if (*comp) {
       char leaf[512];
-      if (find_leaf(cur, comp, leaf, sizeof leaf)) { size_t l = strlen(cur); snprintf(cur + l, sizeof cur - l, "/%s", leaf); }
+      if (find_leaf(cur, comp, leaf, sizeof leaf)) {
+        size_t l = strlen(cur); snprintf(cur + l, sizeof cur - l, "/%s", leaf);
+        /* An image file with more of the name after it: the rest is inside the image. */
+        int img;
+        if (dot && imagefs_any() && (img = image_of(cur))) {
+          memset(o, 0, sizeof *o); o->img = img; snprintf(o->host, sizeof o->host, "%s", cur);
+          snprintf(o->inner, sizeof o->inner, "%s", dot + 1);
+          return 0;
+        }
+      }
       else {
         char h[512]; host_leaf(comp, h, sizeof h);
         size_t l = strlen(cur); snprintf(cur + l, sizeof cur - l, "/%s", h);
@@ -211,8 +233,12 @@ static err_t resolve_in(const char *base_host, const char *rest, Obj *o, int mus
     p = dot + 1;
   }
   o->res = 0; snprintf(o->host, sizeof o->host, "%s", cur);
+  o->img = imagefs_any() ? image_of(cur) : 0;
   return 0;
 }
+
+/* Changing what is inside an image: not here. */
+static err_t img_ro(const Obj *o) { return o->img && o->inner[0] ? mkerr(0xC1, "'%s' is inside an image, which is read-only here", o->inner) : 0; }
 
 static int is_fs_name(const char *s) {
   static const char *names[] = { "HostFS", "ADFS", "SCSI", "SCSIFS", "SDFS", "RAM", "RAMFS", "IDEFS", "Net", "NetFS", "ShareFS", "DOSFS", "CDFS", "RISCOS", 0 };
@@ -309,6 +335,7 @@ err_t fs_resolve(const char *roname, char *host, int size, uint32_t *type, int m
   Obj o; err_t e = resolve(roname, &o, must_exist, 0);
   if (e) return e;
   if (o.res) return mkerr(0xD6, "'%s' is in ResourceFS", roname);
+  if (o.img && o.inner[0]) return mkerr(0xD6, "'%s' is inside an image", roname);
   snprintf(host, (size_t)size, "%s", o.host);
   if (type && !fs_type_of_host(host, type)) *type = 0xFFD;
   return 0;
@@ -352,6 +379,12 @@ static void catinfo(const Obj *o, Cat *c) {
     c->attr = mem_rd32(o->entry + 16); c->type = (c->load >> 20) == 0xFFF ? (c->load >> 8) & 0xFFF : TYPE_UNTYPED;
     return;
   }
+  if (o->img && o->inner[0]) {
+    ImgCat ic; if (imagefs_info(o->img - 1, o->host, o->inner, &ic) || !ic.kind) return;
+    c->kind = ic.kind; c->load = ic.load; c->exec = ic.exec; c->len = ic.len; c->attr = ic.attr;
+    c->type = ic.kind == 2 ? TYPE_DIR : (ic.load >> 20) == 0xFFF ? (ic.load >> 8) & 0xFFF : TYPE_UNTYPED;
+    return;
+  }
   struct stat st;
   if (stat(o->host, &st)) return;
   const char *leaf = strrchr(o->host, '/'); leaf = leaf ? leaf + 1 : o->host;
@@ -360,20 +393,40 @@ static void catinfo(const Obj *o, Cat *c) {
     stamp(&st, 0xFFD, &c->load, &c->exec); c->load &= ~0x000FFF00u; c->load |= 0x000FFD00u;
     return;
   }
-  c->kind = 1; c->type = type_of_name(leaf, 0); c->len = (uint32_t)st.st_size; c->attr = attrs(&st);
+  c->kind = o->img ? 3 : 1;                         /* (3: an image file, both a file and a directory) */
+  c->type = type_of_name(leaf, 0); c->len = (uint32_t)st.st_size; c->attr = attrs(&st);
   stamp(&st, c->type, &c->load, &c->exec);
 }
 
 /* ------------------------------------------------------------------------------------------------ open files */
 
-typedef struct { int used, fd, res; uint32_t data, ext, ptr; int write; char name[2048]; } Handle;
+typedef struct { int used, fd, res; uint32_t data, ext, ptr; int write, owned; char name[2048]; } Handle;   /* owned: data is an RMA block of ours */
 static Handle handles[256];
 
 static Handle *hget(uint32_t h) { return h > 0 && h < 256 && handles[h].used ? &handles[h] : 0; }
 
-void fs_close_all(void) {
-  for (int i = 1; i < 256; i++) if (handles[i].used) { if (!handles[i].res) close(handles[i].fd); handles[i].used = 0; }
+static void hclose(Handle *h) {
+  if (!h->res) close(h->fd);
+  if (h->owned) heap_free(RMA_BASE, h->data);
+  h->used = 0;
 }
+
+void fs_close_all(void) {
+  for (int i = 1; i < 256; i++) if (handles[i].used) hclose(&handles[i]);
+}
+
+static int new_slot(void) { for (int i = 255; i >= 1; i--) if (!handles[i].used) return i; return 0; }
+
+err_t fs_open_host(const char *host, uint32_t *handle) {
+  int slot = new_slot(); if (!slot) return mkerr(0xC0, "Too many open files");
+  int fd = open(host, O_RDONLY); if (fd < 0) return mkerr(0xD6, "File '%s' not found", host);
+  Handle *h = &handles[slot]; memset(h, 0, sizeof *h);
+  h->used = 1; h->fd = fd; snprintf(h->name, sizeof h->name, "%s", host);
+  *handle = (uint32_t)slot;
+  return 0;
+}
+
+void fs_close_handle(uint32_t handle) { Handle *h = handle > 0 && handle < 256 && handles[handle].used ? &handles[handle] : 0; if (h) hclose(h); }
 
 static err_t hclosed(void) { return mkerr(0xDE, "Channel not open"); }
 
@@ -389,8 +442,7 @@ static err_t os_find(void) {
     uint32_t h = cpu.r[1];
     if (h == 0) { fs_close_all(); return 0; }
     Handle *x = hget(h); if (!x) return hclosed();
-    if (!x->res) close(x->fd);
-    x->used = 0; return 0;
+    hclose(x); return 0;
   }
   char name[1024]; mem_str(name, sizeof name, cpu.r[1], 0);
   int path_kind = (int)(op & 3);
@@ -404,9 +456,21 @@ static err_t os_find(void) {
   int in = (op & 0xC0) == 0x40, out = (op & 0xC0) == 0x80;
   Obj o; err_t e = resolve(full, &o, !out, 0);
   if (e) { if (!out && !(op & 8)) { cpu.r[0] = 0; return 0; } return e; }
-  int slot = 0; for (int i = 255; i >= 1; i--) if (!handles[i].used) { slot = i; break; }
+  int slot = new_slot();
   if (!slot) return mkerr(0xC0, "Too many open files");
   Handle *h = &handles[slot]; memset(h, 0, sizeof *h);
+  if (o.img && o.inner[0]) {
+    /* A file inside an image: read whole into the RMA, and served from there. */
+    if (!in) return mkerr(0xC1, "'%s' is inside an image, which is read-only here", name);
+    ImgCat ic; e = imagefs_info(o.img - 1, o.host, o.inner, &ic); if (e) return e;
+    if (ic.kind != 1) { if (ic.kind == 2 && (op & 4)) return mkerr(0xB5, "'%s' is a directory", name); if (op & 8) return mkerr(0xD6, "File '%s' not found", name); cpu.r[0] = 0; return 0; }
+    uint8_t *d; uint32_t len; e = imagefs_read(o.img - 1, o.host, o.inner, &d, &len); if (e) return e;
+    uint32_t b = heap_alloc(RMA_BASE, len ? len : 4); if (!b) { free(d); return mkerr(0x184, "Not enough memory in the RMA"); }
+    mem_write(b, d, len); free(d);
+    h->used = 1; h->res = 1; h->owned = 1; h->data = b; h->ext = len;
+    snprintf(h->name, sizeof h->name, "%s", name);
+    cpu.r[0] = (uint32_t)slot; return 0;
+  }
   if (o.res) {
     if (!o.entry || o.entry == 0xFFFFFFFFu) { if (op & 8) return mkerr(0xD6, "File '%s' not found", name); cpu.r[0] = 0; return 0; }
     if (!in) return mkerr(0xC1, "ResourceFS is read-only");
@@ -548,7 +612,10 @@ static err_t os_gbpb(void) {
     uint32_t buf = cpu.r[2], want = cpu.r[3], off = cpu.r[4], size = r >= 9 ? cpu.r[5] : 0xFFFFFFFFu;
     /* Collect the names, sorted. */
     char **names = 0; int nn = 0;
-    if (o.res) {
+    ImgEntry *inside = 0;
+    if (o.img) {
+      e = imagefs_list(o.img - 1, o.host, o.inner, pat, &inside, &nn); if (e) return e;
+    } else if (o.res) {
       size_t pl = strlen(o.respath);
       for (int b = 0; b < nres; b++) for (uint32_t en = res_blocks[b];;) {
         uint32_t next = mem_rd32(en); if (!next) break;
@@ -577,7 +644,13 @@ static err_t os_gbpb(void) {
     for (; i < (uint32_t)nn && count < want; i++) {
       char ro[512];
       Obj child; memset(&child, 0, sizeof child);
-      if (o.res) { snprintf(ro, sizeof ro, "%s", names[i]); child.res = 1; snprintf(child.respath, sizeof child.respath, "%s%s%s", o.respath, *o.respath ? "." : "", ro); int isdir; if (res_find(child.respath, &child.entry, &isdir) && isdir) child.entry = 0xFFFFFFFFu; }
+      Cat c;
+      if (inside) {
+        snprintf(ro, sizeof ro, "%s", inside[i].name);
+        ImgCat *ic = &inside[i].c;
+        c.kind = ic->kind; c.load = ic->load; c.exec = ic->exec; c.len = ic->len; c.attr = ic->attr;
+        c.type = ic->kind == 2 ? TYPE_DIR : (ic->load >> 20) == 0xFFF ? (ic->load >> 8) & 0xFFF : TYPE_UNTYPED;
+      } else if (o.res) { snprintf(ro, sizeof ro, "%s", names[i]); child.res = 1; snprintf(child.respath, sizeof child.respath, "%s%s%s", o.respath, *o.respath ? "." : "", ro); int isdir; if (res_find(child.respath, &child.entry, &isdir) && isdir) child.entry = 0xFFFFFFFFu; }
       else { ro_leaf(names[i], ro, sizeof ro); snprintf(child.host, sizeof child.host, "%s/%s", o.host, names[i]); }
       uint32_t nl = (uint32_t)strlen(ro);
       uint32_t rec;
@@ -586,7 +659,7 @@ static err_t os_gbpb(void) {
       else if (r == 10) rec = (20 + nl + 1 + 3) & ~3u;
       else rec = (29 + nl + 1 + 3) & ~3u;
       if (at + rec > buf + size) break;
-      Cat c; catinfo(&child, &c);
+      if (!inside) catinfo(&child, &c);
       if (r == 8) { mem_wr8(at, (uint8_t)nl); mem_write(at + 1, ro, nl); rec = nl + 1; }
       else if (r == 9) mem_write(at, ro, nl + 1);
       else if (r == 10) { mem_wr32(at, c.load); mem_wr32(at + 4, c.exec); mem_wr32(at + 8, c.len); mem_wr32(at + 12, c.attr); mem_wr32(at + 16, c.kind); mem_write(at + 20, ro, nl + 1); }
@@ -599,8 +672,8 @@ static err_t os_gbpb(void) {
       }
       at += rec; count++;
     }
-    for (int k = 0; k < nn; k++) free(names[k]);
-    free(names);
+    if (!inside) for (int k = 0; k < nn; k++) free(names[k]);
+    free(names); free(inside);
     cpu.r[3] = count; cpu.r[4] = i >= (uint32_t)nn ? 0xFFFFFFFFu : i;
     return 0;
   }
@@ -612,11 +685,16 @@ static err_t os_gbpb(void) {
 err_t fs_load(const char *roname, uint32_t addr, uint32_t *size, uint32_t *type) {
   Obj o; err_t e = resolve(roname, &o, 1, 0); if (e) return e;
   Cat c; catinfo(&o, &c);
-  if (c.kind != 1) return c.kind == 2 ? mkerr(0xB5, "'%s' is a directory", roname) : mkerr(0xD6, "File '%s' not found", roname);
+  if (c.kind != 1 && c.kind != 3) return c.kind == 2 ? mkerr(0xB5, "'%s' is a directory", roname) : mkerr(0xD6, "File '%s' not found", roname);
   if (type) *type = c.type;
   if (size) *size = c.len;
   if (addr == 0xFFFFFFFFu) return 0;
   if (!mem_mapped(addr, c.len ? c.len : 1)) return mkerr(0x1E5, "No room to load '%s'", roname);
+  if (o.img && o.inner[0]) {
+    uint8_t *d; uint32_t len; e = imagefs_read(o.img - 1, o.host, o.inner, &d, &len); if (e) return e;
+    mem_write(addr, d, len < c.len ? len : c.len); free(d);
+    return 0;
+  }
   if (o.res) { uint8_t *tmp = malloc(c.len ? c.len : 1); mem_read(tmp, res_data(o.entry), c.len); mem_write(addr, tmp, c.len); free(tmp); return 0; }
   int fd = open(o.host, O_RDONLY); if (fd < 0) return mkerr(0xD6, "File '%s' not found", roname);
   uint8_t *tmp = malloc(c.len ? c.len : 1);
@@ -633,7 +711,7 @@ err_t fs_type(const char *roname, uint32_t *type, int *is_res) {
   Cat c; catinfo(&o, &c);
   if (!c.kind) return mkerr(0xD6, "File '%s' not found", roname);
   *type = c.kind == 2 ? TYPE_DIR : c.type;
-  if (is_res) *is_res = o.res;
+  if (is_res) *is_res = o.res || (o.img && o.inner[0]);   /* (not a host file: used by its name) */
   return 0;
 }
 
@@ -641,7 +719,8 @@ err_t fs_type(const char *roname, uint32_t *type, int *is_res) {
 err_t fs_read_all(const char *roname, uint8_t **data, uint32_t *len) {
   Obj o; err_t e = resolve(roname, &o, 1, 0); if (e) return e;
   Cat c; catinfo(&o, &c);
-  if (c.kind != 1) return mkerr(0xD6, "File '%s' not found", roname);
+  if (c.kind != 1 && c.kind != 3) return mkerr(0xD6, "File '%s' not found", roname);
+  if (o.img && o.inner[0]) return imagefs_read(o.img - 1, o.host, o.inner, data, len);
   uint8_t *d = malloc(c.len ? c.len : 1);
   if (o.res) mem_read(d, res_data(o.entry), c.len);
   else {
@@ -656,6 +735,7 @@ err_t fs_read_all(const char *roname, uint8_t **data, uint32_t *len) {
 static err_t save_block(const char *name, uint32_t type, uint32_t start, uint32_t end, int create_only) {
   Obj o; err_t e = resolve(name, &o, 0, 0); if (e) return e;
   if (o.res) return mkerr(0xC1, "ResourceFS is read-only");
+  if ((e = img_ro(&o))) return e;
   struct stat st;
   if (!stat(o.host, &st) && S_ISDIR(st.st_mode)) return mkerr(0xB5, "'%s' is a directory", name);
   char path[2048]; typed_name(o.host, type, path, sizeof path);
@@ -677,6 +757,7 @@ static err_t save_block(const char *name, uint32_t type, uint32_t start, uint32_
 static err_t set_type(const char *name, uint32_t type) {
   Obj o; err_t e = resolve(name, &o, 1, 0); if (e) return e;
   if (o.res) return mkerr(0xC1, "ResourceFS is read-only");
+  if ((e = img_ro(&o))) return e;
   char path[2048]; typed_name(o.host, type, path, sizeof path);
   if (strcmp(path, o.host) && rename(o.host, path)) return mkerr(0xC1, "Can't set the type of '%s'", name);
   return 0;
@@ -684,7 +765,7 @@ static err_t set_type(const char *name, uint32_t type) {
 
 static void put_cat(const Cat *c, int with_type) {
   cpu.r[0] = c->kind; cpu.r[2] = c->load; cpu.r[3] = c->exec; cpu.r[4] = c->len; cpu.r[5] = c->attr;
-  if (with_type) cpu.r[6] = c->kind == 2 ? TYPE_DIR : c->kind == 1 ? c->type : 0;
+  if (with_type) cpu.r[6] = c->kind == 2 ? TYPE_DIR : c->kind ? c->type : 0;
 }
 
 static err_t os_file(void) {
@@ -701,6 +782,7 @@ static err_t os_file(void) {
     case 8: {
       Obj o; err_t e = resolve(name, &o, 0, 0); if (e) return e;
       if (o.res) return mkerr(0xC1, "ResourceFS is read-only");
+      if ((e = img_ro(&o))) return e;
       make_parents(o.host);
       if (mkdir(o.host, 0777) && errno != EEXIST) return mkerr(0xC1, "Can't create '%s': %s", name, strerror(errno));
       return 0;
@@ -710,6 +792,7 @@ static err_t os_file(void) {
       Cat c; catinfo(&o, &c); put_cat(&c, 0);
       if (!c.kind) return 0;
       if (o.res) return mkerr(0xC1, "ResourceFS is read-only");
+      if ((e = img_ro(&o))) return e;
       if ((c.kind == 2 ? rmdir(o.host) : unlink(o.host))) return mkerr(errno == ENOTEMPTY ? 0xB4 : 0xBD, errno == ENOTEMPTY ? "Directory not empty" : "Access violation");
       return 0;
     }
@@ -803,6 +886,7 @@ static err_t os_fscontrol(void) {
     case 0: {
       if (!cpu.r[1] || !*name) { snprintf(fs_psd, sizeof fs_psd, "%s", fs_csd); snprintf(fs_csd, sizeof fs_csd, "%s", fs_root); return 0; }
       Obj o; err_t e = resolve(name, &o, 1, 0); if (e) return e;
+      if (o.img) return mkerr(0xD6, "'%s' is an image: the current directory can't be inside one here", name);
       struct stat st; if (o.res || stat(o.host, &st) || !S_ISDIR(st.st_mode)) return mkerr(0xD6, "Directory '%s' not found", name);
       snprintf(fs_psd, sizeof fs_psd, "%s", fs_csd); snprintf(fs_csd, sizeof fs_csd, "%s", o.host);
       return 0;
@@ -825,6 +909,7 @@ static err_t os_fscontrol(void) {
       Obj a, b; err_t e = resolve(name, &a, 1, 0); if (e) return e;
       e = resolve(to, &b, 0, 0); if (e) return e;
       if (a.res || b.res) return mkerr(0xC1, "ResourceFS is read-only");
+      if ((e = img_ro(&a)) || (e = img_ro(&b))) return e;
       /* Keep the type: carry the suffix to the new name. */
       char dest[2048]; uint32_t t; fs_type_of_host(a.host, &t);
       if (t == TYPE_DIR) snprintf(dest, sizeof dest, "%s", b.host); else typed_name(b.host, t, dest, sizeof dest);
@@ -834,7 +919,7 @@ static err_t os_fscontrol(void) {
     case 26: {                                     /* copy: a file to a file (no recursion yet) */
       char to[1024]; mem_str(to, sizeof to, cpu.r[2], 0);
       uint32_t size, type; Obj a; err_t e = resolve(name, &a, 1, 0); if (e) return e;
-      Cat c; catinfo(&a, &c); if (c.kind != 1) return mkerr(0x1E5, "Only files can be copied");
+      Cat c; catinfo(&a, &c); if (c.kind != 1 && c.kind != 3) return mkerr(0x1E5, "Only files can be copied");
       size = c.len; type = c.type;
       uint32_t tmp = heap_alloc(RMA_BASE, size + 1); if (!tmp) return mkerr(0x184, "Not enough memory");
       e = fs_load(name, tmp, 0, 0);
@@ -845,11 +930,12 @@ static err_t os_fscontrol(void) {
     case 27: {
       Obj o; err_t e = resolve(name, &o, 1, 0); if (e) return e;
       if (o.res) return mkerr(0xC1, "ResourceFS is read-only");
+      if ((e = img_ro(&o))) return e;
       if (unlink(o.host) && rmdir(o.host)) return mkerr(0xBD, "Can't wipe '%s'", name);
       return 0;
     }
     case 33: {
-      const char *n = cpu.r[1] == FS_RES ? "Resources" : "HostFS";
+      const char *n = cpu.r[1] == FS_RES ? "Resources" : imagefs_plain_name(cpu.r[1]) ? imagefs_plain_name(cpu.r[1]) : "HostFS";
       uint32_t l = (uint32_t)strlen(n); if (l + 1 > cpu.r[3]) return mkerr(0x1E4, "Buffer overflow");
       mem_write(cpu.r[2], n, l + 1); return 0;
     }
@@ -874,12 +960,7 @@ static err_t os_fscontrol(void) {
     }
     case 5: case 6: case 7: case 8: case 9: case 24: case 32:
       return os_cli(r == 5 ? "Cat" : r == 9 ? "Info" : "Cat");
-    case 12: case 35: {
-      /* A filing system of a module's own (AddFS; RegisterImageFS for an image filing system such as ArcFS's archives):
-         FileSwitch here is the personality's, over OSSys's files, and takes none. */
-      return mkerr(0x1E6, r == 12 ? "Filing systems in modules are not supported: RISC OS files here are OSSys's own (OS_FSControl 12)"
-                                  : "Image filing systems in modules are not supported: RISC OS files here are OSSys's own (OS_FSControl 35)");
-    }
+    case 12: case 16: case 35: case 36: return imagefs_fscontrol(r);   /* filing systems in modules */
     default: return mkerr(0x1E6, "OS_FSControl %u not supported", r);
   }
 }
@@ -900,6 +981,22 @@ err_t swi_files(uint32_t n) {
 /* For *Cat and *Info in cli.c: list a directory as RISC OS names with types. */
 void fs_catalogue(const char *dir, void (*line)(const char *)) {
   Obj o; if (resolve(*dir ? dir : "@", &o, 1, 0) || o.res) { line("Not found"); return; }
+  if (o.img) {
+    ImgEntry *list; int n;
+    err_t e = imagefs_list(o.img - 1, o.host, o.inner, 0, &list, &n);
+    if (e) { line(errmsg(e)); return; }
+    for (int i = 0; i < n; i++) {
+      char out[700], tn[16], var[32]; uint32_t t = list[i].c.load;
+      const char *nm = 0;
+      if (list[i].c.kind == 2) nm = "Directory";
+      else if ((t >> 20) == 0xFFF) { snprintf(tn, sizeof tn, "%03X", (t >> 8) & 0xFFF); snprintf(var, sizeof var, "File$Type_%03X", (t >> 8) & 0xFFF); nm = vars_get(var, 0); if (!nm) nm = tn; }
+      else { snprintf(tn, sizeof tn, "%08X", t); nm = tn; }
+      snprintf(out, sizeof out, "%-24s %-10s %u", list[i].name, nm, list[i].c.len);
+      line(out);
+    }
+    free(list);
+    return;
+  }
   DIR *d = opendir(o.host); if (!d) { line("Not a directory"); return; }
   struct dirent *e; char **names = 0; int nn = 0;
   while ((e = readdir(d))) { if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue; names = realloc(names, sizeof *names * (size_t)(nn + 1)); names[nn++] = strdup(e->d_name); }

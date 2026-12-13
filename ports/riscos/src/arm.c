@@ -252,15 +252,21 @@ void arm_run(Arm *s) {
       pc = R[15];
     }
     if (__builtin_expect(!fpage || ((pc ^ fbase) >> PAGE_SHIFT), 0)) {
-      /* (Only where the page changes: the 32-bit library calling into a 26-bit program always crosses pages.) */
-      if (s->enter26_hi && pc - s->enter26_lo < s->enter26_hi - s->enter26_lo && (s->cpsr & 0x1F) == MODE_USR) {
-        R[15] = pc; kernel_enter26(s); pc = R[15];
-      } else if (s->enter26_hi && (s->cpsr & 0x1F) == MODE_USR && pc >> 28 && !(pc & 0x0C000003u)
-                 && (pc & PC26_MASK) - s->enter26_lo < s->enter26_hi - s->enter26_lo) {
-        /* The library returning to the program through a 26-bit return address, flags and all (the stack
-           extension's exit, through the program's frame): the flags are put back, as the program's own return
-           would have. */
-        arm_set_mode(s, MODE_USR26); arm_set_flags(s, pc); pc &= PC26_MASK;
+      /* (Only where the page changes: the 32-bit library calling into 26-bit code always crosses pages.) */
+      if (__builtin_expect((s->enter26_hi | s->svc26_hi) != 0, 0)) {
+        uint32_t m = s->cpsr & 0x1F;
+        if (m == MODE_USR && s->enter26_hi && pc - s->enter26_lo < s->enter26_hi - s->enter26_lo) {
+          R[15] = pc; kernel_enter26(s); pc = R[15];
+        } else if (m == MODE_USR && s->enter26_hi && pc >> 28 && !(pc & 0x0C000003u)
+                   && (pc & PC26_MASK) - s->enter26_lo < s->enter26_hi - s->enter26_lo) {
+          /* The library returning to the program through a 26-bit return address, flags and all (the stack
+             extension's exit, through the program's frame): the flags are put back, as the program's own return
+             would have. */
+          arm_set_mode(s, MODE_USR26); arm_set_flags(s, pc); pc &= PC26_MASK;
+        } else if (m == MODE_SVC && (pc & PC26_MASK) - s->svc26_lo < s->svc26_hi - s->svc26_lo) {
+          /* (a call, or the library returning through a 26-bit return address the module stacked, flags and all) */
+          R[15] = pc; kernel_enter26(s); pc = R[15];
+        }
       }
       fbase = pc & ~(PAGE_SIZE - 1); fpage = mem_page[pc >> PAGE_SHIFT];
       if (!fpage) { fbase = 1; R[15] = pc + 8; fault(s, 1, pc, pc); }
@@ -538,10 +544,10 @@ void arm_run(Arm *s) {
         int first = 1;
         for (int i = 0; i < 16; i++) if (list & (1u << i)) {
           uint32_t v;
-          /* A 26-bit program on the 32-bit library (enter26_hi set) stores its PC alone: what reads a stored PC
-             then is the library, unwinding or extending the stack from the frames APCS-R code makes, and it takes
-             the word for an address. */
-          if (i == 15) v = arm_is26(s) && !s->enter26_hi ? arm_r15_26(s, addr + 12) : addr + 12;
+          /* A 26-bit program on the 32-bit library (enter26_hi set), or a 26-bit module (svc26_hi), stores its PC
+             alone: what reads a stored PC then is the library, unwinding or extending the stack from the frames
+             APCS-R code makes, and it takes the word for an address. */
+          if (i == 15) v = arm_is26(s) && !((s->cpsr & 3) ? s->svc26_hi : s->enter26_hi) ? arm_r15_26(s, addr + 12) : addr + 12;
           else if (i == (int)rn && !first && (op & 2)) v = end;
           else v = R[i];
           st32(s, a, v, addr); a += 4; first = 0;

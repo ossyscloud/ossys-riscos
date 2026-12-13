@@ -177,6 +177,30 @@ describe.skipIf(!haveGcc || !haveModules || !have26)("26-bit C programs through 
   }, 60_000);
 });
 
+// A 26-bit module, assembled here (no flags word, so not 32-bit): its initialisation, a *command, its SWIs and its
+// finalisation run in the 26-bit SVC mode and return with MOVS/ORRS pc, lr. Test26_Add gives R0 + 1, the mode
+// bits of its PC in R1 (3: SVC26) and C set; Test26_Fail returns error &1234 with V set.
+const TEST26 =
+  "AAAAADQAAABIAAAAAAAAAKwAAACzAAAA3gAAAMCgBQBcAAAAzQAAAAAAAAAAAAAAAAAAAAEAAO9Jbml0MjYAAAMAAO8O8LDhAQAA" +
+  "70ZpbmFsMjYAAwAA7w7wsOEBAFvjAwAACgEAgOIPEKDhAxAB4gLynuMAAI/iAfKe4zQSAABGYWlsZWQgaW4gMjYgYml0cwAAAAEA" +
+  "AO9Db21tYW5kMjYAAAADAADvDvCw4VRlc3QyNgBUZXN0MjYJMS4wMCAoMTIgRGVjIDIwMjYpAFRlc3QyNgBBZGQARmFpbAAAVGVz" +
+  "dDI2AAAAoJQAAAAAAAAAAAAAAAAAAAAAAACg";
+describe.skipIf(!haveGcc || !haveModules)("26-bit modules (built natively)", () => {
+  it("loads, starts, runs the *commands and SWIs of, and kills a 26-bit module", () => {
+    const dir = mkdtempSync(join(tmpdir(), "riscos-m26-"));
+    try {
+      writeFileSync(join(dir, "Test26,ffa"), Buffer.from(TEST26, "base64"));
+      writeFileSync(join(dir, "t,feb"), "RMLoad Test26\nTest26\nBASIC -quit $.b\nRMKill Test26\n");
+      writeFileSync(join(dir, "b,ffb"), 'SYS "Test26_Add",41 TO a%,m%;f%\nPRINT a%;" ";m%;" ";(f% AND 2)<>0\nSYS "XTest26_Fail" TO e%;f%\nPRINT (f% AND 1)<>0;" ";!e%\n');
+      const r = runNative(dir, ["Obey", "t"]);
+      expect(r.stderr).toBe("");
+      expect(r.stdout.replace(/Program renumbered\n/, "")).toMatch(/^Init26\nCommand26\n +42 3 -1\n +-1 4660\nFinal26\n$/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
 // A Draw file made here: a red triangle outlined in black, a blue shape of Bézier curves, a thick green line.
 function drawFile(): Uint8Array {
   const O = 256; // Draw units an OS unit
