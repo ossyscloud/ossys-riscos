@@ -278,6 +278,23 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(readFileSync(log, "latin1")).toMatch(/Wimp_CreateIcon on the icon bar .* sprite "!aemulor" -> 0/);
   }, 60_000);
 
+  // A 26-bit program run by Aemulor (AemuExecute enters its module with the command as the start code's parameters),
+  // on the 26-bit C library it carries, loaded into its own world.
+  it.skipIf(!existsSync(aemulor) || !have26)("runs makegen under Aemulor (skipped without it)", () => {
+    const ae = join(dir, "aemg");
+    for (const d of ["src/c", "src/s"]) mkdirSync(join(ae, "mg", d), { recursive: true });
+    writeFileSync(join(ae, "mg/src/c/main"), "\n");
+    writeFileSync(join(ae, "mg/src/s/asm"), "\n");
+    writeFileSync(join(ae, "Aemulor,ffa"), readFileSync(aemulor));
+    writeFileSync(join(ae, "makegen,ff8"), readFileSync(new URL("makegen,ff8", old)));
+    writeFileSync(join(ae, "Go,feb"), "RMLoad Aemulor\nAemuExecute RMLoad Resources:$.Resources.Aemulor.Modules.CLib\nDir $.mg\n" +
+      "AemuExecute $.makegen -l link -m Makefile -s src -p demo -f via\n");
+    const r = runNative(ae, ["Obey", "Go"]);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("Added member 'asm'");
+    expect(readFileSync(join(ae, "mg/via,fff"), "utf8").split("\n").filter(Boolean).sort()).toEqual(["o.asm", "o.main"]);
+  }, 60_000);
+
   it("draws a Draw file with DrawFile_Render, and DrawFile_BBox answers", () => {
     writeFileSync(join(dir, "pic,aff"), drawFile());
     writeFileSync(join(dir, "dfpic,fff"), [

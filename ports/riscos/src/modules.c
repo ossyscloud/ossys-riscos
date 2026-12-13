@@ -513,7 +513,10 @@ static err_t enter(Mod *m, const char *params) {
   task_is26 = !(flags & 1);
   env_defaults(); shim26_reset();
   cpu.r[12] = m->pw;
-  cpu.r[0] = 0;
+  /* R0 the parameters, as RISC OS's kernel enters a module's start code (a module that takes a command reads it). */
+  uint32_t pb = KBUF_BASE + 0x6000;
+  mem_write(pb, params, (uint32_t)strlen(params) + 1);
+  cpu.r[0] = pb;
   enter_user(m->base + start, task_is26 ? MODE_USR26 : MODE_USR);
 }
 
