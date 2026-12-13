@@ -77,13 +77,14 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
   mkdir -p "$boot/Sprites"
   # RISC OS 5's file-type sprites: the Wimp's own sprite files, in two sizes of the same pictures (the ROM's, 34 pixels for 90
   # dots an inch, and the theme's Sprites11, 68 pixels for 180), converted to PNG files named as the personality's sprites
-  # (riscos_file_xxx) for each type the Filer can ask for, the larger where there is one, and kept apart from OSSys's.
+  # (riscos_file_xxx) for each type the Filer can ask for, each with the larger as its companion (riscos_file_xxx@2x), and
+  # kept apart from OSSys's.
   rm -rf "$work/Sprites"
   node "$here/tools/sprites.ts" extract "$work/System/Modules/Messages,ffa" "$work/Sprites/Wimp,ff9"
   node "$here/tools/sprites.ts" extract11 "$work" "$work/Sprites/Wimp11,ff9"
   "$native" --sprites "$work/Sprites/Wimp,ff9" "$work/Sprites/png"
   "$native" --sprites "$work/Sprites/Wimp11,ff9" "$work/Sprites/png11"
-  node "$here/tools/sprites.ts" select "$boot/Sprites" "$here/personality.json" "$work/Sprites/png11" "$work/Sprites/png"
+  node "$here/tools/sprites.ts" select "$boot/Sprites" "$here/personality.json" "$work/Sprites/png" "$work/Sprites/png11"
   {
     echo "# RISC OS's part of the desktop's start-up, run by the Filer for the group riscos before the user's own !Boot: plain"
     echo "# 'filer' lines, nothing started. Made by the personality's recipe: a block of lines for each application beside it."
@@ -104,13 +105,14 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
     done
   fi
   {
-    echo "The pictures in Sprites/ are RISC OS 5's: the file-type sprites of the Wimp's Sprites11 file, 68 by 68 pixels (RISC OS"
-    echo "Open's Sources/Desktop/Wimp/Resources/UK/Sovereign/DiscSprites/Sprites11,ff9 in the IOMD source tree 5.31: the same bytes"
-    echo "as !Boot/Resources/!ThemeDefs/Themes/Sovereign/Sprites11 in its stable hard disc image 5.30, which is where the build"
-    echo "takes it from), and for a type it lacks those of the Wimp's Sprites file at 34 by 34 (the same tree's .../Sovereign/Sprites,ff9,"
-    echo "the bytes of the IOMD ROM image 5.30's resources). They are converted to PNG files by OSSys's riscos (riscos --sprites) and"
-    echo "their image data compressed, and named riscos_file_<type>; the pictures are otherwise unchanged. RISC OS Open publishes the"
-    echo "Wimp under the Apache License, Version 2.0 (../../system/Licences/Apache-2.0;"
+    echo "The pictures in Sprites/ are RISC OS 5's: the file-type sprites of the Wimp's Sprites file at 34 by 34 pixels (RISC OS"
+    echo "Open's Sources/Desktop/Wimp/Resources/UK/Sovereign/Sprites,ff9 in the IOMD source tree 5.31, the bytes of the IOMD ROM"
+    echo "image 5.30's resources, which is where the build takes them), each with its companion, the same picture at 68 by 68, from the"
+    echo "Wimp's Sprites11 file (.../Sovereign/DiscSprites/Sprites11,ff9: the same bytes as"
+    echo "!Boot/Resources/!ThemeDefs/Themes/Sovereign/Sprites11 in RISC OS Open's stable hard disc image 5.30, which is where the build"
+    echo "takes it from). They are converted to PNG files by OSSys's riscos (riscos --sprites) and the image data compressed"
+    echo "(a palette in place of RGBA), the pictures otherwise unchanged; named riscos_file_<type> and riscos_file_<type>@2x. RISC OS"
+    echo "Open publishes the Wimp under the Apache License, Version 2.0 (../../system/Licences/Apache-2.0;"
     echo "https://www.riscosopen.org/content/documents/licences)."
     echo "SHA-256 of Sprites11: $(sha256sum "$work/Sprites/Wimp11,ff9" | cut -c1-64)"
     echo "SHA-256 of Sprites:   $(sha256sum "$work/Sprites/Wimp,ff9" | cut -c1-64)"

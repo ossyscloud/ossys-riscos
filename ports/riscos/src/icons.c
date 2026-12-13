@@ -192,6 +192,35 @@ static void expand(const char *in, char *out, size_t size) {
 /* The types the Filer shows as OSSys's own (by their extensions): a run action for them would never be asked for. */
 static int filer_own(unsigned type) { static const unsigned own[] = { 0xFFF, 0xB60, 0xC85, 0x695, 0xFAF, 0xADF, 0xA91 }; for (size_t i = 0; i < sizeof own / sizeof *own; i++) if (own[i] == type) return 1; return 0; }
 
+/* A PNG's width and height from its header; 0 if it is not one. */
+static int png_size(const char *path, uint32_t *w, uint32_t *h) {
+  uint8_t head[24]; FILE *f = fopen(path, "rb"); if (!f) return 0;
+  size_t got = fread(head, 1, sizeof head, f); fclose(f);
+  if (got < sizeof head) return 0;
+  *w = (uint32_t)head[16] << 24 | (uint32_t)head[17] << 16 | (uint32_t)head[18] << 8 | head[19];
+  *h = (uint32_t)head[20] << 24 | (uint32_t)head[21] << 16 | (uint32_t)head[22] << 8 | head[23];
+  return 1;
+}
+
+/* The pictures of a finer sprite file (!Sprites11) as companions of those already in `dir`: a sprite of the same name at exactly
+ * twice the pixels is kept there as <name>@2x.png (which the desktop chooses by the size drawn); any other is left out. */
+static void companions(const char *file, const char *dir) {
+  char tmp[2300]; snprintf(tmp, sizeof tmp, "%s.2x", dir);
+  if (sprites_to_pngs(file, tmp, PREFIX) <= 0) { rmdir(tmp); return; }
+  DIR *d = opendir(tmp); if (!d) return;
+  struct dirent *e;
+  while ((e = readdir(d))) {
+    size_t n = strlen(e->d_name);
+    if (n < 5 || strcmp(e->d_name + n - 4, ".png")) continue;
+    char from[2500], base[2500], to[2500]; uint32_t bw, bh, w, h;
+    snprintf(from, sizeof from, "%s/%s", tmp, e->d_name); snprintf(base, sizeof base, "%s/%s", dir, e->d_name);
+    snprintf(to, sizeof to, "%s/%.*s@2x.png", dir, (int)(n - 4), e->d_name);
+    if (png_size(base, &bw, &bh) && png_size(from, &w, &h) && w == 2 * bw && h == 2 * bh) rename(from, to); else unlink(from);
+  }
+  closedir(d);
+  rmdir(tmp);
+}
+
 /* IconSprites <name>: the application's own sprite file, the finest it has (!Sprites11, else !Sprites22, else !Sprites), converted into the cache unless it is there already. */
 static void icon_sprites(const char *app, const char *name, FILE *out) {
   /* Only a file of the application's own: <Obey$Dir> is "\1", the application's directory. */
@@ -204,24 +233,33 @@ static void icon_sprites(const char *app, const char *name, FILE *out) {
     memcpy(comp, p, n); comp[n] = 0;
     for (char *c = comp; *c; c++) if (*c == '/') *c = '.';
     if (!dot) {
-      char found[2400], want[300];
-      /* The finest the application has: !Sprites11 (twice the pixels of !Sprites, for 180 dots an inch), else !Sprites22, else !Sprites. */
+      char found[2400], big[2400], want[300];
+      /* The finest the application has is !Sprites11 (twice the pixels of !Sprites22 or !Sprites, for 180 dots an inch): with the
+       * other, its pictures are their companions; alone, it is the application's sprites. */
       snprintf(want, sizeof want, "%s11", comp);
-      if (!find_in(dir, want, found, sizeof found)) {
-        snprintf(want, sizeof want, "%s22", comp);
-        if (!find_in(dir, want, found, sizeof found) && !find_in(dir, comp, found, sizeof found)) return;
+      int have_big = find_in(dir, want, big, sizeof big);
+      snprintf(want, sizeof want, "%s22", comp);
+      if (!find_in(dir, want, found, sizeof found) && !find_in(dir, comp, found, sizeof found)) {
+        if (!have_big) return;
+        snprintf(found, sizeof found, "%s", big);
+        have_big = 0;
       }
-      struct stat st; if (stat(found, &st) || !S_ISREG(st.st_mode)) return;
+      struct stat st, bs = { 0 }; if (stat(found, &st) || !S_ISREG(st.st_mode)) return;
+      if (have_big && (stat(big, &bs) || !S_ISREG(bs.st_mode))) have_big = 0;
       uint32_t h = 2166136261u;
       for (const char *c = found; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;
-      char cache[2200]; snprintf(cache, sizeof cache, ICONS "/%08x-%llx-%llx-" PREFIX, h, (unsigned long long)st.st_size, (unsigned long long)st.st_mtime);
+      char cache[2200]; snprintf(cache, sizeof cache, ICONS "/%08x-%llx-%llx-%llx-" PREFIX, h, (unsigned long long)st.st_size, (unsigned long long)st.st_mtime, (unsigned long long)(have_big ? bs.st_size ^ bs.st_mtime : 0));
       struct stat cs;
       if (into) {
         snprintf(cache, sizeof cache, "%s/%d", into, ++into_n);
         if (sprites_to_pngs(found, cache, PREFIX) <= 0) { rmdir(cache); return; }
+        if (have_big) companions(big, cache);
       } else {
         mkdir(ICONS, 0755);
-        if (stat(cache, &cs) && sprites_to_pngs(found, cache, PREFIX) <= 0) { rmdir(cache); return; }
+        if (stat(cache, &cs)) {
+          if (sprites_to_pngs(found, cache, PREFIX) <= 0) { rmdir(cache); return; }
+          if (have_big) companions(big, cache);
+        }
       }
       fprintf(out, "filer sprites %s\n", cache);
       return;

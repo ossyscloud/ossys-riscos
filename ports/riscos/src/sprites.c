@@ -354,13 +354,17 @@ static Target sprite_target(const Spr *s, int mask) {
  * itself; what it passes on, and everything else, is ours. RISCOS_SPRITEEXTEND=0 keeps them all ours. */
 static int sprext;               /* 0 not yet tried, 1 there, -1 not */
 
-static int sprext_reason(uint32_t op) { return (op >= 35 && op <= 38 && op != 36) || (op >= 50 && op <= 56); }
+static int sprext_ready(void) {
+  if (!sprext) { const char *e = getenv("RISCOS_SPRITEEXTEND"); sprext = (e && *e == '0') || module_ensure("SpriteExtend") ? -1 : 1; }
+  return sprext > 0;
+}
+
+static int sprext_reason(uint32_t op) { return op == 17 || (op >= 35 && op <= 38 && op != 36) || (op >= 50 && op <= 53) || (op >= 55 && op <= 58) || op == 65; }
 
 err_t swi_spriteop(void) {
   uint32_t r0 = cpu.r[0], op = r0 & 255, how = r0 & 0x300;
   if (sprext_reason(op)) {
-    if (!sprext) { const char *e = getenv("RISCOS_SPRITEEXTEND"); sprext = (e && *e == '0') || module_ensure("SpriteExtend") ? -1 : 1; }
-    if (sprext > 0 && call_vector(0x1F)) return (cpu.cpsr & PSR_V) ? cpu.r[0] : 0;
+    if (sprext_ready() && call_vector(0x1F)) return (cpu.cpsr & PSR_V) ? cpu.r[0] : 0;
     cpu.r[0] = r0;
   }
   uint32_t area = how ? cpu.r[1] : system_area();
@@ -552,8 +556,14 @@ err_t swi_spriteop(void) {
       return 0;
     }
     case 62: cpu.r[3] = 1024; return 0;
-    case 31: case 32: case 35: case 45: case 46: case 57:
-      return mkerr(0x1E6, "OS_SpriteOp %u is not supported yet", op);
+    case 31: case 32: case 45: case 46: {                /* a row or a column: RISC OS 5's kernel passes these to SpriteExtend's 57 and 58 */
+      if (!sprext_ready()) return mkerr(0x1E6, "OS_SpriteOp %u needs SpriteExtend", op);
+      cpu.r[0] = (op < 40 ? 57u : 58u) | 512u; cpu.r[1] = area; cpu.r[2] = s; cpu.r[4] = (op == 31 || op == 45) ? 1u : 0xFFFFFFFFu;
+      if (call_vector(0x1F) && (cpu.cpsr & PSR_V)) return cpu.r[0];
+      cpu.r[0] = r0;
+      return 0;
+    }
+    case 35: return mkerr(0x1E6, "OS_SpriteOp %u is not supported yet", op);
     case 51: return 0;
     default: return mkerr(0x1E6, "OS_SpriteOp %u is not supported", op);
   }

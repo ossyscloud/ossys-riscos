@@ -339,6 +339,50 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stdout).toBe("Program renumbered\n         1 &FFB one\nfound\n        -1\n");
   }, 60_000);
 
+  // OS_SpriteOp 17, which the ROM's !Paint calls on every sprite file it loads: RISC OS 5's SpriteExtend answers it
+  // (as ARM code, from the sources), and gives an error, "Unrecognised sprite data", for a bad one: a count that is wrong, a free
+  // pointer past the end, a first sprite not at a word, a sprite that runs on past the used part.
+  it("checks a sprite area, OS_SpriteOp 17: a good one passes, and each kind of bad one is refused", () => {
+    writeFileSync(join(dir, "chk17,fff"), [
+      "DIM a% 4000:!a%=4000:a%!4=0:a%!8=16:a%!12=16",
+      'SYS "OS_SpriteOp",256+15,a%,"one",0,16,16,28',
+      'SYS "OS_SpriteOp",256+15,a%,"two",1,9,5,&181680B5',
+      "n%=a%!12",
+      'DEF FNchk:LOCAL e%:SYS "XOS_SpriteOp",256+17,a% TO e%:=e%>1000',
+      'PRINT "good ";FNchk;" system ";',
+      'SYS "XOS_SpriteOp",17 TO e%:PRINT e%>1000',
+      "a%!4=5:PRINT \"count \";FNchk;:a%!4=2",
+      "a%!12=4004:PRINT \" free \";FNchk;:a%!12=n%",
+      "a%!8=18:PRINT \" first \";FNchk;:a%!8=16",
+      "o%=a%!16:a%!16=n%:PRINT \" next \";FNchk;:a%!16=o%",
+      "PRINT \" again \";FNchk",
+      'a%!4=3:SYS "XOS_SpriteOp",256+17,a% TO e%:PRINT $(e%+4)', "",
+    ].join("\n"));
+    const r = runNative(dir, ["-quit", "chk17"]);
+    expect(r.stderr).toBe("");
+    expect(r.stdout).toMatch(/^Program renumbered\ngood 0 system\s+0\ncount -1 free -1 first -1 next -1 again 0\nUnrecognised sprite data/);
+  }, 60_000);
+
+  // Rows and columns: RISC OS 5's kernel gives 31, 32, 45 and 46 to SpriteExtend's 57 and 58 with a count of one, so ours does.
+  it("inserts and deletes a sprite's rows and columns, OS_SpriteOp 31, 32, 45, 46, 57 and 58", () => {
+    writeFileSync(join(dir, "rows,fff"), [
+      "DIM a% 20000:!a%=20000:a%!4=0:a%!8=16:a%!12=16",
+      'SYS "OS_SpriteOp",256+15,a%,"s",1,16,10,28',
+      'DEF FNsz:SYS "OS_SpriteOp",256+40,a%,"s" TO ,,,w%,h%:=STR$(w%)+"x"+STR$(h%)',
+      'DEF FNpx(x%,y%):SYS "OS_SpriteOp",256+41,a%,"s",x%,y% TO ,,,,,c%:=c%',
+      'SYS "OS_SpriteOp",256+42,a%,"s",3,2,77:SYS "OS_SpriteOp",256+42,a%,"s",3,3,88',
+      'SYS "OS_SpriteOp",256+31,a%,"s",3:PRINT "row+ ";FNsz;" ";FNpx(3,2);" ";FNpx(3,3);" ";FNpx(3,4)',
+      'SYS "OS_SpriteOp",256+32,a%,"s",3:PRINT "row- ";FNsz;" ";FNpx(3,3)',
+      'SYS "OS_SpriteOp",256+45,a%,"s",2:PRINT "col+ ";FNsz;" ";FNpx(3,2);" ";FNpx(4,2)',
+      'SYS "OS_SpriteOp",256+46,a%,"s",0:PRINT "col- ";FNsz;" ";FNpx(3,2)',
+      'SYS "OS_SpriteOp",256+57,a%,"s",1,2:SYS "OS_SpriteOp",256+58,a%,"s",1,-2:PRINT "57, 58 ";FNsz', "",
+    ].join("\n"));
+    const r = runNative(dir, ["-quit", "rows"]);
+    expect(r.stderr).toBe("");
+    // (Rows count from the bottom; a pixel's colour reads back as the mode's own number for it.)
+    expect(r.stdout).toBe("Program renumbered\nrow+ 16x11 13 0 24\nrow- 16x10 24\ncol+ 17x10 0 13\ncol- 16x10 13\n57, 58 14x12\n");
+  }, 60_000);
+
   it("draws a Draw file with DrawFile_Render, and DrawFile_BBox answers", () => {
     writeFileSync(join(dir, "pic,aff"), drawFile());
     writeFileSync(join(dir, "dfpic,fff"), [

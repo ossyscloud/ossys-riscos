@@ -165,6 +165,41 @@ test("RISC OS 5's file-type sprites are there at the start, and a later sprite r
   await expect.poll(() => src(known), { timeout: 20_000 }).not.toBe(was);
 });
 
+// A double-click on a sprite file starts the ROM's !Paint on it (the type ff9 line of the start-up), which checks the area
+// (OS_SpriteOp 17) and shows the file's sprites: three, in the new format's modes (8, 16 and 32 bits to a pixel).
+test("a double-clicked sprite file shows its sprites in the ROM's !Paint", async ({ page }) => {
+  test.setTimeout(180_000);
+  await page.goto("/");
+  await expect(page.locator("body")).toHaveAttribute("data-view", "desktop", { timeout: 30_000 });
+  const windows = page.locator(".window");
+  const before = await windows.count();
+  await page.locator('#iconbar .icon[data-icon-name="Terminal"]').click();
+  const term = windows.nth(before);
+  const text = term.locator(".window-text");
+  await expect(text).toHaveText(/\$ $/, { timeout: 20_000 });
+  const probe = await typeCommand(page, text, "test -f /usr/systems/riscos/system/System/Modules/Index && echo modules-yes || echo modules-no");
+  test.skip(!/odules-yes\s*$/.test(probe), "the RISC OS modules are not in this image");
+  const make = [
+    "import struct,os", "os.makedirs('/home/r6p',exist_ok=True)",
+    "s=lambda n,t,px:struct.pack('<I',44+4*len(px))+n.ljust(12,b'\\0')+struct.pack('<7I',len(px)//8-1,7,0,31,44,44,(t<<27)|(90<<14)|(90<<1)|1)+struct.pack('<%dI'%len(px),*px)",
+    "b=s(b'eight',4,[0x1c1c1c1c]*16)+s(b'sixteen',5,[0x7fff7fff]*32)+s(b'thirtytwo',6,[0xff8800]*64)",
+    "open('/home/r6p/sprites,ff9','wb').write(struct.pack('<3I',3,16,16+len(b))+b)",
+  ].join(";");
+  await typeCommand(page, text, `rm -rf /home/r6p; python -c "${make.replace(/"/g, '\\"').replace(/\$/g, "\\$").replace(/!/g, "\\x21")}" && filer open /home/r6p`);
+  const viewer = page.locator(".window").filter({ has: page.locator(".title", { hasText: /^\/home\/r6p$/ }) });
+  await viewer.getByRole("button", { name: "sprites", exact: true }).dblclick();
+  // (Paint's sprite file window: its three names and their pictures on a light ground, no error box.)
+  const file = page.locator('.window[data-kind="canvas"]').filter({ has: page.locator(".title", { hasText: /sprites$/ }) });
+  await expect(file).toHaveCount(1, { timeout: 90_000 });
+  const lit = () => file.locator("canvas").evaluate((c) => {
+    const d = (c as HTMLCanvasElement).getContext("2d")!.getImageData(0, 0, (c as HTMLCanvasElement).width, (c as HTMLCanvasElement).height).data;
+    let n = 0; for (let i = 0; i < d.length; i += 4) if (d[i]! > 150 && d[i + 1]! > 150) n++;
+    return n;
+  });
+  await expect.poll(lit, { timeout: 60_000 }).toBeGreaterThan(5000);
+  await expect(page.locator(".window .title", { hasText: "Error from Paint" })).toHaveCount(0);
+});
+
 // A Toolbox application, the ROM's !Help (Apache-2.0), in OSSys windows: the Toolbox makes its icon-bar
 // icon and its menu from its Res file, Info opens the ProgInfo object's window, and Quit ends it.
 test("the ROM's !Help, a Toolbox application, in OSSys windows", async ({ page }) => {

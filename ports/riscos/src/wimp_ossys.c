@@ -1178,6 +1178,9 @@ static void take(const ossys_desktop_input_event_t *ie) {
       Box nv = { v.x0, v.y1 - 2 * ev->y, v.x0 + 2 * ev->x, v.y1 };
       remake(i, ev->x, ev->y);
       told(i, nv, rdw(wins[i].def, 16), rdw(wins[i].def, 20));
+      /* The new picture is blank, and a redraw under way when the size came (Paint's sprite file window opens so) went into the
+       * old one: the whole window is asked for again. */
+      wimp_invalidate(i, nv);
       return;
     }
     case OSSYS_DESKTOP_EVENT_KIND_WINDOW_SCROLLED: {

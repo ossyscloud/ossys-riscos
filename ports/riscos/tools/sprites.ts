@@ -9,10 +9,12 @@
 //                                                             stable hard disc image 5.30 (fetched into <cache dir>/dl, as
 //                                                             fetch.ts does, checked by its SHA-256), where it is the
 //                                                             Sovereign theme's: !Boot/Resources/!ThemeDefs/Themes/Sovereign/Sprites11
-//   node sprites.ts select <out dir> <manifest> <png dir>...  file_xxx.png of each type with three hexadecimal digits that
+//   node sprites.ts select <out dir> <manifest> <png dir> <png dir at twice the pixels>
+//                                                             file_xxx.png of each type with three hexadecimal digits that
 //                                                             OSSys does not show by an extension of its own (the manifest's
-//                                                             desktop.types), as riscos_file_xxx.png, of the types the last
-//                                                             directory has: from the first directory that has the type
+//                                                             desktop.types), as riscos_file_xxx.png, and where the second
+//                                                             directory has the same picture at twice the pixels, that as the
+//                                                             sprite's companion, riscos_file_xxx@2x.png
 //
 // Both files are RISC OS Open's Sources/Desktop/Wimp/Resources/UK/Sovereign (Sprites, and DiscSprites/Sprites11) in the IOMD
 // source tree 5.31, in a component whose LICENSE is the Apache License 2.0 (checked against that tree when it is in
@@ -21,7 +23,7 @@
 // Copyright (c) 2026, the OSSys authors. BSD-3-Clause.
 
 import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { cached, HD4_ZIP_SHA256, HD4_ZIP_URL, unzipEntry } from './fetch.ts';
 import { deflateSync, inflateSync } from 'node:zlib';
@@ -108,27 +110,30 @@ function squeeze(png: Buffer): Buffer {
   return Buffer.concat([png.subarray(0, 8), chunk('IHDR', ihdr), ...extra, chunk('IDAT', deflateSync(image, { level: 9 })), chunk('IEND', Buffer.alloc(0))]);
 }
 
-function select(out: string, manifest: string, dirs: string[]): void {
+function select(out: string, manifest: string, base: string, double: string): void {
   const types = Object.keys(JSON.parse(readFileSync(manifest, 'utf8')).desktop.types as Record<string, string>).map((t) => t.toLowerCase());
   mkdirSync(out, { recursive: true });
-  const taken = new Map<string, string>();
-  // (The types of the last directory are the ones wanted; each earlier one gives a larger picture of a type that has one.)
-  const wanted = new Set(readdirSync(dirs.at(-1)!));
-  for (const dir of dirs) {
-    for (const f of readdirSync(dir).sort()) {
-      const m = /^file_([0-9a-f]{3})\.png$/.exec(f);
-      if (!m || types.includes(m[1]!) || taken.has(m[1]!) || !wanted.has(f)) continue;
-      writeFileSync(join(out, `riscos_${f}`), squeeze(readFileSync(join(dir, f))));
-      taken.set(m[1]!, dir);
+  let n = 0, pairs = 0;
+  for (const f of readdirSync(base).sort()) {
+    const m = /^file_([0-9a-f]{3})\.png$/.exec(f);
+    if (!m || types.includes(m[1]!)) continue;
+    const small = readFileSync(join(base, f));
+    writeFileSync(join(out, `riscos_${f}`), squeeze(small));
+    n++;
+    // (The companion: the same picture at twice the pixels, where the other set has it.)
+    const big = existsSync(join(double, f)) ? readFileSync(join(double, f)) : null;
+    if (big && big.readUInt32BE(16) === 2 * small.readUInt32BE(16) && big.readUInt32BE(20) === 2 * small.readUInt32BE(20)) {
+      writeFileSync(join(out, `riscos_${f.replace(/\.png$/, '@2x.png')}`), squeeze(big));
+      pairs++;
     }
   }
-  console.log(`${taken.size} file types, ${dirs.map((d) => `${[...taken.values()].filter((x) => x === d).length} from ${d}`).join(', ')}`);
+  console.log(`${n} file types, ${pairs} with a companion at twice the pixels`);
 }
 
 if (process.argv[1] && process.argv[1].endsWith('sprites.ts')) {
   const [cmd, a, b, ...rest] = process.argv.slice(2);
   if (cmd === 'extract' && a && b) extract(a, b);
   else if (cmd === 'extract11' && a && b) extract11(a, b).catch((e: unknown) => { console.error(e instanceof Error ? e.message : e); process.exit(1); });
-  else if (cmd === 'select' && a && b && rest.length) select(a, b, rest);
-  else { console.error('usage: sprites.ts extract <module> <file> | extract11 <cache dir> <file> | select <out dir> <manifest> <png dir>...'); process.exit(2); }
+  else if (cmd === 'select' && a && b && rest.length === 2) select(a, b, rest[0]!, rest[1]!);
+  else { console.error('usage: sprites.ts extract <module> <file> | extract11 <cache dir> <file> | select <out dir> <manifest> <png dir> <png dir at twice the pixels>'); process.exit(2); }
 }
