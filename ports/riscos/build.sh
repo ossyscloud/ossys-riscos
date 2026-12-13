@@ -15,9 +15,13 @@
 #   OSSYS_RISCOS_ADDON_URL   (in the environment or the base's .env) the add-on's address on the site that serves
 #                            OSSys; unset by default, and riscos then says it is not set. The archive's SHA-256 comes
 #                            from addon.lock beside this file.
-#   OSSYS_RISCOS_MODULES=1   (development only) the fetched modules go into the image as well, as /usr/lib/riscos/Modules
-#                            with their LICENCE, so that riscos needs no add-on; otherwise any staged by an earlier run
-#                            are taken out again.
+#   OSSYS_RISCOS_MODULES=1   the add-on's contents go into the image as well, as /usr/systems/riscos, laid out as the
+#                            add-on unpacks (System/Modules with its Index and the system font, Tools/26bit, LICENCE,
+#                            Licences/, Manifest.json: tools/addon.ts makes them from .cache/riscos), which riscos uses in
+#                            place, so that nothing is fetched or kept in /home: a directory of the group riscos
+#                            (component.json's image-groups), which only that group's members see and the gate gives only
+#                            to them. Staged in .cache/ports/systems/riscos, never in out/, which goes into the image
+#                            whole; without it, anything staged by an earlier run is taken out again.
 source "${OSSYS_ROOT:?the base checkout: pnpm ports sets it}/toolchains/ports/lib.sh"
 here="$(port riscos)"
 work="$repo/.cache/riscos"
@@ -45,14 +49,17 @@ if ! up_to_date riscos "${srcs[@]}" "$here"/src/*.h "$here/addon.lock" "$here/pe
   echo "port: riscos -> $out/usr/bin/riscos"
 fi
 
-# The modules in the image (development only), or none.
-rm -rf "$out/usr/lib/riscos"
+# RISC OS's system files for the image's /usr/systems/riscos, the group riscos's, or none: the add-on, made again
+# from .cache/riscos (the same bytes as the one addon.lock names, from the same inputs) and unpacked there. (Where an
+# earlier recipe put the modules, out/usr/lib/riscos, they are taken out too: nothing of them may be anywhere else.)
+rm -rf "$out/usr/lib/riscos" "$ports/systems/riscos" "$work/addon-image"
 if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
   [ -f "$work/System/Modules/Index" ] || { echo "riscos: OSSYS_RISCOS_MODULES=1, but no modules in $work/System: run node $here/tools/fetch.ts" >&2; exit 1; }
-  mkdir -p "$out/usr/lib/riscos"
-  cp -R "$work/System/Modules" "$out/usr/lib/riscos/Modules"
-  install -m 644 "$work/System/LICENCE" "$out/usr/lib/riscos/LICENCE"
-  echo "port: riscos: the modules -> $out/usr/lib/riscos"
+  node "$here/tools/addon.ts" --no-lock --cache="$work" --out="$work/addon-image" >/dev/null
+  mkdir -p "$ports/systems/riscos"
+  tar -xf "$work"/addon-image/riscos-addon-*.tar -C "$ports/systems/riscos" --no-same-owner
+  rm -rf "$work/addon-image"
+  echo "port: riscos: RISC OS's system files -> $ports/systems/riscos (the image's /usr/systems/riscos, the group riscos's)"
 fi
 
 if [ "${1:-}" = --native ]; then

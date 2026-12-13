@@ -26,7 +26,7 @@ if (!a || !b || !progs.length) {
 }
 const modules = new URL('.cache/riscos/System/Modules/', root);
 const files: Record<string, URL> = { 'usr/bin/riscos-a': pathToFileURL(resolve(a)), 'usr/bin/riscos-b': pathToFileURL(resolve(b)) };
-for (const name of readdirSync(modules)) files[`usr/lib/riscos/Modules/${name}`] = new URL(name, modules);
+for (const name of readdirSync(modules)) files[`usr/systems/riscos/System/Modules/${name}`] = new URL(name, modules);
 for (const p of progs) files[`home/${basename(p).replace(/(\.bas|,fff)$/, '')},fff`] = pathToFileURL(resolve(p));
 const s = await bootStack(files);
 await s.run('set RISCOS_SCREEN_NOWAIT 1', 30_000);

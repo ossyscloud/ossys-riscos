@@ -565,7 +565,7 @@ describe.skipIf(!ready)("riscos on the whole stack", () => {
     // the table starts is /bin/sh saying so. bash and sh, if the ports are built.)
     const files: Record<string, URL> = { "usr/bin/riscos": program, "usr/lib/personalities/riscos.json": new URL("../ports/riscos/personality.json", import.meta.url) };
     if (haveBash) Object.assign(files, { "bin/bash": bash, "bin/sh": new URL("sh", bash) });
-    for (const name of readdirSync(modules)) files[`usr/lib/riscos/Modules/${name}`] = new URL(name, modules);
+    for (const name of readdirSync(modules)) files[`usr/systems/riscos/System/Modules/${name}`] = new URL(name, modules);
     if (haveTools) for (const name of ["md5,ff8", "cjpeg,ff8", "djpeg,ff8"]) files[`home/${name}`] = new URL(name, tools);
     s = await bootStack(files);
     // A program's screen otherwise stays up when it ends, until a key or its window's closing.
@@ -642,15 +642,25 @@ describe.skipIf(!ready)("riscos on the whole stack", () => {
       'f%=OPENIN("$.mine"):PRINT "home ";(f%<>0):CLOSE#f%',
       // (Its manifest is there, outside the reach; its modules are there to read, not to write.)
       'f%=OPENIN("Unix:/usr/lib/personalities/riscos.json"):PRINT "elsewhere ";f%',
-      'f%=OPENIN("Unix:/usr/lib/riscos/Modules/Index"):PRINT "modules ";(f%<>0):CLOSE#f%',
+      'f%=OPENIN("Unix:/usr/systems/riscos/System/Modules/Index"):PRINT "modules ";(f%<>0):CLOSE#f%',
       'ON ERROR PRINT "refused: ";REPORT$:END',
-      'f%=OPENOUT("Unix:/usr/lib/riscos/Modules/new"):PRINT "wrote ";f%',
+      'f%=OPENOUT("Unix:/usr/systems/riscos/System/Modules/new"):PRINT "wrote ";f%',
       "",
     ].join("\n"));
     const out = await s.run("/usr/bin/riscos -quit reach", 60_000);
     expect(out).toMatch(/home -1\nelsewhere 0\nmodules -1\nrefused: /);
     expect(out).not.toContain("wrote");
   }, 90_000);
+
+  it("does without /usr/systems/riscos it cannot read, as without modules: its own *commands, and says why", async () => {
+    // (To one outside the group riscos the directory is not there at all; one it cannot read is the same to riscos.)
+    expect(await s.root.setModeAtAsync("usr/systems/riscos", 0)).toMatchObject({ ok: true });
+    try {
+      expect(await s.run("/usr/bin/riscos Echo still here", 30_000)).toMatch(/(?:system files .* are not available to this user|modules and fonts are not installed)[^]*still here\n$/);
+    } finally {
+      await s.root.setModeAtAsync("usr/systems/riscos", 0o755);
+    }
+  }, 60_000);
 
   it("reports a RISC OS error and its return code", async () => {
     expect(await s.run("/usr/bin/riscos Error 123 Something went wrong", 30_000)).toBe("Something went wrong\nReturn code 1\n");

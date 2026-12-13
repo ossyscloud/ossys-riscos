@@ -1,5 +1,6 @@
-/* The RISC OS add-on: RISC OS 5's modules and fonts (with the 26-bit test programs and the licences), served from
- * OSSys's own site and fetched by the program at its first start, never part of a release.
+/* The RISC OS add-on: RISC OS 5's modules and fonts (with the 26-bit test programs and the licences), for a build
+ * that names a site serving it, fetched by the program at its first start. (OSSys's own image carries the same files
+ * in /usr/systems/riscos, for the group riscos, and its build names no address.)
  * The address and the archive's SHA-256 are compiled in by build.sh (RISCOS_ADDON_URL, RISCOS_ADDON_SHA256, from
  * OSSYS_RISCOS_ADDON_URL and addon.lock beside it); RISCOS_ADDON_URL in the environment names another address
  * (the hash stays the compiled one). The system's own HTTP fetches it (curl, else wget, as a child); the hash is
@@ -204,13 +205,14 @@ const char *addon_fetch(void) {
   const char *url = getenv("RISCOS_ADDON_URL");
   if (!url || !*url) url = RISCOS_ADDON_URL;
   const char *want = RISCOS_ADDON_SHA256;
-  fprintf(stderr, "riscos: RISC OS 5's modules and fonts are not installed. They are an add-on (about 4 MB, RISC OS Open's,\n"
-                  "riscos: under the Apache License 2.0 with BSD notices), fetched once into %s.\n", dest);
   if (!*url) {
-    fprintf(stderr, "riscos: this riscos names no address for it: build it with OSSYS_RISCOS_ADDON_URL set, or set\n"
-                    "riscos: RISCOS_ADDON_URL to the add-on's address. Until then only the kernel's own *commands work.\n");
+    /* (Where OSSys keeps them in the image, the group riscos's members have them; nothing is fetched.) */
+    fprintf(stderr, "riscos: RISC OS's system files (RISC OS 5's modules and fonts) are not available to this user: they are\n"
+                    "riscos: in %s for the members of the group riscos. Only riscos's own *commands work.\n", RISCOS_SYSTEM_DIR);
     return 0;
   }
+  fprintf(stderr, "riscos: RISC OS 5's modules and fonts are not installed. They are an add-on (about 4 MB, RISC OS Open's,\n"
+                  "riscos: under the Apache License 2.0 with BSD notices), fetched once into %s.\n", dest);
   if (strlen(want) != 64) { fprintf(stderr, "riscos: this riscos was built without the add-on's hash (addon.lock): not fetched\n"); return 0; }
   fprintf(stderr, "riscos: fetching %s\n", url);
   char parent[2048]; snprintf(parent, sizeof parent, "%s", dest);

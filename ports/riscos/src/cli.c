@@ -51,7 +51,7 @@ err_t cli_run_file(const char *name, const char *tail) {
   int is_res = 0;
   if (e && !fs_type(name, &type, &is_res) && is_res) { e = 0; snprintf(host, sizeof host, "%s", name); }
   if (e) {
-    if (!modules_dir[0]) return mkerr(0xFE, "File '%s' not found (and RISC OS 5's modules are not installed: the add-on unpacks into %s)", name, addon_dir());
+    if (!modules_dir[0]) return mkerr(0xFE, "File '%s' not found (and RISC OS's system files are not available: %s, for the group riscos)", name, RISCOS_SYSTEM_DIR);
     return mkerr(0xFE, "File '%s' not found", name);
   }
   if (type == 0x1000) {

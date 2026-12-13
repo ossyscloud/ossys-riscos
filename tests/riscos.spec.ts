@@ -62,7 +62,7 @@ test("a BASIC program's screen is a window on the desktop", async ({ page }) => 
   const term = windows.nth(before);
   const text = term.locator(".window-text");
   await expect(text).toHaveText(/\$ $/, { timeout: 20_000 });
-  const probe = await typeCommand(page, text, "test -f /usr/lib/riscos/Modules/Index && echo modules-yes || echo modules-no");
+  const probe = await typeCommand(page, text, "test -f /usr/systems/riscos/System/Modules/Index && echo modules-yes || echo modules-no");
   test.skip(!/odules-yes\s*$/.test(probe), "the RISC OS modules are not in this image");
   // (A BASIC program, gfx,ffb, run from a viewer by its RISC OS type: the Filer has riscos run it.)
   await typeCommand(page, text, "mkdir -p /home/r4b && printf 'MODE 28\\nGCOL 128+3:CLG\\nGCOL 15:CIRCLE FILL 640,480,200\\n' > /home/r4b/gfx,ffb && filer open /home/r4b");
@@ -99,7 +99,7 @@ test("a RISC OS application in a viewer: its own sprites, its file type, and its
   const term = windows.nth(before);
   const text = term.locator(".window-text");
   await expect(text).toHaveText(/\$ $/, { timeout: 20_000 });
-  const probe = await typeCommand(page, text, "test -f /usr/lib/riscos/Modules/Index && echo modules-yes || echo modules-no");
+  const probe = await typeCommand(page, text, "test -f /usr/systems/riscos/System/Modules/Index && echo modules-yes || echo modules-no");
   test.skip(!/odules-yes\s*$/.test(probe), "the RISC OS modules are not in this image");
   const make = [
     "import struct,os", "a='/home/r4c/!Help/'", "os.makedirs(a,exist_ok=True)",
@@ -149,7 +149,7 @@ test("the ROM's !Help, a Toolbox application, in OSSys windows", async ({ page }
   const term = windows.nth(before);
   const text = term.locator(".window-text");
   await expect(text).toHaveText(/\$ $/, { timeout: 20_000 });
-  const probe = await typeCommand(page, text, "test -f /usr/lib/riscos/Modules/Index && echo modules-yes || echo modules-no");
+  const probe = await typeCommand(page, text, "test -f /usr/systems/riscos/System/Modules/Index && echo modules-yes || echo modules-no");
   test.skip(!/odules-yes\s*$/.test(probe), "the RISC OS modules are not in this image");
   await typeCommand(page, text, "RISCOS_WIMP_LOG=/tmp/r4c-help.log riscos Run 'Resources:$.Apps.!Help' </dev/null &");
   const icon = page.locator('#iconbar .icon[data-icon-name="Help"]').last();
@@ -187,7 +187,7 @@ test("the ROM's !Edit in OSSys windows: the icon bar, typing, the menu, saving, 
   const term = windows.nth(before);
   const text = term.locator(".window-text");
   await expect(text).toHaveText(/\$ $/, { timeout: 20_000 });
-  const probe = await typeCommand(page, text, "test -f /usr/lib/riscos/Modules/Index && echo modules-yes || echo modules-no");
+  const probe = await typeCommand(page, text, "test -f /usr/systems/riscos/System/Modules/Index && echo modules-yes || echo modules-no");
   test.skip(!/odules-yes\s*$/.test(probe), "the RISC OS modules are not in this image");
   await typeCommand(page, text, "rm -f /home/r3b-* /tmp/r4b-edit.log; RISCOS_WIMP_LOG=/tmp/r4b-edit.log riscos Run 'Resources:$.Apps.!Edit' </dev/null &");
   const icon = page.locator('#iconbar .icon[data-icon-name="Edit"]');
@@ -299,7 +299,7 @@ test("the ROM's !Paint in OSSys windows: a sprite of a typed size, and a pencil 
   const term = windows.nth(before);
   const text = term.locator(".window-text");
   await expect(text).toHaveText(/\$ $/, { timeout: 20_000 });
-  const probe = await typeCommand(page, text, "test -f /usr/lib/riscos/Modules/Index && echo modules-yes || echo modules-no");
+  const probe = await typeCommand(page, text, "test -f /usr/systems/riscos/System/Modules/Index && echo modules-yes || echo modules-no");
   test.skip(!/odules-yes\s*$/.test(probe), "the RISC OS modules are not in this image");
   await typeCommand(page, text, "printf 'Echo <22><28>\\nRun Resources:$.Apps.!Paint\\n' >/tmp/p,feb; RISCOS_WIMP_LOG=/tmp/r4c-paint.log riscos -run /tmp/p,feb </dev/null &");
   const icon = page.locator('#iconbar .icon[data-icon-name="Paint"]');
@@ -377,7 +377,7 @@ test("two RISC OS tasks in OSSys windows: a save dragged from one Edit to the ot
   const term = windows.nth(before);
   const text = term.locator(".window-text");
   await expect(text).toHaveText(/\$ $/, { timeout: 20_000 });
-  const probe = await typeCommand(page, text, "test -f /usr/lib/riscos/Modules/Index && echo modules-yes || echo modules-no");
+  const probe = await typeCommand(page, text, "test -f /usr/systems/riscos/System/Modules/Index && echo modules-yes || echo modules-no");
   test.skip(!/odules-yes\s*$/.test(probe), "the RISC OS modules are not in this image");
   const icons = page.locator('#iconbar .icon[data-icon-name="Edit"]');
   await typeCommand(page, text, "rm -f /home/r4a-*; RISCOS_WIMP_LOG=/tmp/r4a-one.log riscos Run 'Resources:$.Apps.!Edit' </dev/null &");
@@ -442,7 +442,7 @@ test("a save from the ROM's !Edit into OSSys's Edit and back, through a pipe wit
   const term = windows.nth(before);
   const text = term.locator(".window-text");
   await expect(text).toHaveText(/\$ $/, { timeout: 20_000 });
-  const probe = await typeCommand(page, text, "test -f /usr/lib/riscos/Modules/Index && echo modules-yes || echo modules-no");
+  const probe = await typeCommand(page, text, "test -f /usr/systems/riscos/System/Modules/Index && echo modules-yes || echo modules-no");
   test.skip(!/odules-yes\s*$/.test(probe), "the RISC OS modules are not in this image");
   await typeCommand(page, text, "rm -f /tmp/Scrap /tmp/Untitled.txt /tmp/r4d-edit.log; RISCOS_WIMP_LOG=/tmp/r4d-edit.log riscos Run 'Resources:$.Apps.!Edit' </dev/null &");
   const icon = page.locator('#iconbar .icon[data-icon-name="Edit"]');

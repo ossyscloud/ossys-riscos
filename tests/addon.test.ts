@@ -70,7 +70,7 @@ describe.skipIf(!ready)("the RISC OS add-on", () => {
     expect(second.stdout).toMatch(/ 42\n$/);
   }, 120_000);
 
-  it("refuses an archive that is not the one it was built for, and says so when no address is set", async () => {
+  it("refuses an archive that is not the one it was built for, and with no address fetches nothing and says why", async () => {
     const root = mkdtempSync(join(dir, "bad-"));
     writeFileSync(join(root, "p,fff"), "PRINT 6*7\n");
     const env = { RISCOS_ADDON_DIR: join(root, "addon"), RISCOS_ADDON_URL: `${base}/bad.tar` };
@@ -80,6 +80,8 @@ describe.skipIf(!ready)("the RISC OS add-on", () => {
     expect(existsSync(env.RISCOS_ADDON_DIR)).toBe(false);
     expect(readdirSync(root)).toEqual(["p,fff"]); // nothing left behind
     const none = await run(exe, root, { RISCOS_ADDON_DIR: join(root, "addon") });
-    expect(none.stderr).toContain("this riscos names no address for it");
+    // (With no address, nothing is fetched: the system files are for the group riscos, in the image.)
+    expect(none.stderr).toContain("RISC OS's system files (RISC OS 5's modules and fonts) are not available to this user");
+    expect(none.stderr).not.toContain("fetching");
   }, 60_000);
 });

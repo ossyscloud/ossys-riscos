@@ -71,15 +71,28 @@ components' licences ask to keep. `riscos` fetches it at its first start,
 checks it against the hash compiled in from `addon.lock`, and unpacks it into
 the user's /home. Where it is fetched from is a build-time setting:
 
-- `OSSYS_RISCOS_ADDON_URL`: the add-on's address on the site that serves
-  OSSys, in the environment or the base's `.env`. Unset by default: `riscos`
-  then says so, and only its own *commands work. `RISCOS_ADDON_URL` in a
+- `OSSYS_RISCOS_ADDON_URL`: the add-on's address on a site that serves it
+  (one without `/usr/systems/riscos`), in the environment or the base's
+  `.env`. Unset by default, as for OSSys's own site: `riscos` then fetches
+  nothing. `RISCOS_ADDON_URL` in a
   program's environment names another address (the hash stays the compiled
   one).
-- `OSSYS_RISCOS_MODULES=1` (development only): the recipe also puts the
-  fetched modules into the image, as /usr/lib/riscos/Modules with their
-  LICENCE, so that no add-on is needed. Without it, any an earlier run put
-  there are taken out again.
+- `OSSYS_RISCOS_MODULES=1`: the recipe also puts the add-on's contents into
+  the image, as `/usr/systems/riscos` (laid out as the add-on unpacks:
+  `System/Modules`, `Tools/26bit`, `LICENCE`, `Licences/`, `Manifest.json`),
+  a directory of the group `riscos` (`image-groups` in `component.json`): only
+  that group's members see it, and a gate gives its files only to them.
+  `riscos` uses it in place, read-only, and fetches nothing. The files are
+  staged in the base's `.cache/ports/systems/riscos`, outside what goes into
+  the image whole; without the variable they are taken out again. An image
+  with them may be released only with them inside that directory and the
+  access map given to the gate.
+
+`riscos` looks for the modules in `-modules`, `RISCOS_MODULES`,
+`/usr/systems/riscos/System/Modules`, then an add-on already unpacked in
+`/home/!Boot/Resources/emulators/RISCOS`; with none, it fetches the add-on
+only if built with an address, and otherwise says that RISC OS's system files
+are not available to this user (membership of the group `riscos` gives them).
 
 ## Tests
 
@@ -94,7 +107,8 @@ they are run from a base checkout, against the image as built there:
 
 What needs the fetched modules or the built program is skipped without them;
 the spec needs `riscos` in the image, and most of it an image built with
-`OSSYS_RISCOS_MODULES=1`.
+`OSSYS_RISCOS_MODULES=1` (the dev server's user is in every group the image
+declares, so it sees `/usr/systems/riscos`).
 
 The base's `pnpm check` runs them when this component's files have changed,
 and `pnpm check:full` always, in both browsers. The base's own tests do not

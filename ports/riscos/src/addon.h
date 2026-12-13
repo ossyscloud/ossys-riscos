@@ -6,10 +6,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* RISC OS's system files in the image: the add-on's contents, laid out as it unpacks, in a directory of the group
+ * riscos (absent to anyone outside it), used in place and never written. */
+#define RISCOS_SYSTEM_DIR "/usr/systems/riscos"
 /* Where the add-on is unpacked: RISCOS_ADDON_DIR, else /home/!Boot/Resources/emulators/RISCOS. */
 const char *addon_dir(void);
-/* Fetches the add-on when its modules are absent and an address is known, checks its hash and unpacks it. Says
- * what it needs and where from on standard error. Returns its modules' directory (a static buffer), or null. */
+/* Fetches the add-on when its modules are absent and an address is known (a build for a site that serves it), checks
+ * its hash and unpacks it. With no address, fetches nothing and says that RISC OS's system files are not available
+ * to this user. Says what it does on standard error. Returns its modules' directory (a static buffer), or null. */
 const char *addon_fetch(void);
 
 /* Exposed for the tests' sake. */

@@ -91,13 +91,15 @@ int main(int argc, char **argv) {
   }
   /* -quit belongs to BASIC: "riscos -quit prog" means "BASIC -quit prog". */
   int quit = !run_file && i > 1 && !strcmp(argv[i - 1], "-quit");
-  /* The modules: -modules, else RISCOS_MODULES, else the add-on (fetched at the first start into
-   * /home/!Boot/Resources/emulators/RISCOS), else a development image's copy; none of them, the add-on is fetched. */
+  /* The modules: -modules, else RISCOS_MODULES, else the image's /usr/systems/riscos, the group riscos's, used in
+   * place (absent to one outside the group, or not readable: as if the image had none), else an add-on already
+   * unpacked into /home/!Boot/Resources/emulators/RISCOS (left alone when the image's is there); none of them, the
+   * add-on is fetched where this riscos names an address for it. */
   if (!mods) {
     static char addon[2100];
     snprintf(addon, sizeof addon, "%s/System/Modules", addon_dir());
-    const char *dirs[] = { addon, "/usr/lib/riscos/Modules", 0 };
-    for (int k = 0; dirs[k]; k++) if (is_dir(dirs[k])) { mods = dirs[k]; break; }
+    const char *dirs[] = { RISCOS_SYSTEM_DIR "/System/Modules", addon, 0 };
+    for (int k = 0; dirs[k]; k++) if (is_dir(dirs[k]) && !access(dirs[k], R_OK | X_OK)) { mods = dirs[k]; break; }
     if (!mods) mods = addon_fetch();
   }
   if (!root) root = is_dir("/home") ? "/home" : "/";
