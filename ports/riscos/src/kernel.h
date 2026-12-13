@@ -6,29 +6,47 @@
 #include "arm.h"
 #include <stdio.h>
 
-/* The memory map. Everything a task needs lies below 64 MiB, so 26-bit code reaches it. */
+/* The memory map, RISC OS 5's: application space from &8000 (its soft limit &20000000, as OS_DynamicArea 26 and
+ * OS_ReadDynamicArea give it; this kernel holds a slot to APP_MAX), the RMA at &20000000, the system heap at
+ * &30000000, dynamic areas from &40000000, the ROM's modules at &FC000000. So the space between the application
+ * slot and 64 MiB is free, as a module that keeps a 26-bit world there expects. The kernel's own page of
+ * trampolines is in zero page, where RISC OS keeps its workspace on this machine, so that 26-bit code reaches it. */
 #define APP_BASE      0x00008000u
 #define APP_END       0x01000000u   /* the default application space: 16 MiB less 32 KiB */
 #define APP_MAX       0x01C00000u
-#define RMA_BASE      0x02000000u
+#define APP_LIMIT     0x20000000u   /* AplWorkMaxSize: the hard limit of application space */
+#define RMA_BASE      0x20000000u
 #define RMA_SIZE      0x00C00000u
-#define SYSHEAP_BASE  0x02C00000u
+#define SYSHEAP_BASE  0x30000000u
 #define SYSHEAP_SIZE  0x00100000u
-#define KBUF_BASE     0x02D00000u   /* the kernel's buffers in guest memory */
+#define KBUF_BASE     0x30100000u   /* the kernel's buffers in guest memory */
 #define KWORDS        (KBUF_BASE + 0x8000)  /* kernel words OS_ReadSysInfo 6 hands out */
-#define STACK_BASE    0x02E00000u
-#define SVC_STACK_TOP 0x02EFFF00u   /* inside the megabyte its base is in: C code finds its stack limit as sp AND NOT &FFFFF */
-#define UND_STACK_TOP 0x02F40000u
-#define ABT_STACK_TOP 0x02F80000u
-#define IRQ_STACK_TOP 0x02FC0000u
-#define DA_BASE       0x04000000u   /* dynamic areas, from here up */
-#define KPAGE         0x03F00000u   /* the kernel's trampolines (stop traps and default handlers) */
+/* The privileged modes' stacks, where RISC OS 5 has them: each at the start of a megabyte of its own (C code finds
+ * its stack limit as sp AND NOT &FFFFF), above 2 GiB. */
+#define IRQ_STACK_BASE 0xFA100000u
+#define IRQ_STACK_TOP  0xFA102000u
+#define SVC_STACK_BASE 0xFA200000u
+#define SVC_STACK_TOP  0xFA208000u
+#define ABT_STACK_BASE 0xFA300000u
+#define ABT_STACK_TOP  0xFA302000u
+#define UND_STACK_BASE 0xFA400000u
+#define UND_STACK_TOP  0xFA402000u
+#define DA_BASE       0x40000000u   /* dynamic areas, from here up */
+#define KPAGE         0x00007000u   /* the kernel's trampolines (stop traps, default handlers, the HAL): 4 KiB */
 
 /* Addresses in the trampoline page: each holds SWI (OS_Private + n). */
 #define TRAP_SWI_BASE 0xDFF00u      /* our private SWI numbers (X bit clear): never a real one */
 enum { TRAP_RETURN, TRAP_ERROR, TRAP_EXIT, TRAP_ESCAPE, TRAP_EVENT, TRAP_UPCALL, TRAP_UNDEF, TRAP_PABORT,
-       TRAP_DABORT, TRAP_ADDREX, TRAP_CALLBACK, TRAP_UNUSEDSWI, TRAP_BREAK, TRAP_VENEER_RET, TRAP_HLINE, TRAP_VEC_PASS, TRAP_VEC_CLAIM, TRAP_COUNT };
+       TRAP_DABORT, TRAP_ADDREX, TRAP_CALLBACK, TRAP_UNUSEDSWI, TRAP_BREAK, TRAP_VENEER_RET, TRAP_HLINE, TRAP_VEC_PASS, TRAP_VEC_CLAIM,
+       /* the processor vectors' own routines (the kernel's handling of each exception), by vector number */
+       TRAP_PV_BRANCH0, TRAP_PV_UNDEF, TRAP_PV_SWI, TRAP_PV_PABORT, TRAP_PV_DABORT, TRAP_PV_ADDREX, TRAP_PV_IRQ, TRAP_COUNT };
+#define PROCVECS 7
 #define TRAP_ADDR(n) (KPAGE + 4u * (n))
+/* The HAL's routines (hal.c): two instructions each in the trampoline page, the first a SWI of ours. */
+#define HAL_SWI_BASE 0xDFFC0u
+#define HAL_ADDR(n) (KPAGE + 0x800u + 8u * (n))
+void hal_init(void);
+void hal_call(uint32_t n);
 
 
 /* Error blocks: a word of number and a message. Native code makes them in a ring of buffers in guest memory. */
@@ -43,6 +61,7 @@ void shim26_call(uint32_t num);
 void shim26_return(void);
 err_t shim26_lib_init(void);
 void shim26_reset(void);
+int own26(void);                    /* the personality runs 26-bit programs itself (RISCOS$26Bit not Off) */
 
 /* The environment handlers of OS_ChangeEnvironment. */
 enum { ENV_MEMLIMIT, ENV_UNDEF, ENV_PABORT, ENV_DABORT, ENV_ADDREX, ENV_OTHER, ENV_ERROR, ENV_CALLBACK, ENV_BREAK,
@@ -82,6 +101,7 @@ err_t swi_files(uint32_t n);                                       /* files.c */
 err_t swi_vdu(uint32_t n);                                         /* vdu.c */
 err_t swi_modules(uint32_t n);                                     /* modules.c */
 err_t swi_heap(void);                                              /* heap.c */
+err_t swi_hardware(void);                                          /* hal.c */
 void obey_abandon(int base);                     /* cli.c: Obey files in progress */
 int obey_pending(void);
 err_t obey_continue(void);
@@ -117,6 +137,7 @@ int module_find_command(const char *name, err_t *e, const char *tail);   /* runs
 err_t module_swi(uint32_t number, int *found);
 uint32_t module_swi_number(const char *name);                    /* ~0u when none */
 const char *module_swi_name(uint32_t number, char *buf, int size);
+int vector_has_claimants(uint32_t vec);
 int call_vector(uint32_t vec);                                   /* through its claimants, with cpu.r[]: 1 if one claimed it */
 void service_call(uint32_t service);                              /* to every module, with cpu.r[] */
 err_t module_ensure(const char *title);

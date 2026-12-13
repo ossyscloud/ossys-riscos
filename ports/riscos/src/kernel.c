@@ -20,6 +20,14 @@ uint32_t app_end = APP_END;
 char env_cmdline[1024];
 int verbose;
 int task_is26;                       /* the task runs in the 26-bit modes */
+
+/* Whether the personality runs 26-bit programs itself: so by default. With the system variable RISCOS$26Bit set to
+ * Off it does as RISC OS 5 does (a program runs in the 32-bit modes, and the C library refuses an APCS-R one), which
+ * leaves 26-bit programs to an emulator the user has loaded. */
+int own26(void) {
+  const char *v = vars_get("RISCOS$26Bit", 0);
+  return !(v && !strcasecmp(v, "Off"));
+}
 int oneshot;                         /* started with a command: exit when it ends */
 static uint8_t start_time[5];
 static uint8_t osbyte_vars[256];
@@ -164,6 +172,67 @@ static void run_callbacks(void) {
   }
 }
 
+/* ------------------------------------------------------------------------------------------------ processor vectors */
+
+/* The processor vectors (OS_ClaimProcessorVector): 0 branch through zero, 1 undefined instruction, 2 SWI, 3 prefetch
+ * abort, 4 data abort, 5 address exception, 6 IRQ. Each holds the routine the exception enters; the kernel's own
+ * are trampolines into the C below. While a vector holds the kernel's routine its exception is handled in C as it
+ * always was; once a module claims it, the exception is taken as the processor takes it (procvec_enter), into the
+ * claimant, which may pass it on to the routine it replaced. */
+static uint32_t procvec[PROCVECS];
+
+static uint32_t procvec_default(int v) { return TRAP_ADDR(TRAP_PV_BRANCH0 + v); }
+static void procvec_reset(void) { for (int v = 0; v < PROCVECS; v++) procvec[v] = procvec_default(v); }
+static int procvec_claimed(int v) { return procvec[v] != procvec_default(v); }
+
+/* Takes an exception as the processor does in its 32-bit configuration (also from a 26-bit mode): the exception's
+ * mode, its R14 the return address, its SPSR the CPSR of the interrupted code, IRQs disabled, and the PC the
+ * vector's routine. */
+static void procvec_enter(int v, uint32_t mode, uint32_t lr) {
+  uint32_t old = cpu.cpsr;
+  arm_set_mode(&cpu, mode);
+  cpu.spsr = old;
+  cpu.r[14] = lr;
+  cpu.cpsr |= PSR_I;
+  cpu.r[15] = procvec[v];
+}
+
+/* OS_ClaimProcessorVector: R0 the vector, bit 8 set to claim (R1 the routine; R1 out the one replaced) or clear to
+ * release (R2 the routine that must be there now, R1 the one to put back). */
+static err_t os_claim_processor_vector(void) {
+  uint32_t v = cpu.r[0] & 0xFF;
+  if (v >= PROCVECS) return mkerr(0x1E7, "Bad vector number");
+  if (cpu.r[0] & 0x100) { uint32_t old = procvec[v]; procvec[v] = cpu.r[1]; cpu.r[1] = old; return 0; }
+  if (procvec[v] != cpu.r[2]) return mkerr(0x1A1, "Bad vector release");
+  procvec[v] = cpu.r[1];
+  return 0;
+}
+
+static void exception_default(Arm *s, int kind, uint32_t pc, uint32_t addr);
+static void swi_dispatch(Arm *s, uint32_t n);
+
+/* The kernel's routine on a vector, reached when a claimant passes the exception on: the state is as the exception
+ * left it (the exception's mode, R14, SPSR), and the kernel handles it as it would have unclaimed. */
+static void procvec_default_routine(int v) {
+  uint32_t lr = cpu.r[14], spsr = cpu.spsr;
+  uint32_t r14 = arm_is26(&cpu) ? lr & PC26_MASK : lr;
+  /* Back in the interrupted mode, as the kernel's handlers see a caller. */
+  uint32_t flags = spsr & 0xF00000FFu;
+  arm_set_mode(&cpu, spsr & 0x1F);
+  cpu.cpsr = (cpu.cpsr & ~0xF00000FFu) | flags;
+  switch (v) {
+    case 2: {                                      /* SWI: the number from the instruction before the return address */
+      cpu.r[15] = r14;
+      swi_dispatch(&cpu, mem_rd32(r14 - 4) & 0x00FFFFFFu);
+      return;
+    }
+    case 4: exception_default(&cpu, 0, r14 - 8, cpu.cp15[6]); return;
+    case 3: exception_default(&cpu, 1, r14 - 4, r14 - 4); return;
+    case 1: exception_default(&cpu, 2, r14 - 4, r14 - 4); return;
+    default: exception_default(&cpu, 3, r14 - 4, r14 - 4); return;
+  }
+}
+
 /* ------------------------------------------------------------------------------------------------ the SWI entry */
 
 static int vec_claimed;
@@ -175,6 +244,9 @@ static void trap(uint32_t n) {
     case TRAP_HLINE: screen_entry(); return;
     case TRAP_VEC_PASS: vec_claimed = 0; cpu.stop = 1; return;
     case TRAP_VEC_CLAIM: vec_claimed = 1; cpu.stop = 1; return;
+    case TRAP_PV_BRANCH0: case TRAP_PV_UNDEF: case TRAP_PV_SWI: case TRAP_PV_PABORT: case TRAP_PV_DABORT:
+    case TRAP_PV_ADDREX: case TRAP_PV_IRQ:
+      procvec_default_routine((int)(n - TRAP_PV_BRANCH0)); return;
     case TRAP_ESCAPE: case TRAP_EVENT: case TRAP_UPCALL: case TRAP_CALLBACK:
       cpu.r[15] = cpu.r[14] & (arm_is26(&cpu) ? PC26_MASK : ~3u); return;
     case TRAP_ERROR: {
@@ -205,10 +277,19 @@ static void trap(uint32_t n) {
 void kernel_swi(Arm *s, uint32_t n) {
   uint32_t num = n & ~0x20000u;
   if (num >= TRAP_SWI_BASE && num < TRAP_SWI_BASE + TRAP_COUNT) { trap(num - TRAP_SWI_BASE); return; }
+  if (num - HAL_SWI_BASE < 32u) { hal_call(num - HAL_SWI_BASE); return; }
   if (shim26_is_veneer(num)) { shim26_call(num); return; }
+  /* A claimed SWI vector: the SWI is taken as an exception, into the claimant. */
+  if (procvec_claimed(2)) { procvec_enter(2, MODE_SVC, s->r[15]); return; }
+  swi_dispatch(s, n);
+}
+
+/* A SWI handled by the kernel, from the caller's state (registers in s->r, r[15] the return address). */
+static void swi_dispatch(Arm *s, uint32_t n) {
   uint32_t ret = s->r[15];
   uint32_t mode = s->cpsr & 0x1F;
-  if (verbose > 1) { char b[64]; fprintf(stderr, "[swi] %s r0=%08X r1=%08X r2=%08X r3=%08X @%08X\n", swi_name(n, b, sizeof b), s->r[0], s->r[1], s->r[2], s->r[3], ret - 4); }
+  if (verbose > 1) { char b[64]; fprintf(stderr, "[swi] %s r0=%08X r1=%08X r2=%08X r3=%08X @%08X\n", swi_name(n, b, sizeof b), s->r[0], s->r[1], s->r[2], s->r[3], ret - 4);
+    if (verbose > 2) fprintf(stderr, "      &%X r4=%08X r5=%08X r6=%08X r7=%08X r8=%08X r9=%08X r10=%08X r11=%08X r12=%08X r13=%08X r14=%08X psr=%08X\n", n, s->r[4], s->r[5], s->r[6], s->r[7], s->r[8], s->r[9], s->r[10], s->r[11], s->r[12], s->r[13], s->r[14], s->cpsr); }
   err_t e = swi_call(n);
   if (e) {
     s->r[0] = e; s->cpsr |= PSR_V;
@@ -224,6 +305,19 @@ static const char *fp_names[] = { "invalid operation", "division by zero", "over
 static const uint32_t fp_numbers[] = { 0, 2, 1, 3, 4 };
 
 void kernel_exception(Arm *s, int kind, uint32_t pc, uint32_t addr) {
+  /* A claimed processor vector: the exception goes to its claimant, as the processor would send it. A data abort's
+   * status and address are in CP15's fault registers, as the MMU leaves them (a section translation fault: there is
+   * nothing mapped there). */
+  int v = kind == 0 ? 4 : kind == 1 ? 3 : kind == 2 ? 1 : kind == 3 ? 5 : -1;
+  if (v >= 0 && procvec_claimed(v)) {
+    if (kind == 0) { s->cp15[5] = 0x5; s->cp15[6] = addr; }
+    procvec_enter(v, kind == 2 ? MODE_UND : MODE_ABT, kind == 0 ? pc + 8 : pc + 4);
+    return;
+  }
+  exception_default(s, kind, pc, addr);
+}
+
+static void exception_default(Arm *s, int kind, uint32_t pc, uint32_t addr) {
   /* The registers at the time, for handlers that read them (the C library's). */
   uint32_t dump = env[ENV_EXCDUMP].handler;
   for (int i = 0; i < 15; i++) mem_wr32(dump + 4u * (uint32_t)i, s->r[i]);
@@ -247,13 +341,13 @@ void kernel_exception(Arm *s, int kind, uint32_t pc, uint32_t addr) {
 #ifdef ARM_TRACE
       /* The jumps that led here: each instruction not at the one before's address + 4. */
       fprintf(stderr, "  came by:");
-      for (unsigned i = arm_trace_pos - 65535, prev = 0; i != arm_trace_pos; i++) {
-        uint32_t a = arm_trace_ring[i & 65535];
+      for (unsigned i = arm_trace_pos - (ARM_TRACE_N - 1), prev = 0; i != arm_trace_pos; i++) {
+        uint32_t a = arm_trace_ring[i & (ARM_TRACE_N - 1)];
         if (prev && a != prev + 4) fprintf(stderr, " %08X>%08X", prev, a);
         prev = a;
       }
       fprintf(stderr, "\n  last:");
-      for (unsigned i = arm_trace_pos - 16; i != arm_trace_pos; i++) fprintf(stderr, " %08X", arm_trace_ring[i & 65535]);
+      for (unsigned i = arm_trace_pos - 16; i != arm_trace_pos; i++) fprintf(stderr, " %08X", arm_trace_ring[i & (ARM_TRACE_N - 1)]);
       fprintf(stderr, "\n");
 #endif
     }
@@ -607,6 +701,10 @@ static err_t os_read_args(void) {
   return 0;
 }
 
+/* The soft limit of application space (OS_DynamicArea 26): the exclusive top address a slot may reach. Lowering it
+ * leaves the space above free for dynamic areas placed there. */
+static uint32_t apl_limit = APP_LIMIT;
+
 /* Dynamic areas: a simple list, each given address space from DA_BASE. */
 static struct { int number; uint32_t base, size, max, handler, ws; char name[32]; } areas[32];
 static int nareas;
@@ -642,6 +740,17 @@ static err_t os_dynamic_area(void) {
       int next = (int32_t)cpu.r[1] == -1 ? 0 : -1;
       if (next < 0) for (int i = 0; i < nareas; i++) if (areas[i].number == (int)cpu.r[1]) { next = i + 1; break; }
       cpu.r[1] = next >= 0 && next < nareas ? (uint32_t)areas[next].number : 0xFFFFFFFFu;
+      return 0;
+    }
+    case 26: {                                 /* the application space limit: R1 the new one (0 reads), R1 out the old */
+      uint32_t want = cpu.r[1], old = apl_limit;
+      if (want && want != old) {
+        if ((want & 0xFFF) || want < APP_BASE + 0x1000 || want > APP_LIMIT) return mkerr(0x1E5, "Bad application space limit");
+        if (want < app_end) return mkerr(0x1E5, "Application space in use");
+        for (int i = 0; i < nareas; i++) if (want > old && areas[i].base < want && areas[i].base + areas[i].max > old) return mkerr(0x1E5, "Dynamic area in the way");
+        apl_limit = want;
+      }
+      cpu.r[1] = old;
       return 0;
     }
     default: return 0;
@@ -692,10 +801,10 @@ static err_t os_read_dynamic_area(void) {
   switch (n) {
     case 0: cpu.r[0] = SYSHEAP_BASE; cpu.r[1] = SYSHEAP_SIZE; cpu.r[2] = SYSHEAP_SIZE; return 0;
     case 1: cpu.r[0] = RMA_BASE; cpu.r[1] = RMA_SIZE; cpu.r[2] = RMA_SIZE; return 0;
-    case 0x7FFFFFFF: cpu.r[0] = APP_BASE; cpu.r[1] = app_end - APP_BASE; cpu.r[2] = APP_MAX - APP_BASE; return 0;
+    case 0x7FFFFFFF: cpu.r[0] = APP_BASE; cpu.r[1] = app_end - APP_BASE; cpu.r[2] = apl_limit - APP_BASE; return 0;
   }
   for (int i = 0; i < nareas; i++) if ((uint32_t)areas[i].number == n) { cpu.r[0] = areas[i].base; cpu.r[1] = areas[i].size; cpu.r[2] = areas[i].max; return 0; }
-  if (cpu.r[0] == 0xFFFFFFFFu) { cpu.r[0] = APP_BASE; cpu.r[1] = app_end - APP_BASE; cpu.r[2] = APP_MAX - APP_BASE; return 0; }
+  if (cpu.r[0] == 0xFFFFFFFFu) { cpu.r[0] = APP_BASE; cpu.r[1] = app_end - APP_BASE; cpu.r[2] = apl_limit - APP_BASE; return 0; }
   return mkerr(0x1E5, "Unknown dynamic area");
 }
 
@@ -703,6 +812,7 @@ static err_t os_read_dynamic_area(void) {
 void set_app_end(uint32_t end) {
   if (end < APP_BASE + 0x8000) end = APP_BASE + 0x8000;
   if (end > APP_MAX) end = APP_MAX;
+  if (end > apl_limit) end = apl_limit;
   mem_map(0, end);
   app_end = end;
   env[ENV_MEMLIMIT].handler = end;
@@ -747,6 +857,11 @@ static err_t os_vector(uint32_t n) {
   return 0;
 }
 
+int vector_has_claimants(uint32_t vec) {
+  for (int i = 0; i < nclaims; i++) if (claims[i].vec == vec) return 1;
+  return 0;
+}
+
 int call_vector(uint32_t vec) {
   uint32_t saved_pc = cpu.r[15], saved_mode = cpu.cpsr & 0x1F, saved_r12 = cpu.r[12];
   arm_set_mode(&cpu, MODE_SVC);
@@ -771,10 +886,10 @@ int call_vector(uint32_t vec) {
  * monotonic time's) live in a page of ours; the rest are none. */
 static uint32_t sysinfo6(uint32_t item) {
   switch (item) {
-    case 15: return UND_STACK_TOP - 0x8000;
-    case 16: return SVC_STACK_TOP - 0x10000;
-    case 67: case 25: return IRQ_STACK_TOP - 0x8000;
-    case 88: return ABT_STACK_TOP - 0x8000;
+    case 15: return UND_STACK_TOP;
+    case 16: return SVC_STACK_TOP;
+    case 21: case 67: case 25: return IRQ_STACK_TOP;
+    case 88: return ABT_STACK_TOP;
     case 71: return KWORDS + 0x400;                        /* OS_Byte's variables */
     case 23: case 69: case 70: case 74: case 76: case 77: case 78: case 79: case 80: case 81: case 82: case 85:
       if (item == 77) mem_wr32(KWORDS + 4 * 77, monotonic_cs());
@@ -814,10 +929,24 @@ err_t kernel_mode_variable(uint32_t var, uint32_t *out) {
   return e;
 }
 
+/* OS_PlatformFeatures, as RISC OS 5 answers on the processor the interpreter presents (an SA-110 before revision T,
+ * ARM_MIDR): 0 the code features (the kernel's ProcessorFlags: synchronise code areas, the interrupt delay, PC+8
+ * stored, base restored aborts, split caches, a 32-bit OS, long multiplies, aborts not restartable, unknown reason
+ * codes fixed) with the routine that delays after enabling interrupts; 32 the processor vectors (at 0, 256 bytes);
+ * 33 the caches (split, 16K each, 32-byte lines); 34 the CPU features (none read); 35 no exclusive monitor to clear. */
+#define PLATFEAT_IRQDELAY (KPAGE + 0x700)
 static err_t os_platform_features(void) {
-  if (cpu.r[0] == 0) { cpu.r[0] = 0; cpu.r[1] = 0; return 0; }
-  if (cpu.r[0] == 34) { cpu.r[0] = 0; return 0; }
-  return mkerr(0x1E6, "OS_PlatformFeatures %u not supported", cpu.r[0]);
+  switch (cpu.r[0]) {
+    case 0: cpu.r[0] = 0x8002017Bu; cpu.r[1] = PLATFEAT_IRQDELAY; return 0;
+    case 32: cpu.r[0] = 0; cpu.r[1] = 256; return 0;
+    case 33:
+      if (cpu.r[1] == 0) { cpu.r[0] = 3; cpu.r[1] = 32; cpu.r[2] = 16384; cpu.r[3] = 32; cpu.r[4] = 16384; }
+      else { cpu.r[0] = cpu.r[1] = cpu.r[2] = cpu.r[3] = cpu.r[4] = 0; }
+      return 0;
+    case 34: cpu.r[0] = 0; return 0;
+    case 35: cpu.r[1] = 0; return 0;
+    default: return mkerr(0x1E6, "OS_PlatformFeatures %u not supported", cpu.r[0]);
+  }
 }
 
 static err_t os_exit(void) {
@@ -838,6 +967,8 @@ static err_t swi_os(uint32_t n) {
     case 0x56: case 0x3F: case 0x5A: case 0x5D:
       return swi_vdu(n);
     case 0x05: {                                            /* OS_CLI keeps the caller's registers */
+      /* Through CliV first, whose default owner is the command interpreter below: a claimant may take the line. */
+      if (vector_has_claimants(5) && call_vector(5)) return (cpu.cpsr & PSR_V) ? cpu.r[0] : 0;
       char s[1024]; mem_str(s, sizeof s, cpu.r[0], 0);
       uint32_t regs[13]; memcpy(regs, cpu.r, sizeof regs);
       err_t e = os_cli(s);
@@ -934,6 +1065,8 @@ static err_t swi_os(uint32_t n) {
       return swi_call(num);
     }
     case 0x76: cpu.r[1] = 0; return 0;
+    case 0x7A: return swi_hardware();
+    case 0x69: return os_claim_processor_vector();
     case 0xC0: return convert_time(1);
     case 0xC1: return convert_time(0);
     default:
@@ -950,7 +1083,8 @@ static err_t swi_native(uint32_t num, int *found) {
     case 0x41B41: resfs_deregister(cpu.r[0]); return 0;         /* ResourceFS_DeregisterFiles */
     case 0x41B42: case 0x41B43: return 0;                       /* ResourceFS_(De)RegisterFilesExternal... */
     case 0x40480: cpu.r[0] = 0x430; return 0;                   /* FPEmulator_Version: the FPA is the interpreter's */
-    case 0x80681: return shim26_lib_init();                     /* SharedCLibrary_LibInitAPCS_R: the 26-bit shim */
+    case 0x80681: if (own26()) return shim26_lib_init();       /* SharedCLibrary_LibInitAPCS_R: the 26-bit shim */
+      break;                                                    /* (else the library's own, which refuses it) */
   }
   if ((num & ~63u) == 0x400C0u) return swi_wimp(num);           /* the Wimp is ours (wimp.c): never RISC OS's WindowManager */
   if ((num & ~63u) == 0x42680u && wimp_task_active()) return swi_taskmanager(num);  /* TaskManager's, from the task list */
@@ -980,9 +1114,13 @@ void kernel_init(void) {
   mem_map(RMA_BASE, RMA_SIZE);
   mem_map(SYSHEAP_BASE, SYSHEAP_SIZE);
   mem_map(KBUF_BASE, PAGE_SIZE);
-  mem_map(STACK_BASE, 2 * PAGE_SIZE);
+  mem_map(IRQ_STACK_BASE, PAGE_SIZE); mem_map(SVC_STACK_BASE, PAGE_SIZE); mem_map(ABT_STACK_BASE, PAGE_SIZE); mem_map(UND_STACK_BASE, PAGE_SIZE);
   mem_map(KPAGE, PAGE_SIZE);
   for (uint32_t i = 0; i < TRAP_COUNT; i++) mem_wr32(TRAP_ADDR(i), 0xEF000000u | (TRAP_SWI_BASE + i));
+  hal_init();
+  procvec_reset();
+  for (uint32_t i = 0; i < 5; i++) mem_wr32(PLATFEAT_IRQDELAY + 4 * i, 0xE1A00000u);   /* MOV r0, r0 */
+  mem_wr32(PLATFEAT_IRQDELAY + 20, 0xE1A0F00Eu);                                     /* MOV pc, lr */
   heap_init(RMA_BASE, RMA_SIZE);
   heap_init(SYSHEAP_BASE, SYSHEAP_SIZE);
   env_defaults();

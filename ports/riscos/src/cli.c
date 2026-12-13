@@ -76,7 +76,7 @@ err_t cli_run_file(const char *name, const char *tail) {
         if (APP_BASE + need > app_end) return mkerr(0x1E5, "Application needs %uK, only %uK available", need / 1024, (app_end - APP_BASE) / 1024);
       } else is26 = getenv("RISCOS_26BIT") != 0;
       if (getenv("RISCOS_26BIT")) is26 = 1;
-      if (getenv("RISCOS_32BIT")) is26 = 0;
+      if (getenv("RISCOS_32BIT") || !own26()) is26 = 0;
       task_is26 = is26;
       snprintf(env_cmdline, sizeof env_cmdline, "%s", cmdline);
       if (verbose) fprintf(stderr, "[riscos] running %s (%s-bit)\n", host, is26 ? "26" : "32");
@@ -207,7 +207,7 @@ static err_t c_rmensure(const char *t) {
       if (have + 1e-9 >= atof(v)) return 0;
     }
   }
-  if (!*r) return mkerr(0x101, "Module %s not found", n);
+  if (!*r) return mkerr(0x102, "Module %s not found", n);
   return os_cli(r);
 }
 static err_t c_rmkill(const char *t) { char n[256]; split(t, n, sizeof n); uint32_t nb = KBUF_BASE + 0x1F00; mem_write(nb, n, (uint32_t)strlen(n) + 1); cpu.r[0] = 4; cpu.r[1] = nb; return swi_modules(0x1E); }

@@ -143,10 +143,40 @@ static uint8_t *read_host(const char *path, uint32_t *len) {
   return d;
 }
 
+/* UtilityModule is the kernel's own, first in the chain and always there (OS_Module 18 finds it; its help gives the
+ * OS's version); HostFS is the filing system's module. Their headers have no code behind them: the kernel here does
+ * their work. */
+#define UTILITY_BASE 0xFC017C1Cu   /* where RISC OS 5.30's IOMD ROM has it */
+#define HOSTFS_BASE  0xFC017F00u   /* (in the same page) */
+/* A resident module of the kernel's own, a header with no code: the module stands for something the kernel provides
+ * in C, so that a program that looks it up (OS_Module 18) or reads the current filing system's module (OS_FSControl
+ * 20) finds what RISC OS has. */
+static Mod *resident_module(uint32_t base, const char *title, const char *help) {
+  Mod *m = add_mod(title);
+  mem_map(base & ~0xFFFu, 0x1000);
+  uint32_t tl = (uint32_t)strlen(title) + 1, hl = (uint32_t)strlen(help) + 1;
+  uint32_t t = 0x34, h = t + tl, f = (h + hl + 3) & ~3u;
+  for (uint32_t o = 0; o < 0x34; o += 4) mem_wr32(base + o, 0);
+  mem_wr32(base + 16, t); mem_wr32(base + 20, h); mem_wr32(base + 48, f);
+  mem_write(base + t, title, tl); mem_write(base + h, help, hl);
+  mem_wr32(base + f, 1);                         /* 32-bit */
+  m->base = base; m->romaddr = base;
+  m->pw = heap_alloc(SYSHEAP_BASE, 4); mem_wr32(m->pw, 0);
+  return m;
+}
+
+uint32_t hostfs_base, hostfs_pw;
+static void resident_modules(void) {
+  resident_module(UTILITY_BASE, "UtilityModule", "MOS Utilities\t5.30 (15 May 2024)");
+  Mod *h = resident_module(HOSTFS_BASE, "HostFS", "HostFS\t1.00 (12 Dec 2026)");
+  hostfs_base = h->base; hostfs_pw = h->pw;
+}
+
 /* The index the fetch tool writes: one module a line, tab-separated: title, file, SWI base, prefix,
  * SWI names (comma-separated), commands (comma-separated). Without one, every ",ffa" file is read. */
 void modules_init(const char *dir) {
   snprintf(modules_dir, sizeof modules_dir, "%s", dir);
+  resident_modules();
   char path[1200]; snprintf(path, sizeof path, "%s/Index", dir);
   FILE *f = fopen(path, "r");
   if (f) {
@@ -236,7 +266,7 @@ static int rom_calls_clib(uint32_t at, const uint8_t *d, uint32_t len) {
 static err_t ensure_loaded(Mod *m) {
   if (m->base) return 0;
   if (m->loading) return mkerr(0x101, "Module %s is starting", m->title);
-  if (!m->file[0]) return mkerr(0x101, "Module %s not found", m->title);
+  if (!m->file[0]) return mkerr(0x102, "Module %s not found", m->title);
   /* The Wimp is the personality's own (wimp.c): RISC OS's WindowManager, which owns a whole screen, never runs. */
   if (!strcmp(m->title, "WindowManager")) return mkerr(0x101, "WindowManager is the personality's own");
   if (!strcmp(m->title, "TaskWindow")) return mkerr(0x101, "TaskWindow needs RISC OS's WindowManager");
@@ -268,7 +298,7 @@ static err_t ensure_loaded(Mod *m) {
 
 err_t module_ensure(const char *title) {
   Mod *m = by_title(title);
-  if (!m) return mkerr(0x101, "Module '%s' not found", title);
+  if (!m) return mkerr(0x102, "Module '%s' not found", title);
   return ensure_loaded(m);
 }
 
@@ -501,9 +531,9 @@ err_t swi_modules(uint32_t n) {
       char *sp = strchr(name, ' '); if (sp) *sp = 0;
       char *pct = strchr(name, '%'); if (pct) *pct = 0;
       Mod *m = by_title(name);
-      if (!m) return mkerr(0x101, "Module '%s' not found", name);
+      if (!m) return mkerr(0x102, "Module '%s' not found", name);
       /* A module that is starting is not in the chain yet (the ROM applications' wrapper counts its instances so). */
-      if (r == 18 && m->loading) return mkerr(0x101, "Module '%s' not found", name);
+      if (r == 18 && m->loading) return mkerr(0x102, "Module '%s' not found", name);
       if (r == 4) { if (m->base) { uint32_t fin = hdr(m, 8); if (fin) { uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs); cpu.r[10] = 0; cpu.r[12] = m->pw; call_arm(m->base + fin, MODE_SVC); memcpy(cpu.r, regs, sizeof regs); } if (!m->romaddr) heap_free(RMA_BASE, m->base); m->base = 0; } return 0; }
       err_t e = ensure_loaded(m); if (e) return e;
       if (r == 2) { char params[1024] = ""; if (cpu.r[2]) mem_str(params, sizeof params, cpu.r[2], 0); return enter(m, params); }
@@ -525,14 +555,16 @@ err_t swi_modules(uint32_t n) {
     }
     case 12: {
       Mod *m = mod_by_number(cpu.r[1]);
-      if (!m) return mkerr(0x107, "No more modules");
-      cpu.r[3] = m->base; cpu.r[4] = mem_rd32(m->pw); cpu.r[5] = 0;
+      if (!m) return mkerr(0x108, "No more modules");
+      /* R5 points to the incarnation's postfix: the base incarnation's is empty. */
+      uint32_t pf = KBUF_BASE + 0x1DFC; mem_wr32(pf, 0);
+      cpu.r[3] = m->base; cpu.r[4] = mem_rd32(m->pw); cpu.r[5] = pf;
       cpu.r[1] = cpu.r[1] + 1; cpu.r[2] = 0;
       return 0;
     }
     case 19: case 20: {
       uint32_t k = cpu.r[1];
-      if (k >= (uint32_t)nmods) return mkerr(0x107, "No more modules");
+      if (k >= (uint32_t)nmods) return mkerr(0x108, "No more modules");
       Mod *m = &mods[k];
       uint32_t s = KBUF_BASE + 0x1E00; mem_write(s, m->title, (uint32_t)strlen(m->title) + 1);
       cpu.r[3] = s; cpu.r[4] = m->base ? 1 : 0; cpu.r[5] = 0xFFFFFFFFu; cpu.r[6] = 0;

@@ -687,6 +687,13 @@ static void put_cat(const Cat *c, int with_type) {
   if (with_type) cpu.r[6] = c->kind == 2 ? TYPE_DIR : c->kind == 1 ? c->type : 0;
 }
 
+/* A path variable's name (Run$Path) as the prefix that uses it (Run), in place. */
+static const char *path_var(char *v) {
+  size_t l = strlen(v);
+  if (l > 5 && !strcasecmp(v + l - 5, "$Path")) v[l - 5] = 0;
+  return v;
+}
+
 static err_t os_file(void) {
   uint32_t r = cpu.r[0] & 0xFF;
   char name[1024]; mem_str(name, sizeof name, cpu.r[1], 0);
@@ -716,7 +723,7 @@ static err_t os_file(void) {
     case 5: case 13: case 15: case 17: case 20: case 21: case 22: case 23: {
       char full[1024];
       if (r == 13 || r == 21) { char p[256]; mem_str(p, sizeof p, cpu.r[4], 0); vars_set("RISCOS$TmpPath", p, 4); snprintf(full, sizeof full, "RISCOS$Tmp:%s", name); }
-      else if (r == 15 || r == 22) { char p[256]; mem_str(p, sizeof p, cpu.r[4], 0); snprintf(full, sizeof full, "%s:%s", p, name); }
+      else if (r == 15 || r == 22) { char p[256]; mem_str(p, sizeof p, cpu.r[4], 0); snprintf(full, sizeof full, "%s:%s", path_var(p), name); }
       else snprintf(full, sizeof full, "%s", name);
       Obj o; err_t e = resolve(full, &o, 1, 0);
       if (e) { Cat z; memset(&z, 0, sizeof z); put_cat(&z, r >= 20); return 0; }
@@ -726,7 +733,7 @@ static err_t os_file(void) {
     case 12: case 14: case 16: case 255: {
       char full[1024];
       if (r == 12) { char p[256]; mem_str(p, sizeof p, cpu.r[4], 0); vars_set("RISCOS$TmpPath", p, 4); snprintf(full, sizeof full, "RISCOS$Tmp:%s", name); }
-      else if (r == 14) { char p[256]; mem_str(p, sizeof p, cpu.r[4], 0); snprintf(full, sizeof full, "%s:%s", p, name); }
+      else if (r == 14) { char p[256]; mem_str(p, sizeof p, cpu.r[4], 0); snprintf(full, sizeof full, "%s:%s", path_var(p), name); }
       else snprintf(full, sizeof full, "%s", name);
       Obj o; err_t e = resolve(full, &o, 1, 0); if (e) return e;
       Cat c; catinfo(&o, &c);
@@ -750,7 +757,12 @@ err_t save_block_typed(const char *name, uint32_t type, uint32_t start, uint32_t
 static err_t canonical(const char *name, char *out, int size) {
   Obj o; err_t e = resolve(name, &o, 0, 0); if (e) return e;
   if (o.res) { snprintf(out, (size_t)size, "Resources:$%s%s", *o.respath ? "." : "", o.respath); return 0; }
-  const char *p = o.host + strlen(fs_root);
+  size_t rl = strlen(fs_root);
+  if (strcmp(fs_root, "/") && (strncmp(o.host, fs_root, rl) || (o.host[rl] && o.host[rl] != '/'))) {
+    fs_ro_name(o.host, out, size);              /* outside $: a host directory's name */
+    return 0;
+  }
+  const char *p = o.host + rl;
   int l = snprintf(out, (size_t)size, "HostFS::Home.$");
   for (const char *q = p; *q && l < size - 2;) {
     if (*q == '/') { out[l++] = '.'; q++; continue; }
@@ -810,10 +822,21 @@ static err_t os_fscontrol(void) {
     case 1: case 10: case 14: case 15: case 19: case 22: case 23: return 0;
     case 2: return 0;                              /* starting an application: nothing to tell */
     case 4: return cli_run_file(name, "");
-    case 11: {                                     /* a temporary filing system from a name: none to strip */
-      cpu.r[2] = FS_HOST; cpu.r[3] = 0; return 0;
+    case 11: {                                     /* a temporary filing system from a name's prefix ("fs:" or "-fs-") */
+      /* R1 out past the prefix and R2 the filing system to restore afterwards, or R1 kept and R2 -1 if none. */
+      const char *p = name; int dash = *p == '-'; if (dash) p++;
+      size_t l = 0; while (isalnum((unsigned char)p[l]) || p[l] == '_') l++;
+      char term = p[l];
+      int known = l && (term == (dash ? '-' : ':')) && ((l == 6 && !strncasecmp(p, "HostFS", 6)) || (l == 9 && !strncasecmp(p, "Resources", 9)));
+      cpu.r[3] = 0;
+      if (!known) { cpu.r[2] = 0xFFFFFFFFu; return 0; }
+      cpu.r[1] += (uint32_t)(dash + l + 1); cpu.r[2] = FS_HOST; return 0;
     }
     case 13: cpu.r[1] = FS_HOST; return 0;
+    case 20: {                                     /* the current filing system's module: R1 its base, R2 its R12 */
+      extern uint32_t hostfs_base, hostfs_pw;
+      cpu.r[1] = hostfs_base; cpu.r[2] = mem_rd32(hostfs_pw); return 0;
+    }
     case 18: case 31: { int ok; uint32_t t = type_from_string(name, &ok); if (!ok) return mkerr(0x1E5, "Unknown file type"); cpu.r[2] = t; return 0; }
     case 21: {
       Handle *h = hget(cpu.r[1]); if (!h) return hclosed();
@@ -855,7 +878,9 @@ static err_t os_fscontrol(void) {
     }
     case 37: {
       char full[1024];
-      if (cpu.r[3]) { char pv[256]; mem_str(pv, sizeof pv, cpu.r[3], 0); snprintf(full, sizeof full, "%s:%s", pv, name); }
+      /* R3 names the path variable itself (Run$Path); R4 is the path to use when it is unset. */
+      char pv[256] = ""; if (cpu.r[3]) mem_str(pv, sizeof pv, cpu.r[3], 0);
+      if (*pv && vars_get(pv, 0)) snprintf(full, sizeof full, "%s:%s", path_var(pv), name);
       else if (cpu.r[4]) { char p[256]; mem_str(p, sizeof p, cpu.r[4], 0); vars_set("RISCOS$TmpPath", p, 4); snprintf(full, sizeof full, "RISCOS$Tmp:%s", name); }
       else snprintf(full, sizeof full, "%s", name);
       char out[2048]; err_t e = canonical(full, out, sizeof out); if (e) return e;

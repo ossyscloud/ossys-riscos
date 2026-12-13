@@ -164,6 +164,15 @@ describe.skipIf(!haveGcc || !haveModules || !have26)("26-bit C programs through 
   // the library, run in the 26-bit mode, so a test made before a call is still there after it (Norcroft's APCS-R
   // code counts on MOVS pc, lr giving back the flags) and a select click on its bar icon opens its window. In the
   // 32-bit mode, the click was dropped: so were the ROL !Draw's and !Paint's of RISC OS 4.
+  it("leaves a 26-bit program to RISC OS 5's C library, which refuses it, with RISCOS$26Bit set to Off", () => {
+    const root = join(dir, "off");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, "makegen,ff8"), readFileSync(new URL("makegen,ff8", old)));
+    writeFileSync(join(root, "o,feb"), "Set RISCOS$26Bit Off\nmakegen\n");
+    const r = run(root, ["Obey", "o"]);
+    expect(r.stdout + r.stderr).toContain("Application is not 32-bit compatible");
+  }, 60_000);
+
   it.skipIf(!existsSync(new URL("!WTest/!Run,feb", old)))("runs the Wimp's 26-bit test application: a click on its bar icon opens its window, and Quit ends it", () => {
     const root = join(dir, "wt");
     cpSync(new URL("!WTest", old).pathname, join(root, "!WTest"), { recursive: true });
@@ -205,6 +214,38 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     dir = mkdtempSync(join(tmpdir(), "riscos-r3-"));
     native();
   }, 120_000);
+
+  // What a 26-bit emulator such as Aemulor asks of the OS: a processor vector claimed and a data abort taken into it
+  // (the fault address in CP15), the HAL through OS_Hardware, the processor's features, the application space limit.
+  it("takes a data abort into a claimed processor vector, and answers OS_Hardware, OS_PlatformFeatures and OS_DynamicArea 26", () => {
+    writeFileSync(join(dir, "pv,fff"), [
+      "DIM c% 256", "FOR pass%=0 TO 2 STEP 2", "P%=c%", "[OPT pass%",
+      ".h STMFD r13!,{r0,r1}", "MRC CP15,0,R0,C6,C0,0", "ADR r1,far", "STR r0,[r1]", "LDMFD r13!,{r0,r1}", "SUBS pc,r14,#4",
+      ".far EQUD 0", ".t MOV r1,#&F0000000", "LDR r0,[r1]", "MOV r0,#7", "MOV pc,r14", "]", "NEXT",
+      'SYS "OS_ClaimProcessorVector",&104,h TO ,old%', "r%=USR(t)", 'SYS "OS_ClaimProcessorVector",4,old%,h',
+      'PRINT "abort at &";~!far;" then ";r%',
+      'SYS "OS_PlatformFeatures",0 TO f%', 'SYS "OS_Hardware",,,,,,,,,0,12 TO n%',
+      'SYS "OS_DynamicArea",26,0 TO ,lim%', 'SYS "OS_DynamicArea",26,&1C00000', 'SYS "OS_ReadDynamicArea",-1 TO ,,max%',
+      'PRINT "features &";~f%;" timers ";n%;" limit &";~lim%;" max &";~max%', "",
+    ].join("\n"));
+    const r = runNative(dir, ["-quit", "pv"]);
+    expect(r.stderr).toBe("");
+    expect(r.stdout).toBe("Program renumbered\nabort at &F0000000 then 7\nfeatures &8002017B timers 2 limit &20000000 max &1BF8000\n");
+  }, 60_000);
+
+  // Aemulor (sendiri.co.uk; not ours, never shipped): its RiscPC module, put by hand at .cache/aemulor/Aemulor,ffa.
+  const aemulor = new URL(".cache/aemulor/Aemulor,ffa", root);
+  it.skipIf(!existsSync(aemulor))("starts Aemulor's module and its front end, whose icon goes on the icon bar (skipped without it)", () => {
+    const ae = join(dir, "ae");
+    mkdirSync(ae, { recursive: true });
+    writeFileSync(join(ae, "Aemulor,ffa"), readFileSync(aemulor));
+    writeFileSync(join(ae, "Start,feb"), "RMLoad Aemulor\nDesktop_Aemulor\n");
+    writeFileSync(join(ae, "s"), "null\n");
+    const log = join(ae, "log");
+    const r = runNative(ae, ["Obey", "Start"], { RISCOS_WIMP: "record", RISCOS_WIMP_LOG: log, RISCOS_WIMP_SCRIPT: join(ae, "s"), RISCOS_CHOICES: join(ae, "Choices") });
+    expect(r.status).toBe(0);
+    expect(readFileSync(log, "latin1")).toMatch(/Wimp_CreateIcon on the icon bar .* sprite "!aemulor" -> 0/);
+  }, 60_000);
 
   it("draws a Draw file with DrawFile_Render, and DrawFile_BBox answers", () => {
     writeFileSync(join(dir, "pic,aff"), drawFile());

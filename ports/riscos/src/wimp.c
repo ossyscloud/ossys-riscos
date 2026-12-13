@@ -803,7 +803,10 @@ static void auto_redraws(void) {
 }
 
 static err_t poll(int idle) {
-  uint32_t mask = cpu.r[0], blk = cpu.r[1], until = cpu.r[2];
+  uint32_t mask = cpu.r[0], blk = cpu.r[1], until = cpu.r[2], pw = cpu.r[3];
+  /* A poll word (mask bit 22, R3 its address): non-zero gives PollWord_NonZero, before the redraws with bit 23 set,
+   * else after the other events and before a null one. */
+  int scan_pw = (mask & (1u << 22)) && !(mask & (1u << 13)), pw_first = scan_pw && (mask & (1u << 23));
   if (nfilters[0]) call_filters(0);
   tasks_check_acks();
   for (int i = 0; i < nwins; i++) if (wins[i].held == 2) wins[i].held = 0;
@@ -812,7 +815,8 @@ static err_t poll(int idle) {
     caret_hide();
     tasks_receive(0);
     auto_redraws();
-    if (!(mask & 2)) for (int k = 0; k < nstack; k++) { int i = stack[k]; if (wins[i].ninval && !wins[i].held) { reason = 1; wrw(b, 0, wins[i].handle); break; } }
+    if (pw_first && mem_rd32(pw)) { reason = 13; wrw(b, 0, pw); wrw(b, 4, mem_rd32(pw)); }
+    if (reason == 0xFFFFFFFFu && !(mask & 2)) for (int k = 0; k < nstack; k++) { int i = stack[k]; if (wins[i].ninval && !wins[i].held) { reason = 1; wrw(b, 0, wins[i].handle); break; } }
     if (reason == 0xFFFFFFFFu && nqueue) {
       reason = queue[0].reason; memcpy(b, queue[0].block, 256);
       memmove(queue, queue + 1, sizeof queue[0] * (size_t)--nqueue);
@@ -821,6 +825,7 @@ static err_t poll(int idle) {
         if (!wanted) { wlog("  (message &%X not in the task's list: not delivered)", rdw(b, 16)); if (reason == 18) tasks_delivered(b, reason); continue; }
       }
     }
+    if (reason == 0xFFFFFFFFu && scan_pw && mem_rd32(pw)) { reason = 13; wrw(b, 0, pw); wrw(b, 4, mem_rd32(pw)); }
     if (reason == 0xFFFFFFFFu) {
       if (script_active()) {
         BeEvent ev; memset(&ev, 0, sizeof ev);               /* what a line put through the back end comes first */

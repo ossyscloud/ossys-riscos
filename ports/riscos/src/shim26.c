@@ -132,6 +132,6 @@ err_t shim26_lib_init(void) {
   /* The task's handlers are now the library's, which run in the 32-bit modes. */
   task_is26 = 0;
   shim26_active = 1;
-  cpu.enter26_lo = APP_BASE; cpu.enter26_hi = RMA_BASE;
+  cpu.enter26_lo = APP_BASE; cpu.enter26_hi = APP_MAX;
   return 0;
 }

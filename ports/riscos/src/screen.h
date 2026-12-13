@@ -6,7 +6,7 @@
 #include "kernel.h"
 
 /* Screen memory: one contiguous host block mapped at this guest address (below 64 MiB, for 26-bit code). */
-#define SCREEN_BASE  0x03000000u
+#define SCREEN_BASE  0x31000000u
 #define SCREEN_MAX   0x00F00000u   /* 15 MiB: 2560 by 1440 at 32 bits a pixel */
 /* The kernel's own routines in guest memory that modules call (the horizontal line routine). */
 #define VDU_ENTRY    (KPAGE + 0x400)
