@@ -9,7 +9,7 @@
 
 uint8_t *mem_page[1u << (32 - PAGE_SHIFT)];
 #ifdef ARM_TRACE
-uint32_t arm_trace_ring[65536]; unsigned arm_trace_pos;   /* a debugging build's last instructions (-DARM_TRACE) */
+uint32_t arm_trace_ring[ARM_TRACE_N]; unsigned arm_trace_pos;   /* a debugging build's last instructions (-DARM_TRACE) */
 #endif
 
 void mem_map(uint32_t base, uint32_t size) {
@@ -91,6 +91,7 @@ void arm_set_mode(Arm *s, uint32_t mode) {
 void arm_reset(Arm *s) {
   memset(s, 0, sizeof *s);
   s->cpsr = MODE_SVC | PSR_I | PSR_F;
+  s->cp15[1] = ARM_CP15_CONTROL;
 }
 uint32_t arm_get_psr(Arm *s) { return s->cpsr; }
 void arm_set_flags(Arm *s, uint32_t nzcv) { s->cpsr = (s->cpsr & 0x0FFFFFFFu) | (nzcv & 0xF0000000u); }
@@ -216,6 +217,35 @@ static inline uint32_t shift_reg(uint32_t v, uint32_t type, uint32_t amt, uint32
 
 #define NZ(res) (((res) & PSR_N) | ((res) ? 0 : PSR_Z))
 
+/* CP15, the system control coprocessor, as a StrongARM SA-110 has it, reached only by MRC and MCR in a privileged
+ * mode (in a user mode they are undefined instructions, as on the processor). c0 is the ID; c1 (control), c2
+ * (translation table base), c3 (domain access), c5 and c6 (the last data abort's status and address) are kept as
+ * written; c7 and c8 (cache and TLB operations) do nothing, there being no cache or TLB; c15 (the SA-110's test and
+ * clock register) is accepted. There is no MMU behind them: the memory map is the kernel's, whatever c1 and c2 say. */
+int arm_cp15(Arm *s, uint32_t ins) {
+  if ((s->cpsr & 0x1F) == MODE_USR || (s->cpsr & 0x1F) == MODE_USR26) return 0;
+  if ((ins >> 21) & 7) return 0;                        /* opcode_1 is 0 for every SA-110 register */
+  uint32_t crn = (ins >> 16) & 15, rd = (ins >> 12) & 15, load = (ins >> 20) & 1;
+  if (load) {
+    uint32_t v;
+    switch (crn) {
+      case 0: v = ARM_MIDR; break;
+      case 1: case 2: case 3: case 5: case 6: v = s->cp15[crn]; break;
+      case 15: v = 0; break;
+      default: return 0;
+    }
+    if (rd == 15) s->cpsr = (s->cpsr & 0x0FFFFFFFu) | (v & 0xF0000000u);
+    else s->r[rd] = v;
+    return 1;
+  }
+  uint32_t v = rd == 15 ? 0 : s->r[rd];
+  switch (crn) {
+    case 1: case 2: case 3: case 5: case 6: s->cp15[crn] = v; return 1;
+    case 7: case 8: case 9: case 15: return 1;
+    default: return 0;
+  }
+}
+
 static int inited;
 
 void arm_run(Arm *s) {
@@ -253,7 +283,7 @@ void arm_run(Arm *s) {
     uint32_t ins; memcpy(&ins, fpage + OFF(pc), 4);
     uint32_t addr = pc;
 #ifdef ARM_TRACE
-    arm_trace_ring[arm_trace_pos++ & 65535] = pc;
+    arm_trace_ring[arm_trace_pos++ & (ARM_TRACE_N - 1)] = pc;
 #endif
     pc += 4;
     R[15] = pc + 4;
@@ -562,6 +592,7 @@ void arm_run(Arm *s) {
       }
       uint32_t cp = (ins >> 8) & 15;
       if (cp == 1) { if (fpa_operation(s, ins, addr)) continue; }
+      if (cp == 15 && (ins & 0x10) && arm_cp15(s, ins)) continue;
       goto undef;
     }
     }

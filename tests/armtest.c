@@ -161,6 +161,21 @@ int main(void) {
   check("data abort", (uint32_t)exc_kind, 0);
   check("data abort's address", exc_pc, 0x8004);
 
+  /* CP15 in a privileged mode: the processor's ID, a fault register kept as written, the control register as reset
+   * leaves it. In a user mode it is an undefined instruction. */
+  RUN(MODE_SVC,
+      0xEE100F10,  /* MRC p15, 0, r0, c0, c0, 0 */
+      0xE3A01A01,  /* MOV r1, #&1000 */
+      0xEE061F10,  /* MCR p15, 0, r1, c6, c0, 0 */
+      0xEE162F10,  /* MRC p15, 0, r2, c6, c0, 0 */
+      0xEE113F10,  /* MRC p15, 0, r3, c1, c0, 0 */
+      EXIT);
+  check("CP15 ID", cpu.r[0], ARM_MIDR);
+  check("CP15 FAR", cpu.r[2], 0x1000);
+  check("CP15 control", cpu.r[3], ARM_CP15_CONTROL);
+  RUN(MODE_USR, 0xEE100F10, EXIT);
+  check("CP15 from user mode", (uint32_t)exc_kind, 2);
+
   if (failures) { printf("%d of %d failed\n", failures, checks); return 1; }
   printf("all %d passed\n", checks);
   return 0;

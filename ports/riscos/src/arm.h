@@ -43,7 +43,18 @@ typedef struct Arm {
   /* While enter26_hi is set: code in [enter26_lo, enter26_hi) reached in the 32-bit user mode is a 26-bit program's,
    * entered from the 32-bit library, and kernel_enter26 puts it back in the 26-bit user mode. */
   uint32_t enter26_lo, enter26_hi;
+  uint32_t cp15[16];     /* the system control coprocessor's registers that hold a value (arm_cp15) */
 } Arm;
+
+/* The processor's ID (CP15 c0): an SA-110, the StrongARM of a Risc PC. */
+#ifndef ARM_MIDR
+#define ARM_MIDR 0x4401A102u
+#endif
+/* CP15's control register as RISC OS 5's IOMD build leaves it on an SA-110: MMU, data cache, write buffer, the 32-bit
+ * program and data spaces, late aborts, ROM protection, instruction cache; low processor vectors. */
+#define ARM_CP15_CONTROL 0x0000127Du
+/* An MRC or MCR to CP15: 1 if done, 0 if it is an undefined instruction. */
+int arm_cp15(Arm *s, uint32_t ins);
 
 /* What the kernel supplies to the interpreter. */
 void kernel_swi(Arm *s, uint32_t number);           /* r[15] is the return address; may change it */
@@ -63,7 +74,10 @@ __attribute__((noreturn)) void arm_fault(Arm *s, int kind, uint32_t pc, uint32_t
 /* Runs from s->r[15] (the address of the next instruction) until a stop trap. */
 void arm_run(Arm *s);
 #ifdef ARM_TRACE
-extern uint32_t arm_trace_ring[65536]; extern unsigned arm_trace_pos;
+#ifndef ARM_TRACE_N
+#define ARM_TRACE_N 65536
+#endif
+extern uint32_t arm_trace_ring[ARM_TRACE_N]; extern unsigned arm_trace_pos;
 #endif
 
 /* Memory, for the kernel. Return null when unmapped. */
