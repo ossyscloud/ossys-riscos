@@ -103,6 +103,11 @@ const char *swi_name(uint32_t number, char *buf, int size);
 
 /* Pieces in other files. */
 err_t os_cli(const char *line);                                   /* cli.c */
+err_t cli_vectored(const char *cmd);              /* through CliV first, when it has a claimant and the command is for it */
+err_t cli_default(void *line);                    /* CliV's default routine: the command interpreter */
+int cli_offer(const char *line);                  /* whether a command is offered to a claimant of CliV */
+extern int cli_claimant_depth;                    /* inside a *command of a module that has claimed CliV */
+void cli_predesk(void);                           /* the modules of Choices:Boot.PreDesk, at a process's start */
 err_t cli_run_file(const char *name, const char *tail);
 int cli_loads_module(const char *line);
 void cli_supervisor(void);
@@ -136,6 +141,8 @@ void fs_ro_name(const char *host, char *out, int size);   /* a host path as a RI
 err_t fs_load(const char *roname, uint32_t addr, uint32_t *size, uint32_t *type);
 err_t fs_read_all(const char *roname, uint8_t **data, uint32_t *len);
 err_t fs_type(const char *roname, uint32_t *type, int *is_res);
+err_t fs_canonical(const char *name, char *out, int size);   /* as OS_FSControl 37 gives it */
+int fs_wild(const char *pat, const char *s);              /* * and #, without regard to case */
 void fs_close_all(void);
 void fs_set_areas(const char *choices, const char *scrap);  /* host directories made on first write */
 void resfs_register(uint32_t block);
@@ -151,11 +158,15 @@ err_t module_swi(uint32_t number, int *found);
 uint32_t module_swi_number(const char *name);                    /* ~0u when none */
 const char *module_swi_name(uint32_t number, char *buf, int size);
 int vector_has_claimants(uint32_t vec);
+int vector_claimed_in(uint32_t vec, uint32_t lo, uint32_t hi);
 int call_vector(uint32_t vec);                                   /* through its claimants, with cpu.r[]: 1 if one claimed it */
+int call_vector_through(uint32_t vec, err_t (*dflt)(void *), void *arg);   /* the same, with the default routine */
 void service_call(uint32_t service);                              /* to every module, with cpu.r[] */
 err_t module_ensure(const char *title);
 int module_help(const char *topic);
 int module_loaded_command(const char *name);
+int module_has_command(const char *name);              /* loaded or not */
+int module_file_is26(const char *host);
 extern char modules_dir[1024];
 
 /* The terminal (vdu.c). */

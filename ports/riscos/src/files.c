@@ -249,9 +249,16 @@ static int is_fs_name(const char *s) {
 static err_t resolve(const char *name, Obj *o, int must_exist, int depth) {
   while (*name == ' ') name++;
   memset(o, 0, sizeof *o);
-  /* A name in quotes, as BASIC's run action passes it ("BASIC -quit "%0""): FileSwitch takes it without them. */
+  /* A name in quotes, as BASIC's run action passes it ("BASIC -quit "%0""): FileSwitch takes it without them. Spaces
+   * after a name end it (an Obey line's "Run <App$Dir>.!RunImage %*0" with no parameters leaves one, and an emulator
+   * looks the file up by the line's text): a RISC OS name has none (a host's space is a hard space in it). */
   char unq[1024];
-  if (*name == '"') {
+  size_t nl = strlen(name);
+  if (nl && name[nl - 1] == ' ' && *name != '"') {
+    snprintf(unq, sizeof unq, "%s", name);
+    while (nl && unq[nl - 1] == ' ') unq[--nl] = 0;
+    name = unq;
+  } else if (*name == '"') {
     snprintf(unq, sizeof unq, "%s", name + 1);
     char *q = strchr(unq, '"'); if (q) *q = 0;
     name = unq;
@@ -436,6 +443,13 @@ static uint32_t hextent(Handle *h) {
   return (uint32_t)st.st_size;
 }
 
+/* A path variable's name (Run$Path) as the prefix that uses it (Run), in place. */
+static const char *path_var(char *v) {
+  size_t l = strlen(v);
+  if (l > 5 && !strcasecmp(v + l - 5, "$Path")) v[l - 5] = 0;
+  return v;
+}
+
 static err_t os_find(void) {
   uint32_t op = cpu.r[0] & 0xFF;
   if ((op & 0xC0) == 0) {
@@ -451,7 +465,7 @@ static err_t os_find(void) {
     char pv[256]; mem_str(pv, sizeof pv, cpu.r[2], 0);
     /* A path string (1) or the name of a path variable (2): make a temporary path variable. */
     if (path_kind == 1) { vars_set("RISCOS$TmpPath", pv, 4); snprintf(full, sizeof full, "RISCOS$Tmp:%s", name); }
-    else snprintf(full, sizeof full, "%s:%s", pv, name);
+    else snprintf(full, sizeof full, "%s:%s", path_var(pv), name);
   } else snprintf(full, sizeof full, "%s", name);
   int in = (op & 0xC0) == 0x40, out = (op & 0xC0) == 0x80;
   Obj o; err_t e = resolve(full, &o, !out, 0);
@@ -657,6 +671,7 @@ static err_t os_gbpb(void) {
       if (r == 8) rec = nl + 1;
       else if (r == 9) rec = nl + 1;
       else if (r == 10) rec = (20 + nl + 1 + 3) & ~3u;
+      else if (r == 12) rec = (24 + nl + 1 + 3) & ~3u;
       else rec = (29 + nl + 1 + 3) & ~3u;
       if (at + rec > buf + size) break;
       if (!inside) catinfo(&child, &c);
@@ -665,10 +680,9 @@ static err_t os_gbpb(void) {
       else if (r == 10) { mem_wr32(at, c.load); mem_wr32(at + 4, c.exec); mem_wr32(at + 8, c.len); mem_wr32(at + 12, c.attr); mem_wr32(at + 16, c.kind); mem_write(at + 20, ro, nl + 1); }
       else {
         mem_wr32(at, c.load); mem_wr32(at + 4, c.exec); mem_wr32(at + 8, c.len); mem_wr32(at + 12, c.attr); mem_wr32(at + 16, c.kind);
-        mem_wr32(at + 20, 0);
-        mem_wr32(at + 24, c.exec); mem_wr8(at + 28, (uint8_t)(c.load & 0xFF));
-        if (r == 12) { mem_wr32(at + 24, c.type == TYPE_DIR ? 0x1000 : c.type); mem_write(at + 29, ro, nl + 1); rec = (29 + nl + 1 + 3) & ~3u; }
-        else mem_write(at + 29, ro, nl + 1);
+        /* 12: the file type, then the name; 11: the system internal name, the five-byte date stamp, then the name. */
+        if (r == 12) { mem_wr32(at + 20, c.type == TYPE_DIR ? 0x1000 : c.type); mem_write(at + 24, ro, nl + 1); }
+        else { mem_wr32(at + 20, 0); mem_wr32(at + 24, c.exec); mem_wr8(at + 28, (uint8_t)(c.load & 0xFF)); mem_write(at + 29, ro, nl + 1); }
       }
       at += rec; count++;
     }
@@ -768,13 +782,6 @@ static void put_cat(const Cat *c, int with_type) {
   if (with_type) cpu.r[6] = c->kind == 2 ? TYPE_DIR : c->kind ? c->type : 0;
 }
 
-/* A path variable's name (Run$Path) as the prefix that uses it (Run), in place. */
-static const char *path_var(char *v) {
-  size_t l = strlen(v);
-  if (l > 5 && !strcasecmp(v + l - 5, "$Path")) v[l - 5] = 0;
-  return v;
-}
-
 static err_t os_file(void) {
   uint32_t r = cpu.r[0] & 0xFF;
   char name[1024]; mem_str(name, sizeof name, cpu.r[1], 0);
@@ -858,6 +865,7 @@ static err_t canonical(const char *name, char *out, int size) {
   out[l < size ? l : size - 1] = 0;
   return 0;
 }
+err_t fs_canonical(const char *name, char *out, int size) { return canonical(name, out, size); }
 
 static uint32_t type_from_string(const char *s, int *ok) {
   *ok = 1;

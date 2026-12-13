@@ -276,7 +276,8 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
   }, 60_000);
 
   // A 26-bit program run by Aemulor (AemuExecute enters its module with the command as the start code's parameters),
-  // on the 26-bit C library it carries, loaded into its own world; beside a 26-bit module of our own, loaded first (the
+  // on the 26-bit C library it carries, which it loads into its own world when it starts (it lists the directory in
+  // ResourceFS with OS_GBPB 12); beside a 26-bit module of our own, loaded first (the
   // two keep to different space below 64 MiB).
   it.skipIf(!existsSync(aemulor) || !have26)("runs makegen under Aemulor (skipped without it)", () => {
     const ae = join(dir, "aemg");
@@ -286,13 +287,56 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     writeFileSync(join(ae, "Aemulor,ffa"), readFileSync(aemulor));
     writeFileSync(join(ae, "makegen,ff8"), readFileSync(new URL("makegen,ff8", old)));
     writeFileSync(join(ae, "Test26,ffa"), Buffer.from(TEST26, "base64"));
-    writeFileSync(join(ae, "Go,feb"), "RMLoad Test26\nTest26\nRMLoad Aemulor\nAemuExecute RMLoad Resources:$.Resources.Aemulor.Modules.CLib\nDir $.mg\n" +
-      "AemuExecute $.makegen -l link -m Makefile -s src -p demo -f via\n");
-    const r = runNative(ae, ["Obey", "Go"]);
+    writeFileSync(join(ae, "Go,feb"), "RMLoad Test26\nTest26\nRMLoad Aemulor\nDir $.mg\nAemuExecute $.makegen -l link -m Makefile -s src -p demo -f via\n");
+    const r = runNative(ae, ["Obey", "Go"], { RISCOS_CHOICES: join(ae, "Choices") });
     expect(r.status).toBe(0);
     expect(r.stdout).toContain("Init26\nCommand26\n");
     expect(r.stdout).toContain("Added member 'asm'");
     expect(readFileSync(join(ae, "mg/via,fff"), "utf8").split("\n").filter(Boolean).sort()).toEqual(["o.asm", "o.main"]);
+  }, 60_000);
+
+  // Aemulor in every process, as RISC OS's PreDesk has it: loaded at each start from Choices:Boot.PreDesk, and given
+  // only the applications listed in Choices:Emulated; the other 26-bit programs run on the personality's own support.
+  // The Wimp's 26-bit test application, its header made as a later linker writes it (no-ops for the decompression and
+  // relocation calls, address mode 26), which Aemulor takes as certainly 26-bit; started as the desktop starts it.
+  it.skipIf(!existsSync(aemulor) || !have26)("gives Aemulor, loaded in every process, only the applications listed for it (skipped without it)", () => {
+    const ae = join(dir, "aepd");
+    cpSync(new URL("!WTest/", old), join(ae, "!WTest"), { recursive: true });
+    const image = join(ae, "!WTest/!RunImage,ff8"), aif = readFileSync(image);
+    aif.writeUInt32LE(0xE1A00000, 0); aif.writeUInt32LE(0xE1A00000, 4); aif.writeUInt32LE(26, 0x30);
+    writeFileSync(image, aif);
+    writeFileSync(join(ae, "s"), "null\nnull\nquit\n");
+    const start = (predesk: boolean, list?: string) => {
+      rmSync(join(ae, "Choices"), { recursive: true, force: true });
+      mkdirSync(join(ae, "Choices/Boot/PreDesk"), { recursive: true });
+      if (predesk) writeFileSync(join(ae, "Choices/Boot/PreDesk/Aemulor,ffa"), readFileSync(aemulor));
+      if (list !== undefined) writeFileSync(join(ae, "Choices/Emulated"), list);
+      const log = join(ae, "log");
+      const r = runNative(ae, ["-run", join(ae, "!WTest/!Run,feb")],
+        { RISCOS_TRACE: "1", RISCOS_WIMP: "record", RISCOS_WIMP_LOG: log, RISCOS_WIMP_SCRIPT: join(ae, "s"), RISCOS_CHOICES: join(ae, "Choices") });
+      expect(r.status).toBe(0);
+      expect(readFileSync(log, "latin1")).toContain('Wimp_Initialise version 200, "Test"');
+      return { aemulor: r.stderr.includes("initialising Aemulor"), ours: /running \S*!RunImage,ff8 \(26-bit\)/.test(r.stderr) };
+    };
+    expect(start(false, "*.!WTest\n")).toEqual({ aemulor: false, ours: true });
+    expect(start(true)).toEqual({ aemulor: true, ours: true });
+    expect(start(true, "| Aemulor's\n*.!WTest\n")).toEqual({ aemulor: true, ours: false });
+  }, 120_000);
+
+  // What Aemulor reads as RISC OS lays it out: OS_GBPB 12's entries (the file type at 20, the name at 24), OS_Find
+  // through a path variable named in R2, a name that a space ends, and the length word before a ROM module.
+  it("answers OS_GBPB 12, OS_Find with a path variable, and a ROM module's length word as RISC OS does", () => {
+    mkdirSync(join(dir, "gb"), { recursive: true });
+    writeFileSync(join(dir, "gb", "one,ffb"), "");
+    writeFileSync(join(dir, "gbpb,fff"), [
+      "DIM b% 256", 'SYS "OS_GBPB",12,"$.gb",b%,1,0,256,"*" TO ,,,n%',
+      's$="":j%=b%+24:WHILE ?j%>31:s$+=CHR$(?j%):j%+=1:ENDWHILE', 'PRINT n%;" &";~b%!20;" ";s$',
+      'OSCLI "Set Gb$Path $.gb."', 'SYS "OS_Find",&42,"one ","Gb$Path" TO h%', 'IF h% THEN PRINT "found":SYS "OS_Find",0,h% ELSE PRINT "not found"',
+      'SYS "OS_Module",18,"BASIC" TO ,,,m%', "PRINT m%!-4 > 10000", "",
+    ].join("\n"));
+    const r = runNative(dir, ["-quit", "gbpb"]);
+    expect(r.stderr).toBe("");
+    expect(r.stdout).toBe("Program renumbered\n         1 &FFB one\nfound\n        -1\n");
   }, 60_000);
 
   it("draws a Draw file with DrawFile_Render, and DrawFile_BBox answers", () => {

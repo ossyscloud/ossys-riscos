@@ -4,6 +4,7 @@
 #include "kernel.h"
 #include "addon.h"
 #include <ctype.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -108,26 +109,143 @@ err_t cli_run_file(const char *name, const char *tail) {
   }
 }
 
+/* The user's PreDesk, as RISC OS's !Boot.Choices.Boot.PreDesk: the modules in Choices:Boot.PreDesk are loaded, in the
+ * order of their names, when a riscos process starts (each task is one), before its first command, so that a module
+ * such as an emulator is in every task. One that will not load is reported and the rest still load. Without the
+ * directory this is one lookup of a name. */
+void cli_predesk(void) {
+  char host[2048]; uint32_t type;
+  if (fs_resolve("Choices:Boot.PreDesk", host, sizeof host, &type, 1)) return;
+  DIR *d = opendir(host); if (!d) return;
+  char **names = 0; int n = 0; struct dirent *de;
+  while ((de = readdir(d))) {
+    char p[4200]; snprintf(p, sizeof p, "%s/%s", host, de->d_name);
+    if (de->d_name[0] == '.' || !fs_type_of_host(p, &type) || type != 0xFFA) continue;
+    names = realloc(names, sizeof *names * (size_t)(n + 1)); names[n++] = strdup(p);
+  }
+  closedir(d);
+  for (int i = 1; i < n; i++) for (int j = i; j > 0 && strcasecmp(names[j - 1], names[j]) > 0; j--) { char *t = names[j]; names[j] = names[j - 1]; names[j - 1] = t; }
+  for (int i = 0; i < n; i++) {
+    char ro[2100], cmd[2200]; fs_ro_name(names[i], ro, sizeof ro);
+    snprintf(cmd, sizeof cmd, "RMLoad %s", ro);
+    err_t e = cli_vectored(cmd);
+    if (e) fprintf(stderr, "riscos: PreDesk: %s: %s\n", ro, errmsg(e));
+    free(names[i]);
+  }
+  free(names);
+}
+
 /* Obey files in progress. A command in one may start an application, which leaves the C stack behind (enter_user); when
  * it ends by OS_Exit the kernel comes back here to go on with the next line, as RISC OS's Obey module does with an exit
  * handler of its own (an !Run's "Run Edit:Export", a BASIC program, before "Desktop_Edit"). An error ends them all. */
+static int is_builtin(const char *word);
+
 typedef struct { uint8_t *text; uint32_t len, at; int verbose; char dir[1024], args[2048]; } ObeyFrame;
 static ObeyFrame obey_stack[16]; static int obey_depth;
 
 void obey_abandon(int base) { while (obey_depth > base) free(obey_stack[--obey_depth].text); }
 int obey_pending(void) { return obey_depth > 0; }
 
-/* A line of an Obey file, as RISC OS's Obey gives it to OS_CLI: through CliV when a module has claimed it (an
- * emulator that takes the programs it runs), else to the command interpreter. */
-static err_t obey_line(const char *cmd) {
-  if (!vector_has_claimants(5)) return os_cli(cmd);
+/* Programs for an emulator of 26-bit RISC OS that a module may have claimed CliV for (Aemulor, say). The personality
+ * runs 26-bit programs itself, and a command that runs one is not offered to the claimant unless the user has listed
+ * the program in Choices:Emulated: a text file, a name a line (with * and # as wildcards; | starts a comment), matched
+ * against the program's canonical name and each directory it lies in, so that *.!App names an application wherever it
+ * is. Asked only when CliV has a claimant, and read only when the command runs a 26-bit program. */
+static int listed_for_emulator(const char *host) {
+  uint8_t *d; uint32_t len;
+  if (fs_read_all("Choices:Emulated", &d, &len)) return 0;
+  char ro[2100], canon[2100];
+  fs_ro_name(host, ro, sizeof ro);
+  int found = 0;
+  if (!fs_canonical(ro, canon, sizeof canon))
+    for (uint32_t i = 0; i < len && !found;) {
+      uint32_t e = i; while (e < len && d[e] != '\n' && d[e] != '\r') e++;
+      char pat[1024]; uint32_t n = e - i < sizeof pat - 1 ? e - i : sizeof pat - 1; memcpy(pat, d + i, n); pat[n] = 0;
+      i = e + 1;
+      char *p = pat; while (*p == ' ' || *p == '\t') p++;
+      size_t pl = strlen(p); while (pl && (p[pl - 1] == ' ' || p[pl - 1] == '\t')) p[--pl] = 0;
+      if (!*p || *p == '|') continue;
+      char cp[2100];
+      if (!strpbrk(p, "*#") && !fs_canonical(p, cp, sizeof cp)) p = cp;     /* a name of an object that is there */
+      char c[2100]; snprintf(c, sizeof c, "%s", canon);
+      for (;;) {                                  /* the program, then each directory it is in */
+        if (fs_wild(p, c)) { found = 1; break; }
+        char *dot = strrchr(c, '.'); if (!dot || dot[-1] == '$' || dot[-1] == ':') break;
+        *dot = 0;
+      }
+    }
+  free(d);
+  return found;
+}
+
+/* Whether a host file is a 26-bit program that the personality would run itself: an AIF image whose header says 26
+ * bits (as *Run reads it), or a module that does not say it is 32-bit. */
+static int own26_file(const char *host, uint32_t type) {
+  if (type == 0xFFA) return module_file_is26(host);
+  if (type != 0xFF8 || getenv("RISCOS_32BIT")) return 0;
+  if (getenv("RISCOS_26BIT")) return 1;
+  int fd = open(host, O_RDONLY); if (fd < 0) return 0;
+  uint8_t h[0x34]; ssize_t n = read(fd, h, sizeof h); close(fd);
+  if (n < (ssize_t)sizeof h) return 0;
+  uint32_t swi = (uint32_t)h[16] | (uint32_t)h[17] << 8 | (uint32_t)h[18] << 16 | (uint32_t)h[19] << 24;
+  return swi == 0xEF000011u && h[0x30] != 32;
+}
+
+/* Whether a command is offered to a claimant of CliV: not when it runs (by *Run, *Filer_Run, *RMLoad, *RMRun,
+ * *RMEnsure's command or a file's name) a 26-bit program that the personality runs itself and the user has not listed
+ * for the emulator. Everything else is, as RISC OS offers it, and so is all that a *command of the claimant's own runs
+ * (AemuExecute's command is an explicit request for the emulator). */
+int cli_claimant_depth;
+
+int cli_offer(const char *line) {
+  if (!own26() || cli_claimant_depth) return 1;   /* (RISCOS$26Bit Off, or within the emulator's own command) */
+  char w[1024]; const char *r = line;
+  for (int depth = 0; depth < 4; depth++) {
+    while (*r == ' ' || *r == '*') r++;
+    if (*r == '%') r++;
+    if (*r == '/') r++;
+    else {
+      r = split(r, w, sizeof w);
+      if (!strcasecmp(w, "RMEnsure")) { r = split(r, w, sizeof w); r = split(r, w, sizeof w); continue; }
+      int named = !strcasecmp(w, "Run") || !strcasecmp(w, "Filer_Run") || !strcasecmp(w, "RMLoad") || !strcasecmp(w, "RMRun");
+      if (!named) {
+        char av[300]; snprintf(av, sizeof av, "Alias$%s", w);
+        if (!*w || vars_get(av, 0) || module_has_command(w)) return 1;
+        if (is_builtin(w)) return 1;
+        r = line; while (*r == ' ' || *r == '*') r++;   /* the command is a file's name */
+      }
+    }
+    split(r, w, sizeof w);
+    char x[1024]; int l;
+    if (strchr(w, '<') && !gstrans(w, x, sizeof x - 1, 0x80000000, &l)) { x[l] = 0; snprintf(w, sizeof w, "%s", x); }
+    char host[2048], rp[1100]; uint32_t type;
+    snprintf(rp, sizeof rp, "Run:%s", w);
+    if ((strchr(w, ':') || fs_resolve(rp, host, sizeof host, &type, 1)) && fs_resolve(w, host, sizeof host, &type, 1)) return 1;
+    return !own26_file(host, type) || listed_for_emulator(host);
+  }
+  return 1;
+}
+
+/* CliV's default routine, the command interpreter, keeping the registers of the vector's caller but for the results. */
+err_t cli_default(void *line) {
+  uint32_t regs[13]; memcpy(regs, cpu.r, sizeof regs);
+  err_t e = os_cli((const char *)line);
+  memcpy(cpu.r, regs, sizeof regs);
+  return e;
+}
+
+/* A command as RISC OS's OS_CLI takes it: through CliV when a module has claimed it (an emulator that takes the
+ * programs it runs), else to the command interpreter. Obey files' lines, the command a process starts with and a
+ * task started in this process go so. */
+err_t cli_vectored(const char *cmd) {
+  if (!vector_has_claimants(5) || !cli_offer(cmd)) return os_cli(cmd);
   uint32_t n = (uint32_t)strlen(cmd) + 1, b = heap_alloc(SYSHEAP_BASE, n);
   if (!b) return os_cli(cmd);
   mem_write(b, cmd, n);
   uint32_t regs[13]; memcpy(regs, cpu.r, sizeof regs);
   cpu.r[0] = b;
   err_t e;
-  if (call_vector(5)) e = (cpu.cpsr & PSR_V) ? cpu.r[0] : 0;
+  if (call_vector_through(5, cli_default, (void *)cmd)) e = (cpu.cpsr & PSR_V) ? cpu.r[0] : 0;
   else e = os_cli(cmd);
   memcpy(cpu.r, regs, sizeof regs);
   heap_free(SYSHEAP_BASE, b);
@@ -147,7 +265,7 @@ static err_t obey_run(int base) {
     /* substitute_args appends the unused arguments; an Obey line takes only what it names. */
     if (!strchr(line, '%') || substitute_obey(f->args, line, cmd, sizeof cmd)) snprintf(cmd, sizeof cmd, "%s", line);
     if (f->verbose) printf_vdu("%s\n", cmd);
-    err_t e = obey_line(cmd);
+    err_t e = cli_vectored(cmd);
     if (e) { obey_abandon(base); return e; }
   }
   return 0;
@@ -399,6 +517,11 @@ static const struct { const char *name; Cmd fn; } commands[] = {
   { "WimpTask", c_wimptask },
   { 0, 0 },
 };
+
+static int is_builtin(const char *word) {
+  for (int i = 0; commands[i].name; i++) if (!strcasecmp(commands[i].name, word)) return 1;
+  return 0;
+}
 
 err_t os_cli(const char *line) {
   char buf[1024]; snprintf(buf, sizeof buf, "%s", line);

@@ -141,6 +141,7 @@ int main(int argc, char **argv) {
     static const char *core[] = { "Messages", "MessageTrans", "TerritoryManager", "UK", 0 };
     for (int k = 0; core[k]; k++) { err_t e = module_ensure(core[k]); if (e && verbose) fprintf(stderr, "[riscos] %s: %s\n", core[k], errmsg(e)); }
     modules_no_lazy = 0;
+    cli_predesk();
   } else if (verbose) fprintf(stderr, "[riscos] no RISC OS modules found: set RISCOS_MODULES\n");
   struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
   int status = kernel_main(*command ? command : 0);

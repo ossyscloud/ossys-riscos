@@ -236,7 +236,9 @@ static err_t insert(Mod *m, const uint8_t *data, uint32_t len, const char *tail)
     if (!own26()) return mkerr(0x10D, "Module '%s' is not 32-bit compatible", m->title);
     err_t e = mod26_area(); if (e) return e;
   }
-  if (m->romaddr) { b = m->romaddr; mem_map(b, len); }
+  /* A ROM module is preceded by its length (plus the word's own 4), as the ROM's module chain is laid out: what reads
+   * a module's size from the word before it, as from an RMA block's, finds it so (Aemulor copying BASIC). */
+  if (m->romaddr) { b = m->romaddr; mem_map(b - 4, len + 4); mem_wr32(b - 4, len + 4); }
   else if (!(b = heap_alloc(m->is26 ? MOD26_BASE : RMA_BASE, len))) return mkerr(0x184, "Not enough room in the RMA for %s", m->title);
   mem_write(b, data, len);
   m->base = b;
@@ -320,6 +322,21 @@ static int says_32bit(const uint8_t *d, uint32_t len) {
   }
   uint32_t f = le32(d + 0x30);
   return f + 4 <= len && (le32(d + f) & 1);
+}
+
+/* Whether a module file is a 26-bit one (it does not say it is 32-bit). */
+int module_file_is26(const char *host) {
+  uint32_t len; uint8_t *d = read_host(host, &len);
+  if (!d) return 0;
+  int r = !says_32bit(d, len);
+  free(d);
+  return r;
+}
+
+/* Whether a module, loaded or not, offers a *command of this name. */
+int module_has_command(const char *name) {
+  for (int i = 0; i < nmods; i++) for (int k = 0; k < mods[i].ncmds; k++) if (!strcasecmp(mods[i].cmds[k], name)) return 1;
+  return 0;
 }
 
 err_t module_load_file(const char *host, const char *tail, uint32_t *base) {
@@ -424,7 +441,12 @@ int module_find_command(const char *name, err_t *e, const char *tail) {
         mem_write(t, tail, (uint32_t)strlen(tail)); mem_wr8(t + (uint32_t)strlen(tail), 13);
         uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs);
         cpu.r[0] = t; cpu.r[1] = (uint32_t)count; cpu.r[12] = m->pw;
+        /* A command of a module that has claimed CliV (an emulator's AemuExecute): what it runs is its own, all of it
+         * offered to it (cli_offer). */
+        int claimant = vector_claimed_in(5, m->base, m->base + mem_rd32(m->base - 4));
+        cli_claimant_depth += claimant;
         uint32_t psr = call_arm(m->base + code, MODE_SVC);
+        cli_claimant_depth -= claimant;
         *e = (psr & PSR_V) ? cpu.r[0] : 0;
         memcpy(cpu.r, regs, sizeof regs);
         heap_free(SYSHEAP_BASE, t);

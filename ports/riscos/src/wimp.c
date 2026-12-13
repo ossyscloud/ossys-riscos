@@ -1311,7 +1311,7 @@ err_t swi_wimp(uint32_t n) {
       str_at(cpu.r[0], s1, sizeof s1);
       if (cli_loads_module(s1)) {                                 /* (a module: this task's, so loaded here) */
         wlog("Wimp_StartTask \"%s\" (a module, here)", s1);
-        err_t e = os_cli(s1); cpu.r[0] = 0; return e;
+        err_t e = cli_vectored(s1); cpu.r[0] = 0; return e;
       }
       uint32_t t = tasks_start(s1);
       wlog("Wimp_StartTask \"%s\"%s", s1, t ? "" : " (not started)");

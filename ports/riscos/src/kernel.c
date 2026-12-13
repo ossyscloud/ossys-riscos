@@ -885,33 +885,59 @@ static err_t os_vector(uint32_t n) {
   return 0;
 }
 
+/* Whether a vector has a claimant whose routine lies between lo and hi (a module's code). */
+int vector_claimed_in(uint32_t vec, uint32_t lo, uint32_t hi) {
+  for (int i = 0; i < nclaims; i++) if (claims[i].vec == vec && claims[i].code >= lo && claims[i].code < hi) return 1;
+  return 0;
+}
+
 int vector_has_claimants(uint32_t vec) {
   for (int i = 0; i < nclaims; i++) if (claims[i].vec == vec) return 1;
   return 0;
 }
 
-int call_vector(uint32_t vec) {
+/* Through a vector's claimants, newest first, then (when none claims it) its default routine: dflt, in C, with
+ * cpu.r[], as RISC OS's own routine at the chain's end. The return address is pushed once, as RISC OS's kernel pushes
+ * it: a claimant claims the call by pulling it, and one that passes the call on may first push an address of its own,
+ * to see the results (an emulator watching OS_CLI does): the default routine's return then pulls that, as RISC OS's
+ * does. Returns 1 when the call was claimed, or the default routine ran so: its results are in cpu.r[] (an error as V
+ * set and r0). Returns 0 when the caller is to do the default itself (no dflt given, nothing pushed). */
+int call_vector_through(uint32_t vec, err_t (*dflt)(void *), void *arg) {
   uint32_t saved_pc = cpu.r[15], saved_mode = cpu.cpsr & 0x1F, saved_r12 = cpu.r[12];
   arm_set_mode(&cpu, MODE_SVC);
   uint32_t saved_r14 = cpu.r[14];
+  cpu.r[13] -= 4; uint32_t slot = cpu.r[13]; mem_wr32(slot, TRAP_ADDR(TRAP_VEC_CLAIM));
   int claimed = 0;
   for (int i = nclaims - 1; i >= 0 && !claimed; i--) {
     if (claims[i].vec != vec) continue;
-    cpu.r[13] -= 4; mem_wr32(cpu.r[13], TRAP_ADDR(TRAP_VEC_CLAIM));
     int m26 = is_mod26(claims[i].code);
     arm_set_mode(&cpu, m26 ? MODE_SVC26 : MODE_SVC);
     cpu.r[12] = claims[i].r12; cpu.r[15] = claims[i].code;
     cpu.r[14] = m26 ? arm_r15_26(&cpu, TRAP_ADDR(TRAP_VEC_PASS)) : TRAP_ADDR(TRAP_VEC_PASS);
     vec_claimed = 0;
     arm_run(&cpu);
-    if (vec_claimed) claimed = 1; else cpu.r[13] += 4;
+    if (vec_claimed) claimed = 1;
     if (i > nclaims) i = nclaims;
   }
+  if (!claimed && cpu.r[13] != slot && dflt) {
+    /* Passed on with a routine pushed: the default routine, then its return pulls the routine, which ends by pulling
+     * the address pushed first. */
+    err_t e = dflt(arg);
+    if (e) { cpu.r[0] = e; cpu.cpsr |= PSR_V; } else cpu.cpsr &= ~PSR_V;
+    uint32_t to = mem_rd32(cpu.r[13]); cpu.r[13] += 4;
+    arm_set_mode(&cpu, is_mod26(to) ? MODE_SVC26 : MODE_SVC);
+    cpu.r[15] = to & (arm_is26(&cpu) ? PC26_MASK : ~3u);
+    vec_claimed = 0;
+    arm_run(&cpu);
+    claimed = 1;
+  }
+  if (!claimed) cpu.r[13] = slot + 4;
   cpu.r[14] = saved_r14;
   arm_set_mode(&cpu, saved_mode);
   cpu.r[15] = saved_pc; cpu.r[12] = saved_r12;
   return claimed;
 }
+int call_vector(uint32_t vec) { return call_vector_through(vec, 0, 0); }
 
 /* OS_ReadSysInfo 6: the kernel's words that others share (the C library's, the IRQ semaphore, the
  * monotonic time's) live in a page of ours; the rest are none. */
@@ -998,9 +1024,10 @@ static err_t swi_os(uint32_t n) {
     case 0x56: case 0x3F: case 0x5A: case 0x5D:
       return swi_vdu(n);
     case 0x05: {                                            /* OS_CLI keeps the caller's registers */
-      /* Through CliV first, whose default owner is the command interpreter below: a claimant may take the line. */
-      if (vector_has_claimants(5) && call_vector(5)) return (cpu.cpsr & PSR_V) ? cpu.r[0] : 0;
+      /* Through CliV first, whose default owner is the command interpreter below: a claimant may take the line (one
+       * that runs a 26-bit program the personality runs itself is not offered unless listed: cli_offer). */
       char s[1024]; mem_str(s, sizeof s, cpu.r[0], 0);
+      if (vector_has_claimants(5) && cli_offer(s) && call_vector_through(5, cli_default, s)) return (cpu.cpsr & PSR_V) ? cpu.r[0] : 0;
       uint32_t regs[13]; memcpy(regs, cpu.r, sizeof regs);
       err_t e = os_cli(s);
       memcpy(cpu.r, regs, sizeof regs);
@@ -1185,6 +1212,7 @@ int kernel_main(const char *command) {
   top_by_exit = 0;
   if (k == TOP_SUPERVISOR) {
     obey_abandon(0);
+    cli_claimant_depth = 0;
     fs_close_all();
     ncallbacks = 0;
     if (oneshot) { vdu_flush(); return top_status; }
@@ -1193,7 +1221,7 @@ int kernel_main(const char *command) {
   if (k == TOP_START && command) {
     oneshot = 1;
     snprintf(env_cmdline, sizeof env_cmdline, "%s", command);
-    err_t e = os_cli(command);
+    err_t e = cli_vectored(command);
     vdu_flush();
     if (e) { fprintf(stderr, "%s\n", errmsg(e)); return 1; }
     return 0;
