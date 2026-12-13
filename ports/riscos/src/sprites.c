@@ -21,7 +21,7 @@ typedef struct {
   uint32_t mode;
 } Spr;
 
-static uint32_t sys_area;        /* the system sprite area, in the RMA when first wanted */
+static uint32_t sys_area;        /* the system sprite area (dynamic area 3), once it has been wanted */
 static uint32_t selected;        /* the sprite SpriteOp 24 selected (for PLOT &E8 and SpriteOp 28) */
 static struct { uint32_t op, area, sprite, save; } out_state;   /* where output goes: sprite 0 is the screen */
 
@@ -110,11 +110,19 @@ static uint32_t spr_rgb(const Spr *s, uint32_t p) {
 
 /* ------------------------------------------------------------------------------------------------ areas */
 
+/* The system sprite area is dynamic area 3, its control block at the area's base with the area's size as its own. It
+ * is empty until first wanted, and then 256 KiB unless something has sized it. */
+uint32_t sprite_area_size(void) { return sys_area ? mem_rd32(sys_area) : 0; }
+uint32_t sprite_area_used(void) { uint32_t f = sys_area ? mem_rd32(sys_area + 12) : 0; return f <= 16 ? 0 : f; }
+void sprite_area_set(uint32_t size) {
+  if (!size && !sys_area) return;
+  mem_map(SPRITE_DA_BASE, size ? size : 1);
+  if (!sys_area) { sys_area = SPRITE_DA_BASE; mem_wr32(sys_area + 4, 0); mem_wr32(sys_area + 8, 16); mem_wr32(sys_area + 12, 16); }
+  mem_wr32(sys_area, size);
+}
+
 static uint32_t system_area(void) {
-  if (!sys_area) {
-    sys_area = heap_alloc(RMA_BASE, 256 * 1024);
-    mem_wr32(sys_area, 256 * 1024); mem_wr32(sys_area + 4, 0); mem_wr32(sys_area + 8, 16); mem_wr32(sys_area + 12, 16);
-  }
+  if (!sprite_area_size()) sprite_area_set(256 * 1024);
   return sys_area;
 }
 

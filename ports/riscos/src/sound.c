@@ -335,6 +335,9 @@ err_t swi_sound0(uint32_t num) {
   if (!lin[127]) for (int m = 0, v = 0; m < 128; m++) { lin[m] = (int16_t)v; v += 1 << (m >> 4); }
   switch (num - 0x40140u) {
     case 0: {                                                     /* Sound_Configure */
+      /* In a ROM the channel handler (SoundChannels) is there from the start, and a voice module asks for it here
+       * (R3) as it starts: so it is started first, unless it is what is asking. */
+      if (!r[3]) module_ensure("SoundChannels");                 /* (nothing when it is there, or starting) */
       uint32_t old[5] = { 1u << log2n, buflen, period, level1, level2 };
       uint32_t was_rate = rate1024, was_len = buflen;
       if (r[0]) {

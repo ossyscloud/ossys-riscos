@@ -44,6 +44,15 @@
 #define SOUND_WS      0xFAFF4000u
 #define SOUND_WS_SIZE 0x00004000u
 #define DA_BASE       0x40000000u   /* dynamic areas, from here up */
+/* The system's numbered areas of their own (the screen is at SCREEN_BASE): 3 the system sprites, 5 the RAM disc,
+ * each mapped as it grows; 6 the free pool, which is never mapped (its base is only what it reports). */
+#define SPRITE_DA_BASE  0x32000000u
+#define SPRITE_DA_MAX   0x01000000u
+#define RAMDISC_DA_BASE 0x38000000u
+#define RAMDISC_DA_MAX  0x08000000u
+#define FREEPOOL_BASE   0xE0000000u
+#define PAGE4K          0x1000u
+#define RAM_TOTAL       0x04000000u   /* 16,384 pages of 4 KiB, as OS_ReadMemMapInfo says */
 #define KPAGE         0x00007000u   /* the kernel's trampolines (stop traps, default handlers, the HAL): 4 KiB */
 /* SWI OS_Exit: the return address a program is entered with, so that one ending with MOV pc, lr exits. */
 #define KEXIT         (KPAGE + 0x720u)
@@ -154,6 +163,7 @@ void fs_ro_name(const char *host, char *out, int size);   /* a host path as a RI
 err_t fs_load(const char *roname, uint32_t addr, uint32_t *size, uint32_t *type);
 err_t fs_read_all(const char *roname, uint8_t **data, uint32_t *len);
 err_t fs_type(const char *roname, uint32_t *type, int *is_res);
+err_t fs_load_exec(const char *roname, uint32_t *load, uint32_t *exec);   /* an untyped file's addresses */
 err_t fs_canonical(const char *name, char *out, int size);   /* as OS_FSControl 37 gives it */
 int fs_wild(const char *pat, const char *s);              /* * and #, without regard to case */
 void fs_close_all(void);
@@ -203,6 +213,7 @@ int kernel_main(const char *command);  /* runs a command (or the supervisor when
 err_t kernel_mode_variable(uint32_t var, uint32_t *out);
 void kernel_note_escape(void);
 void set_app_end(uint32_t end);
+uint32_t free_pool(void);           /* the free pool's size (dynamic area 6) */
 err_t swi_heap_sort(uint32_t n);
 void vars_init(void);
 void vars_show(const char *pat, void (*out)(const char *));

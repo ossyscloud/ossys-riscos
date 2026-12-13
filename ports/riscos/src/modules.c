@@ -27,6 +27,7 @@ typedef struct Mod {
   uint32_t romaddr;       /* where it ran in the ROM: it is put back there (some hold addresses within themselves) */
   int loading;
   int is26;               /* a 26-bit module: its code in the 26-bit modules' heap, entered in the 26-bit SVC mode */
+  int instances;          /* instantiations made beyond the first (OS_Module 14): all share the one workspace */
 } Mod;
 
 static Mod *mods; static int nmods;
@@ -212,6 +213,7 @@ void modules_init(const char *dir) {
 }
 
 /* Initialises a module that is in memory. */
+static uint32_t init_instance;     /* R11 for an initialisation: the instantiation's number, 0 for the first */
 static err_t init_module(Mod *m, const char *tail) {
   if (!m->pw) { m->pw = heap_alloc(SYSHEAP_BASE, 4); mem_wr32(m->pw, 0); }
   uint32_t init = hdr(m, 4);
@@ -219,7 +221,7 @@ static err_t init_module(Mod *m, const char *tail) {
   uint32_t env = 0;
   if (tail && *tail) { env = heap_alloc(SYSHEAP_BASE, (uint32_t)strlen(tail) + 1); mem_write(env, tail, (uint32_t)strlen(tail) + 1); }
   uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs);
-  cpu.r[10] = env; cpu.r[11] = 0; cpu.r[12] = m->pw;
+  cpu.r[10] = env; cpu.r[11] = init_instance; cpu.r[12] = m->pw;
   if (verbose) fprintf(stderr, "[riscos] initialising %s\n", m->title);
   uint32_t psr = call_arm(m->base + init, MODE_SVC);
   err_t e = (psr & PSR_V) ? cpu.r[0] : 0;
@@ -599,7 +601,19 @@ err_t swi_modules(uint32_t n) {
       if (!m) return mkerr(0x102, "Module '%s' not found", name);
       /* A module that is starting is not in the chain yet (the ROM applications' wrapper counts its instances so). */
       if (r == 18 && m->loading) return mkerr(0x102, "Module '%s' not found", name);
-      if (r == 4) { if (m->base) { uint32_t fin = hdr(m, 8); if (fin) { uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs); cpu.r[10] = 0; cpu.r[12] = m->pw; call_arm(m->base + fin, MODE_SVC); memcpy(cpu.r, regs, sizeof regs); } if (!m->romaddr) heap_free(m->is26 ? MOD26_BASE : RMA_BASE, m->base); m->base = 0; } return 0; }
+      /* Instantiations (module%name), as far as one at a time: a new one ends the one there was and starts afresh, and
+       * deleting one of several leaves the module, so a program that makes a fresh instance and deletes the old (to
+       * reset the module) has a module started anew. */
+      if (r == 14 && m->base) {
+        uint32_t fin = hdr(m, 8);
+        if (fin) { uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs); cpu.r[10] = 0; cpu.r[12] = m->pw; call_arm(m->base + fin, MODE_SVC); memcpy(cpu.r, regs, sizeof regs); }
+        mem_wr32(m->pw, 0);
+        init_instance = (uint32_t)m->instances + 1;
+        err_t e = init_module(m, ""); init_instance = 0; if (e) return e;
+        m->instances++; return 0;
+      }
+      if (r == 4 && pct && m->instances) { m->instances--; return 0; }
+      if (r == 4) { m->instances = 0; if (m->base) { uint32_t fin = hdr(m, 8); if (fin) { uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs); cpu.r[10] = 0; cpu.r[12] = m->pw; call_arm(m->base + fin, MODE_SVC); memcpy(cpu.r, regs, sizeof regs); } if (!m->romaddr) heap_free(m->is26 ? MOD26_BASE : RMA_BASE, m->base); m->base = 0; } return 0; }
       err_t e = ensure_loaded(m); if (e) return e;
       if (r == 2) { char params[1024] = ""; if (cpu.r[2]) mem_str(params, sizeof params, cpu.r[2], 0); return enter(m, params); }
       if (r == 18) {

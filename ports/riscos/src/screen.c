@@ -149,6 +149,14 @@ static uint32_t pal[256], border;
 static uint8_t font[256][8];
 static int have_font;
 static uint8_t *screen_mem;
+/* The screen's dynamic area (2): its size, and the banks in it, RISC OS's ScreenSize apart from its start: the one
+ * the VDU drivers write (OS_Byte 112) and the one shown (OS_Byte 113), each from 1. */
+static uint32_t scr_area = 0x200000u;
+static int drv_bank = 1, disp_bank = 1;
+/* A bank: the mode's screen, as ScreenSize (mode variable 7) gives it, whether or not the screen is shown yet. */
+static uint32_t bank_size(void) { return ((((uint32_t)cur_mode.xres << cur_mode.log2bpp) / 8 + 3) & ~3u) * (uint32_t)cur_mode.yres; }
+static uint32_t drv_off(void) { return (uint32_t)(drv_bank - 1) * bank_size(); }
+static uint32_t disp_off(void) { return (uint32_t)(disp_bank - 1) * bank_size(); }
 static uint32_t dot_pattern = 0xAAAAAAAAu;
 static int dot_len = 8;
 static int cursor_on = 1;
@@ -400,6 +408,10 @@ static err_t set_mode(const Mode *m) {
     for (uint32_t off = 0; off < SCREEN_MAX; off += PAGE_SIZE) mem_page[(SCREEN_BASE + off) >> PAGE_SHIFT] = aligned + off;
   }
   memset(screen_mem, 0, (size_t)size);
+  /* The area grows to what the mode needs, as RISC OS takes it from the free pool; it never shrinks here. */
+  uint32_t need = ((uint32_t)size + PAGE4K - 1) & ~(PAGE4K - 1);
+  if (need > scr_area) scr_area = need;
+  drv_bank = disp_bank = 1;
   screen_tgt.base = SCREEN_BASE; screen_tgt.w = m->xres; screen_tgt.h = m->yres; screen_tgt.log2bpp = m->log2bpp;
   screen_tgt.xeig = m->xeig; screen_tgt.yeig = m->yeig; screen_tgt.linelen = linelen; screen_tgt.ncolour = m->ncolour;
   screen_tgt.is_screen = 1; screen_tgt.is_mask = 0; screen_tgt.palette = 0;
@@ -469,7 +481,7 @@ void screen_present(int force) {
   if (s->log2bpp <= 3) for (int i = 0; i < 256; i++) { uint32_t c = pal[i]; lut[i] = (c >> 8 & 255) | (c >> 8 & 0xFF00) | (c >> 8 & 0xFF0000) | 0xFF000000u; }
   for (int y = cy0; y < cy1; y++) {
     int row = (int)((int64_t)y * Y / win_h);
-    const uint8_t *src = screen_mem + (size_t)row * s->linelen;
+    const uint8_t *src = screen_mem + disp_off() + (size_t)row * s->linelen;
     uint32_t *dst = conv + (size_t)y * (size_t)win_w;
     for (int x = cx0; x < cx1; x++) {
       int px = X == win_w ? x : (int)((int64_t)x * X / win_w);
@@ -522,13 +534,13 @@ static void scroll_text(int dir) {
   int full = x0 == 0 && x1 == tgt.w - 1 && tgt.is_screen;
   if (dir > 0) {
     for (int r = rtop; r + cellh <= rbot; r++) {
-      if (full) memmove(screen_mem + (size_t)r * tgt.linelen, screen_mem + (size_t)(r + cellh) * tgt.linelen, tgt.linelen);
+      if (full) memmove(screen_mem + drv_off() + (size_t)r * tgt.linelen, screen_mem + drv_off() + (size_t)(r + cellh) * tgt.linelen, tgt.linelen);
       else for (int x = x0; x <= x1; x++) pset(&tgt, x, r, pget(&tgt, x, r + cellh));
     }
     clear_cells(tl, tb, tr, tb);
   } else {
     for (int r = rbot; r - cellh >= rtop; r--) {
-      if (full) memmove(screen_mem + (size_t)r * tgt.linelen, screen_mem + (size_t)(r - cellh) * tgt.linelen, tgt.linelen);
+      if (full) memmove(screen_mem + drv_off() + (size_t)r * tgt.linelen, screen_mem + drv_off() + (size_t)(r - cellh) * tgt.linelen, tgt.linelen);
       else for (int x = x0; x <= x1; x++) pset(&tgt, x, r, pget(&tgt, x, r - cellh));
     }
     clear_cells(tl, tt, tr, tt);
@@ -1022,9 +1034,9 @@ static uint32_t vdu_variable(uint32_t n) {
     case 146: return (uint32_t)(v.px[0] >> tgt.xeig);
     case 147: return (uint32_t)(v.py[0] >> tgt.yeig);
     case 148: case 149:
-      if (tgt.is_screen) { if (!screen_on) screen_activate(); screen_direct = 1; return SCREEN_BASE; }
-      return tgt.base;
-    case 150: return tgt.is_screen ? SCREEN_MAX : tgt.linelen * (uint32_t)tgt.h;
+      if (tgt.is_screen) { if (!screen_on) screen_activate(); screen_direct = 1; return SCREEN_BASE + (n == 148 ? drv_off() : disp_off()); }
+      return n == 148 ? tgt.base : SCREEN_BASE + disp_off();
+    case 150: return scr_area;
     case 151: return (uint32_t)v.gfact;
     case 152: return (uint32_t)v.gbact;
     case 153: return v.gfpix;
@@ -1221,7 +1233,23 @@ err_t screen_osbyte(uint32_t a, uint32_t x, uint32_t y, int *handled) {
       if (sound_live) sound_pump(1);
       if (win_is_open()) win_wait_frame(40);
       return 0;
-    case 106: case 112: case 113: case 114: return 0;
+    case 112: case 113: {                    /* the VDU drivers' bank, the bank shown: 0 is 1; one past the area is ignored */
+      if (!screen_on) screen_activate();       /* (the screen there first, in its mode, as RISC OS's always is) */
+      int old = a == 112 ? drv_bank : disp_bank, want = x ? (int)x : 1;
+      cpu.r[1] = (uint32_t)old;
+      if ((uint64_t)want * bank_size() > scr_area || want == old) return 0;
+      if (a == 112) {
+        drv_bank = want; screen_tgt.base = SCREEN_BASE + drv_off();
+        if (tgt.is_screen) tgt.base = screen_tgt.base;
+      } else {
+        disp_bank = want;
+        screen_damage(0, 0, cur_mode.xres - 1, cur_mode.yres - 1);
+      }
+      return 0;
+    }
+    case 250: cpu.r[1] = (uint32_t)drv_bank; return 0;
+    case 251: cpu.r[1] = (uint32_t)disp_bank; return 0;
+    case 106: case 114: return 0;
     case 117: cpu.r[1] = (v.vdu5 ? 0x20 : 0) | (paged ? 0x04 : 0) | (cursor_on ? 0 : 0x40); return 0;
     case 134: {
       if (!screen_on) { *handled = 0; return 0; }
@@ -1299,6 +1327,16 @@ err_t screen_osword(uint32_t a, uint32_t b, int *handled) {
 }
 
 /* ------------------------------------------------------------------------------------------------ start and end */
+
+/* The screen's dynamic area for the kernel: its size, the least it may shrink to (what the mode needs), and a change. */
+uint32_t screen_area_size(void) { return scr_area; }
+uint32_t screen_area_min(void) { return bank_size(); }
+void screen_area_set(uint32_t size) {
+  scr_area = size;
+  /* A bank no longer in the area is the first again. */
+  if ((uint64_t)drv_bank * bank_size() > size) { drv_bank = 1; screen_tgt.base = SCREEN_BASE; if (tgt.is_screen) tgt.base = SCREEN_BASE; }
+  if ((uint64_t)disp_bank * bank_size() > size) { disp_bank = 1; screen_damage(0, 0, cur_mode.xres - 1, cur_mode.yres - 1); }
+}
 
 void screen_init(const char *resources) {
   /* The system font: RISC OS 5's, from the add-on (the fetch tool takes it out of the ROM's kernel). */

@@ -417,6 +417,8 @@ void vars_init(void) {
   vars_set("File$Type_FFF", "Text", VT_LITERAL);
   vars_set("File$Type_FFB", "BASIC", VT_LITERAL);
   vars_set("File$Type_FEB", "Obey", VT_LITERAL);
+  /* What RISC OS 5's boot sequence (BootVars) sets, for run files that choose their resources by it. */
+  vars_set("Boot$OSVersion", "530", VT_LITERAL);
   vars_set("File$Type_FF8", "Absolute", VT_LITERAL);
   vars_set("File$Type_FFA", "Module", VT_LITERAL);
   vars_set("File$Type_FFD", "Data", VT_LITERAL);

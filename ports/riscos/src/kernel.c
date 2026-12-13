@@ -425,8 +425,14 @@ static err_t os_byte(void) {
       if (x == 0) return mkerr(0xF7, "RISC OS 5.30 (OSSys)");
       cpu.r[1] = 6; return 0;
     case 4: case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 21: case 19: case 106: case 112: case 113:
-    case 114: case 118: case 120: case 138: case 145: case 153: case 202: case 225: case 226: case 227: case 228:
+    case 114: case 118: case 120: case 138: case 153: case 202: case 225: case 226: case 227: case 228:
       cpu.r[1] = 0; return 0;
+    case 70: cpu.r[1] = x == 127 || x == 1 ? 1 : 0; return 0;  /* the country: the UK's (1), the only one present */
+    case 145: {                                           /* a byte from a buffer: only the keyboard's has any */
+      int c = x == 0 && !wimp_task_active() ? vdu_rdch(0) : -1;
+      if (c < 0) { cpu.cpsr |= PSR_C; return 0; }           /* empty */
+      cpu.r[2] = (uint32_t)c; cpu.cpsr &= ~PSR_C; return 0;
+    }
     case 124: escape_flag = 0; return 0;
     case 125: escape_flag = 1; return 0;
     case 126: cpu.r[1] = escape_flag ? 0xFF : 0; escape_flag = 0; return 0;
@@ -734,6 +740,43 @@ static uint32_t apl_limit = APP_LIMIT;
 static struct { int number; uint32_t base, size, max, handler, ws; char name[32]; } areas[32];
 static int nareas;
 static uint32_t da_next = DA_BASE;
+static uint32_t ramdisc_size;
+
+/* The system's numbered areas, as RISC OS 5 has them: 0 the system heap, 1 the RMA, 2 the screen, 3 the system
+ * sprites, 4 the font cache (the FontManager's own, in the list, made when it starts), 5 the RAM disc, 6 the free
+ * pool. The free pool is what the machine's memory (RAM_TOTAL) leaves when the rest is counted; areas 2, 3 and 5
+ * grow from it and shrink into it. 1 if n is one of them (4 excepted), with its place, size, largest size and name. */
+uint32_t free_pool(void);
+static int sys_area(uint32_t n, uint32_t *base, uint32_t *size, uint32_t *max, const char **name) {
+  switch (n) {
+    case 0: *base = SYSHEAP_BASE; *size = *max = SYSHEAP_SIZE; *name = "System heap"; return 1;
+    case 1: *base = RMA_BASE; *size = *max = RMA_SIZE; *name = "Module area"; return 1;
+    case 2: *base = SCREEN_BASE; *size = screen_area_size(); *max = SCREEN_MAX; *name = "Screen memory"; return 1;
+    case 3: *base = SPRITE_DA_BASE; *size = sprite_area_size(); *max = SPRITE_DA_MAX; *name = "System sprites"; return 1;
+    case 5: *base = RAMDISC_DA_BASE; *size = ramdisc_size; *max = RAMDISC_DA_MAX; *name = "RAM disc"; return 1;
+    case 6: *base = FREEPOOL_BASE; *size = free_pool(); *max = RAM_TOTAL; *name = "Free pool"; return 1;
+  }
+  return 0;
+}
+
+uint32_t free_pool(void) {
+  uint64_t used = (uint64_t)app_end + RMA_SIZE + SYSHEAP_SIZE + screen_area_size() + sprite_area_size() + ramdisc_size;
+  for (int i = 0; i < nareas; i++) used += areas[i].size;
+  return used >= RAM_TOTAL ? 0 : (uint32_t)(RAM_TOTAL - used);
+}
+
+/* The font cache is the FontManager's area 4, which it makes as it starts; on RISC OS 5 it is always there, so a
+ * question about area 4 starts the FontManager (unless it is starting, and asking itself). */
+static int area_index(uint32_t n) {
+  for (int i = 0; i < nareas; i++) if ((uint32_t)areas[i].number == n) return i;
+  if (n == 4 && !module_ensure("FontManager")) for (int i = 0; i < nareas; i++) if (areas[i].number == 4) return i;
+  return -1;
+}
+
+/* "Unable to move memory", with R1 what was moved, as RISC OS answers a change it could only partly make. */
+static int area_present(int n) { for (int i = 0; i < nareas; i++) if (areas[i].number == n) return 1; return 0; }
+
+static err_t not_all_moved(uint32_t moved) { cpu.r[1] = moved; return mkerr(0x1C1, "Unable to move memory"); }
 
 static err_t os_dynamic_area(void) {
   switch (cpu.r[0]) {
@@ -742,19 +785,28 @@ static err_t os_dynamic_area(void) {
       uint32_t max = cpu.r[5]; if ((int32_t)max < 0 || max > 0x4000000) max = 0x1000000;
       max = (max + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
       int num = (int32_t)cpu.r[1] > 0 ? (int)cpu.r[1] : 256 + nareas;
+      { uint32_t b, z, m; const char *nm; if (sys_area((uint32_t)num, &b, &z, &m, &nm) || area_present(num)) return mkerr(0x1C4, "Dynamic area already exists"); }
       uint32_t base = cpu.r[3] != 0xFFFFFFFFu ? cpu.r[3] : da_next;
       if (cpu.svc26_hi && base < cpu.svc26_hi && base + max > cpu.svc26_lo - MOD26_BELOW) return mkerr(0x1E5, "Overlapping areas");
       if (cpu.r[3] == 0xFFFFFFFFu) da_next += max;
-      areas[nareas].number = num; areas[nareas].base = base; areas[nareas].size = cpu.r[2]; areas[nareas].max = max;
+      areas[nareas].number = num; areas[nareas].base = base; areas[nareas].size = (cpu.r[2] + PAGE4K - 1) & ~(PAGE4K - 1); areas[nareas].max = max;   /* in whole pages */
       areas[nareas].handler = cpu.r[6]; areas[nareas].ws = cpu.r[7] == 0xFFFFFFFFu ? base : cpu.r[7];
       mem_str(areas[nareas].name, 32, cpu.r[8], 1);
       mem_map(base, max);
+      if (areas[nareas].size > max) areas[nareas].size = max;
       nareas++;
       cpu.r[1] = (uint32_t)num; cpu.r[3] = base; cpu.r[5] = max;
       return 0;
     }
     case 1: for (int i = 0; i < nareas; i++) if (areas[i].number == (int)cpu.r[1]) { areas[i] = areas[--nareas]; return 0; } return mkerr(0x1E5, "Unknown dynamic area");
     case 2: {
+      { uint32_t b, z, m; const char *nm;
+        if (sys_area(cpu.r[1], &b, &z, &m, &nm)) {
+          cpu.r[2] = z; cpu.r[3] = b; cpu.r[4] = cpu.r[1] == 2 ? 0x60 : 0; cpu.r[5] = m; cpu.r[6] = 0; cpu.r[7] = 0;
+          cpu.r[8] = KBUF_BASE + 0x1800; mem_write(cpu.r[8], nm, (uint32_t)strlen(nm) + 1);
+          return 0;
+        }
+        if (cpu.r[1] == 4) area_index(4); }
       for (int i = 0; i < nareas; i++) if (areas[i].number == (int)cpu.r[1]) {
         cpu.r[2] = areas[i].size; cpu.r[3] = areas[i].base; cpu.r[4] = 0; cpu.r[5] = areas[i].max; cpu.r[6] = areas[i].handler; cpu.r[7] = areas[i].ws;
         cpu.r[8] = KBUF_BASE + 0x1800; mem_write(cpu.r[8], areas[i].name, 32);
@@ -762,9 +814,13 @@ static err_t os_dynamic_area(void) {
       }
       return mkerr(0x1E5, "Unknown dynamic area");
     }
-    case 3: {                                  /* enumerate */
-      int next = (int32_t)cpu.r[1] == -1 ? 0 : -1;
-      if (next < 0) for (int i = 0; i < nareas; i++) if (areas[i].number == (int)cpu.r[1]) { next = i + 1; break; }
+    case 3: {                                  /* enumerate: the system's areas first, then the list */
+      static const uint32_t sys[] = { 0, 1, 2, 3, 5, 6 };
+      uint32_t r1 = cpu.r[1];
+      if (r1 == 0xFFFFFFFFu) { cpu.r[1] = 0; return 0; }
+      for (int k = 0; k < 6; k++) if (sys[k] == r1) { cpu.r[1] = k < 5 ? sys[k + 1] : nareas ? (uint32_t)areas[0].number : 0xFFFFFFFFu; return 0; }
+      int next = -1;
+      for (int i = 0; i < nareas; i++) if (areas[i].number == (int)r1) { next = i + 1; break; }
       cpu.r[1] = next >= 0 && next < nareas ? (uint32_t)areas[next].number : 0xFFFFFFFFu;
       return 0;
     }
@@ -799,28 +855,57 @@ static err_t area_handler(int i, uint32_t reason, uint32_t *change, uint32_t siz
 
 static err_t os_change_dynamic_area(void) {
   int32_t delta = (int32_t)cpu.r[1];
-  for (int i = 0; i < nareas; i++) if (areas[i].number == (int)cpu.r[0]) {
-    /* Rounded towards plus infinity in whole pages, as RISC OS does: a growth up, a shrink down (a shrink of less
-     * than a page is none). The FontManager shrinks its cache by what it no longer needs, and keeps the rest. */
-    uint32_t change = delta >= 0 ? ((uint32_t)delta + 4096u - 1) & ~(4096u - 1) : (uint32_t)-delta & ~(4096u - 1);
+  /* Rounded towards plus infinity in whole pages, as RISC OS does: a growth up, a shrink down (a shrink of less
+   * than a page is none). The FontManager shrinks its cache by what it no longer needs, and keeps the rest. */
+  uint32_t change = delta >= 0 ? ((uint32_t)delta + PAGE4K - 1) & ~(PAGE4K - 1) : (uint32_t)-delta & ~(PAGE4K - 1);
+  uint32_t n = cpu.r[0];
+  uint32_t base, size, max; const char *name;
+  if (sys_area(n, &base, &size, &max, &name)) {
+    if (n == 1 && delta >= 0) { cpu.r[1] = change; return 0; }          /* the RMA: it has room */
+    if (n <= 1 || n == 6) return not_all_moved(0);                      /* held as they are here */
+    uint32_t to;
     if (delta >= 0) {
-      if ((uint64_t)areas[i].size + change > areas[i].max) return mkerr(0x1E5, "Can't extend dynamic area");
+      /* A growth that cannot be made whole moves nothing. */
       if (!change) { cpu.r[1] = 0; return 0; }
-      err_t e = area_handler(i, 0, &change, areas[i].size); if (e) return e;
-      areas[i].size += change;
-      area_handler(i, 1, &change, areas[i].size);
+      if ((uint64_t)size + change > max || change > free_pool()) return not_all_moved(0);
+      to = size + change;
     } else {
-      if (change > areas[i].size) change = areas[i].size;
-      if (!change) { cpu.r[1] = 0; return 0; }
-      err_t e = area_handler(i, 2, &change, areas[i].size); if (e) return e;
-      areas[i].size -= change;
-      area_handler(i, 3, &change, areas[i].size);
+      /* A shrink goes as far as the area can spare: the screen keeps a bank of its mode, the sprites what they
+       * hold. Less than asked is "Unable to move memory", with what was moved. */
+      uint32_t least = n == 2 ? screen_area_min() : n == 3 ? sprite_area_used() : 0;
+      uint32_t spare = size > least ? (size - least) & ~(PAGE4K - 1) : 0;
+      uint32_t moved = change < spare ? change : spare;
+      to = size - moved;
+      if (n == 2) screen_area_set(to); else if (n == 3) sprite_area_set(to); else ramdisc_size = to;
+      if (moved < change) return not_all_moved(moved);
+      cpu.r[1] = moved;
+      return 0;
     }
+    if (n == 2) screen_area_set(to);
+    else if (n == 3) sprite_area_set(to);
+    else { mem_map(RAMDISC_DA_BASE, to); ramdisc_size = to; }
     cpu.r[1] = change;
     return 0;
   }
-  if (cpu.r[0] == 1) { cpu.r[1] = (uint32_t)(delta < 0 ? -delta : delta); return 0; }   /* the RMA: it has room */
-  return mkerr(0x1E5, "Can't change that dynamic area");
+  int i = area_index(n);
+  if (i < 0) return mkerr(0x1E5, "Unknown dynamic area");
+  if (delta >= 0) {
+    if (!change) { cpu.r[1] = 0; return 0; }
+    if ((uint64_t)areas[i].size + change > areas[i].max) return not_all_moved(0);
+    err_t e = area_handler(i, 0, &change, areas[i].size); if (e) return e;
+    areas[i].size += change;
+    area_handler(i, 1, &change, areas[i].size);
+  } else {
+    uint32_t want = change;
+    if (change > areas[i].size) change = areas[i].size;
+    if (!change) return want ? not_all_moved(0) : (cpu.r[1] = 0, 0);
+    err_t e = area_handler(i, 2, &change, areas[i].size); if (e) return e;
+    areas[i].size -= change;
+    area_handler(i, 3, &change, areas[i].size);
+    if (change < want) return not_all_moved(change);
+  }
+  cpu.r[1] = change;
+  return 0;
 }
 
 /* The memory map as OS_ReadMemMapInfo describes it: 4 KiB pages, MEMMAP_PAGES of them. There is no physical memory
@@ -848,16 +933,17 @@ static err_t os_set_mem_map_entries(void) {
   return 0;
 }
 
+/* OS_ReadDynamicArea: R0 the base, R1 the size; R2 the largest size when bit 7 is set on a number below &80 (it
+ * is kept otherwise), and always for &100 up. -1 is the application space. */
 static err_t os_read_dynamic_area(void) {
-  uint32_t n = cpu.r[0] & 0x7FFFFFFF;
-  if (n >= 0x80 && n < 0x100) n -= 0x80;     /* bit 7 on a system area's number: the maximum size in R2 too (RISC OS 5) */
-  switch (n) {
-    case 0: cpu.r[0] = SYSHEAP_BASE; cpu.r[1] = SYSHEAP_SIZE; cpu.r[2] = SYSHEAP_SIZE; return 0;
-    case 1: cpu.r[0] = RMA_BASE; cpu.r[1] = RMA_SIZE; cpu.r[2] = RMA_SIZE; return 0;
-    case 0x7FFFFFFF: cpu.r[0] = APP_BASE; cpu.r[1] = app_end - APP_BASE; cpu.r[2] = apl_limit - APP_BASE; return 0;
-  }
-  for (int i = 0; i < nareas; i++) if ((uint32_t)areas[i].number == n) { cpu.r[0] = areas[i].base; cpu.r[1] = areas[i].size; cpu.r[2] = areas[i].max; return 0; }
-  if (cpu.r[0] == 0xFFFFFFFFu) { cpu.r[0] = APP_BASE; cpu.r[1] = app_end - APP_BASE; cpu.r[2] = apl_limit - APP_BASE; return 0; }
+  uint32_t r0 = cpu.r[0];
+  if (r0 == 0xFFFFFFFFu) { cpu.r[0] = APP_BASE; cpu.r[1] = app_end - APP_BASE; cpu.r[2] = apl_limit - APP_BASE; return 0; }
+  uint32_t n = r0 < 0x100 ? r0 & 0x7F : r0;
+  int want_max = r0 >= 0x80;
+  uint32_t base, size, max; const char *name;
+  if (sys_area(n, &base, &size, &max, &name)) { cpu.r[0] = base; cpu.r[1] = size; if (want_max) cpu.r[2] = max; return 0; }
+  int i = area_index(n);
+  if (i >= 0) { cpu.r[0] = areas[i].base; cpu.r[1] = areas[i].size; if (want_max) cpu.r[2] = areas[i].max; return 0; }
   return mkerr(0x1E5, "Unknown dynamic area");
 }
 
@@ -881,6 +967,7 @@ err_t mod26_area(void) {
 
 /* Sets the end of application space (a WimpSlot), mapping or unmapping. */
 void set_app_end(uint32_t end) {
+  end = (end + PAGE4K - 1) & ~(PAGE4K - 1);        /* in whole pages, as the Wimp gives a slot */
   if (end < APP_BASE + 0x8000) end = APP_BASE + 0x8000;
   if (end > app_cap) end = app_cap;
   if (end > apl_limit) end = apl_limit;
@@ -1058,6 +1145,28 @@ static err_t os_exit(void) {
   enter_user(env[ENV_EXIT].handler, user_mode());
 }
 
+static err_t files_default(void *n) { return swi_files((uint32_t)(uintptr_t)n); }
+
+/* Service_International, as RISC OS's kernel answers it for its one country here, the UK (1, alphabet Latin1, 101):
+ * 0 a country's name to its number, 1 an alphabet's name to its number, 2 a country's number to its name, 3 an
+ * alphabet's number to its name, 4 a country's number to its alphabet. */
+static void international(void) {
+  char n[32]; uint32_t r2 = cpu.r[2], r3 = cpu.r[3];
+  switch (r2) {
+    case 0: mem_str(n, sizeof n, r3, 0); if (!strcasecmp(n, "UK")) { cpu.r[4] = 1; cpu.r[1] = 0; } break;
+    case 1: mem_str(n, sizeof n, r3, 0); if (!strcasecmp(n, "Latin1")) { cpu.r[4] = 101; cpu.r[1] = 0; } break;
+    case 2: case 3: {
+      const char *s = r2 == 2 ? (r3 == 1 ? "UK" : 0) : (r3 == 101 ? "Latin1" : 0);
+      if (!s) break;
+      uint32_t l = (uint32_t)strlen(s);
+      if (l > cpu.r[5]) l = cpu.r[5];
+      mem_write(cpu.r[4], s, l); cpu.r[5] = l; cpu.r[1] = 0;
+      break;
+    }
+    case 4: if (r3 == 1) { cpu.r[4] = 101; cpu.r[1] = 0; } break;
+  }
+}
+
 /* The kernel's own SWIs. */
 static err_t swi_os(uint32_t n) {
   if (n >= 0x100) { vdu_wrch((uint8_t)n); return 0; }   /* OS_WriteI */
@@ -1078,7 +1187,13 @@ static err_t swi_os(uint32_t n) {
     }
     case 0x06: return os_byte();
     case 0x07: return os_word();
-    case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x29:
+    case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D:
+      /* Through FileV, ArgsV, BGetV, BPutV, GBPBV and FindV (numbered as the SWIs) when something claims one: a
+       * module may see or change what is read (an old game's loader decrypts so), the filing system its default. */
+      if (vector_has_claimants(n) && call_vector_through(n, files_default, (void *)(uintptr_t)n))
+        return (cpu.cpsr & PSR_V) ? cpu.r[0] : 0;
+      return swi_files(n);
+    case 0x29:
       return swi_files(n);
     case 0x10:
       mem_write(ENVSTR, env_cmdline, (uint32_t)strlen(env_cmdline) + 1);
@@ -1110,7 +1225,10 @@ static err_t swi_os(uint32_t n) {
     case 0x2A: return os_change_dynamic_area();
     case 0x2B: return cpu.r[0];                              /* OS_GenerateError: as an error from this SWI */
     case 0x2C: if (escape_flag) cpu.cpsr |= PSR_C; else cpu.cpsr &= ~PSR_C; return 0;
-    case 0x30: service_call(cpu.r[1]); return 0;
+    case 0x30:
+      service_call(cpu.r[1]);
+      if (cpu.r[1] == 0x43) international();                 /* the kernel's own claim, after any module's */
+      return 0;
     case 0x33: return 0;                                     /* OS_UpCall */
     case 0x35: return swi_screen(n);
     case 0x38: { char b[128]; swi_name(cpu.r[0], b, sizeof b); uint32_t l = (uint32_t)strlen(b);
@@ -1157,6 +1275,7 @@ static err_t swi_os(uint32_t n) {
       uint32_t r = cpu.r[0] & 0xFF;
       if (r == 24) { cpu.r[1] = mem_mapped(cpu.r[1], cpu.r[2] - cpu.r[1]) ? 0x0F : 0; return 0; }
       if (r == 6 || r == 7 || r == 8) { cpu.r[1] = 0; cpu.r[2] = 0; return 0; }
+      if (r == 9) { cpu.r[1] = 0; return 0; }                /* a controller's address: none here (no IOC, no IOMD) */
       return mkerr(0x1E6, "OS_Memory %u not supported", r);
     }
     case 0x6C: return 0;

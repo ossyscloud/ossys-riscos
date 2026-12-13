@@ -1,6 +1,6 @@
 /* OS_Heap over guest memory (also the RMA and the system heap), and OS_HeapSort.
  * A heap: a header (magic "Heap", the first free block, the high-water mark, the end, as offsets), then blocks.
- * An allocated block is a size word and the caller's bytes, 8-byte aligned; free blocks are a sorted list.
+ * An allocated block is a size word and the caller's bytes, in whole words; free blocks are a sorted list.
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #include "kernel.h"
 #include <stdlib.h>
@@ -19,11 +19,12 @@ void heap_init(uint32_t h, uint32_t size) {
 
 static int valid(uint32_t h) { return mem_ptr(h) && rd(h, 0) == MAGIC; }
 
-static uint32_t round8(uint32_t n) { return (n + 4 + 7) & ~7u; }   /* the size word and the bytes */
+/* The size word and the bytes, in whole words as RISC OS's heap gives them (a heap's user, the Toolbox, reckons so). */
+static uint32_t block_need(uint32_t n) { return (n + 4 + 3) & ~3u; }
 
 uint32_t heap_alloc(uint32_t h, uint32_t size) {
   if (!valid(h)) return 0;
-  uint32_t need = round8(size ? size : 1);
+  uint32_t need = block_need(size ? size : 1);
   uint32_t prev = 0, f = rd(h, 4);
   while (f) {
     uint32_t next = rd(h, f), fsize = rd(h, f + 4);
@@ -46,7 +47,7 @@ uint32_t heap_alloc(uint32_t h, uint32_t size) {
 int heap_free(uint32_t h, uint32_t block) {
   if (!valid(h) || block < h + FIRST + 4 || block >= h + rd(h, 8)) return 0;
   uint32_t b = block - 4 - h, size = rd(h, b);
-  if (!size || (size & 7)) return 0;
+  if (!size || (size & 3)) return 0;
   /* Insert in address order, joining neighbours. */
   uint32_t prev = 0, f = rd(h, 4);
   while (f && f < b) { prev = f; f = rd(h, f); }
@@ -87,7 +88,7 @@ err_t swi_heap(void) {
       uint32_t old = block_size(h, b);
       int64_t want = (int64_t)old + change;
       if (want <= 0) { heap_free(h, b); cpu.r[2] = 0xFFFFFFFFu; return 0; }
-      uint32_t need = round8((uint32_t)want), have = old + 4;
+      uint32_t need = block_need((uint32_t)want), have = old + 4;
       if (need <= have) return 0;                  /* shrinking: kept as it is */
       /* At the high-water mark it grows in place. */
       uint32_t off = b - 4 - h;

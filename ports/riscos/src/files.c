@@ -63,12 +63,24 @@ static const struct { const char *ext; uint32_t type; } ext_types[] = {
   { "mp3", 0x1AD }, { "tar", 0xC46 }, { "gz", 0xF89 }, { 0, 0 },
 };
 
-/* The type a host name carries: its ,xxx suffix, else its extension's, else data. */
+/* A file of RISC OS's with load and execution addresses rather than a type, kept on the computer's disc as
+ * RPCEmu's HostFS keeps one: name,llllllll-eeeeeeee. The suffix's length (18), with the addresses, or 0. */
+static int untyped_suffix(const char *leaf, size_t n, uint32_t *load, uint32_t *exec) {
+  if (n <= 18 || leaf[n - 18] != ',' || leaf[n - 9] != '-') return 0;
+  for (size_t i = n - 17; i < n; i++) if (i != n - 9 && !isxdigit((unsigned char)leaf[i])) return 0;
+  if (load) *load = (uint32_t)strtoul(leaf + n - 17, 0, 16);
+  if (exec) *exec = (uint32_t)strtoul(leaf + n - 8, 0, 16);
+  return 18;
+}
+
+/* The type a host name carries: its ,xxx suffix, else its extension's, else data; untyped with the suffix above.
+ * *suffixed is the length of the suffix, or 0. */
 static uint32_t type_of_name(const char *leaf, int *suffixed) {
   size_t n = strlen(leaf);
   if (suffixed) *suffixed = 0;
+  { int k = untyped_suffix(leaf, n, 0, 0); if (k) { if (suffixed) *suffixed = k; return TYPE_UNTYPED; } }
   if (n > 4 && leaf[n - 4] == ',' && isxdigit((unsigned char)leaf[n - 3]) && isxdigit((unsigned char)leaf[n - 2]) && isxdigit((unsigned char)leaf[n - 1])) {
-    if (suffixed) *suffixed = 1;
+    if (suffixed) *suffixed = 4;
     return (uint32_t)strtoul(leaf + n - 3, 0, 16);
   }
   const char *dot = strrchr(leaf, '.');
@@ -90,7 +102,7 @@ uint32_t fs_type_of_leaf(const char *leaf) { return type_of_name(leaf, 0); }
 /* A host leaf as RISC OS shows it: the suffix gone, dots as slashes. */
 static void ro_leaf(const char *host, char *out, int size) {
   int suff; type_of_name(host, &suff);
-  size_t n = strlen(host); if (suff) n -= 4;
+  size_t n = strlen(host); n -= (size_t)suff;
   int o = 0;
   for (size_t i = 0; i < n && o < size - 1; i++) out[o++] = host[i] == '.' ? '/' : host[i] == ' ' ? '\xA0' : host[i];
   out[o] = 0;
@@ -302,7 +314,14 @@ static err_t resolve(const char *name, Obj *o, int must_exist, int depth) {
    * looks the file up by the line's text): a RISC OS name has none (a host's space is a hard space in it). */
   char unq[1024];
   size_t nl = strlen(name);
-  if (nl && name[nl - 1] == ' ' && *name != '"') {
+  if (*name != '"' && *name != '/' && strncasecmp(name, "Unix:", 5) && strchr(name, ' ')) {
+    /* FileSwitch ends a name at a space, so what follows it on a command line is left alone: a utility that hands
+     * OS_File its whole tail ("IfExists <dir> Then ...") asks about the name alone. (A host path, from '/', keeps
+     * its spaces, as does a Unix: name, whose directory is the host's.) */
+    snprintf(unq, sizeof unq, "%s", name);
+    *strchr(unq, ' ') = 0;
+    name = unq;
+  } else if (nl && name[nl - 1] == ' ' && *name != '"') {
     snprintf(unq, sizeof unq, "%s", name);
     while (nl && unq[nl - 1] == ' ') unq[--nl] = 0;
     name = unq;
@@ -426,7 +445,7 @@ static void typed_name(const char *host, uint32_t type, char *out, int size) {
   char base[2048]; snprintf(base, sizeof base, "%s", host);
   char *leaf = strrchr(base, '/'); leaf = leaf ? leaf + 1 : base;
   int suff; type_of_name(leaf, &suff);
-  if (suff) leaf[strlen(leaf) - 4] = 0;
+  if (suff) leaf[strlen(leaf) - (size_t)suff] = 0;
   uint32_t implied = type_of_name(leaf, 0);
   /* A zip file is typed Archive (&DDC) by RISC OS's zip and Zip (&A91) by others: ".zip" stands for either. */
   if (type == TYPE_UNTYPED || implied == type || (implied == 0xA91 && type == 0xDDC)) snprintf(out, (size_t)size, "%s", base);
@@ -475,7 +494,8 @@ static void catinfo(const Obj *o, Cat *c) {
   }
   c->kind = o->img ? 3 : 1;                         /* (3: an image file, both a file and a directory) */
   c->type = type_of_name(leaf, 0); c->len = (uint32_t)st.st_size; c->attr = attrs(&st);
-  stamp(&st, c->type, &c->load, &c->exec);
+  if (c->type == TYPE_UNTYPED) untyped_suffix(leaf, strlen(leaf), &c->load, &c->exec);
+  else stamp(&st, c->type, &c->load, &c->exec);
 }
 
 /* ------------------------------------------------------------------------------------------------ open files */
@@ -915,6 +935,14 @@ err_t fs_load(const char *roname, uint32_t addr, uint32_t *size, uint32_t *type)
 }
 
 /* An object's type (&1000 a directory), in $ or in ResourceFS; is_res says which. */
+err_t fs_load_exec(const char *roname, uint32_t *load, uint32_t *exec) {
+  Obj o; err_t e = resolve(roname, &o, 1, 0); if (e) return e;
+  Cat c; catinfo(&o, &c);
+  if (c.kind != 1 && c.kind != 3) return mkerr(0xD6, "File '%s' not found", roname);
+  *load = c.load; *exec = c.exec;
+  return 0;
+}
+
 err_t fs_type(const char *roname, uint32_t *type, int *is_res) {
   Obj o; err_t e = resolve(roname, &o, 1, 0); if (e) return e;
   Cat c; catinfo(&o, &c);

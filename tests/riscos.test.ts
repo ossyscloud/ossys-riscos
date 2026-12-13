@@ -428,6 +428,45 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("icon &800000 13\npages 9 0 -1 3\nprotected 1\nmoved 1\narea &2000\n$.old\n");
   }, 60_000);
 
+  // What old games and applications of the 1990s ask: the numbered dynamic areas and a change that cannot all be made,
+  // a second screen bank, new areas and heap blocks in RISC OS's units, the country, no I/O controller, FileV, a file
+  // name ended by a space, a wildcarded *Info, Obey named through Obey$Dir, Boot$OSVersion, SoundChannels there for a
+  // voice that asks first, and an untyped file run at the addresses its name carries.
+  it("answers the system's dynamic areas, screen banks and old programs' other habits", () => {
+    const d = join(dir, "r3b");
+    mkdirSync(join(d, "!Ob"), { recursive: true });
+    mkdirSync(join(d, "w"), { recursive: true });
+    writeFileSync(join(d, "w", "a,ffd"), "a");
+    writeFileSync(join(d, "w", "b,ffd"), "b");
+    writeFileSync(join(d, "!Ob", "!Run,feb"), "Obey <Obey$Dir>.!Boot\n");
+    writeFileSync(join(d, "!Ob", "!Boot,feb"), "Echo <Obey$Dir>\n");
+    // SWI OS_WriteS "hi", SWI OS_Exit, at &9000.
+    const u = Buffer.alloc(12);
+    u.writeUInt32LE(0xef000001, 0); u.writeUInt32LE(0x00006968, 4); u.writeUInt32LE(0xef000011, 8);
+    writeFileSync(join(d, "u,00009000-00009000"), u);
+    writeFileSync(join(d, "p,fff"), [
+      'SYS "Sound_Configure",0,0,0,0,0 TO ,,,l1%:PRINT "channels ";-(l1%<>0)',
+      "DIM v% 32,r% 32,b% 32,h% 256,cnt% 4,c% 64",
+      'SYS "XOS_ChangeDynamicArea",1,-&4000000 TO e%,m%;f%:PRINT "rma ";f% AND 1;" ";m%;" &";~!e%',
+      'SYS "OS_ReadModeVariable",-1,7 TO ,,bank%:SYS "XOS_ChangeDynamicArea",2,bank%',
+      'SYS "OS_Byte",112,2 TO ,o%:v%!0=148:v%!4=149:v%!8=-1:SYS "OS_ReadVduVariables",v%,r%',
+      'PRINT "bank ";o%;" ";-(r%!0-r%!4=bank%):SYS "OS_Byte",112,1',
+      'SYS "OS_DynamicArea",0,-1,&18,-1,&80,&10000,0,0,"R3" TO ,n%:SYS "OS_ReadDynamicArea",n% TO ,z%:SYS "OS_DynamicArea",1,n%',
+      '!h%=0:SYS "OS_Heap",0,h%,,256:SYS "OS_Heap",2,h%,,8 TO ,,a%:SYS "OS_Heap",2,h%,,8 TO ,,a2%:PRINT "area &";~z%;" blocks ";a2%-a%',
+      'SYS "OS_Byte",70,127 TO ,cn%:SYS "OS_ServiceCall",,&43,2,1,b%,16 TO ,cl%,,,,l%:b%?l%=13:PRINT "country ";cn%;" ";$b%;" ";cl%',
+      'SYS "OS_Memory",9,&400 TO ,io%:PRINT "io ";io%',
+      "P%=c%:[OPT 0:.fv STMFD r13!,{r0}:LDR r0,[r12]:ADD r0,r0,#1:STR r0,[r12]:LDMFD r13!,{r0}:MOV pc,r14:]",
+      '!cnt%=0:SYS "OS_Claim",8,fv,cnt%:SYS "OS_File",17,"$.r3b.p and a tail" TO t%:SYS "OS_Release",8,fv,cnt%',
+      'PRINT "file ";t%;" filev ";!cnt%',
+      'OSCLI "Info $.r3b.w.*"', 'OSCLI "Run $.r3b.!Ob"', 'OSCLI "Echo <Boot$OSVersion>"', 'OSCLI "Run $.r3b.u"', "",
+    ].join("\n"));
+    const r = runNative(dir, ["BASIC", "-quit", "$.r3b.p"]);
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/Program renumbered\n/, "").replace(/ +WR\/R FFD .*\n/g, "\n")).toBe(
+      "channels 1\nrma 1 0 &1C1\nbank 1 1\narea &1000 blocks 12\ncountry 1 UK 0\nio 0\nfile 1 filev 1\n" +
+      "a\nb\n$.r3b.!Ob\n530\nhi");
+  }, 60_000);
+
   // OS_SpriteOp 17, which the ROM's !Paint calls on every sprite file it loads: RISC OS 5's SpriteExtend answers it
   // (as ARM code, from the sources), and gives an error, "Unrecognised sprite data", for a bad one: a count that is wrong, a free
   // pointer past the end, a first sprite not at a word, a sprite that runs on past the used part.
@@ -492,9 +531,10 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     writeFileSync(join(dir, "tbox,fff"), readFileSync(new URL("tbox.bas", import.meta.url)));
     const r = runNative(dir, ["-quit", "tbox"], { RISCOS_WIMP_LOG: join(dir, "tbox.log") });
     expect(r.stderr).toBe("");
-    expect(r.stdout).toBe([
+    // (The object's number is its block in the Toolbox's heap: where that falls is the heap's business.)
+    expect(r.stdout.replace(/Window object &400A[0-9A-F]{3}:/, "Window object &400Axxx:")).toBe([
       "Program renumbered", "Toolbox_Initialise: task &10001", "GetSysInfo 0: Toolbox test",
-      "Window object &400A3BC: Wimp handle &F00001", "Window_GetTitle: Hello", "Menu_GetEntryText 1: Pear", "Menu_GetTick 1: 1",
+      "Window object &400Axxx: Wimp handle &F00001", "Window_GetTitle: Hello", "Menu_GetEntryText 1: Pear", "Menu_GetTick 1: 1",
       "Iconbar_GetIconHandle: 0", "Iconbar_GetMenu is the menu: -1", "done", "",
     ].join("\n"));
     expect(readFileSync(join(dir, "tbox.log"), "utf8")).toContain('Wimp_CreateIcon on the icon bar (right, priority &0): 0,0,68,68 flags &0000311A sprite "!edit" -> 0');

@@ -61,6 +61,19 @@ err_t cli_run_file(const char *name, const char *tail) {
     if (leaf && leaf[1] == '!') return cli_run_file(r, tail);
     return mkerr(0xB5, "'%s' is a directory", name);
   }
+  /* An untyped file is loaded at its load address and entered at its execution address. */
+  if (type == 0xFFFFFFFFu) {
+    uint32_t load, exec, size;
+    e = fs_load_exec(name, &load, &exec); if (e) return e;
+    e = fs_load(name, 0xFFFFFFFFu, &size, 0); if (e) return e;
+    if (load < APP_BASE || load + size > app_end || exec < load || exec >= load + size) return mkerr(0x1E5, "No writeable memory at this address");
+    e = fs_load(name, load, 0, 0); if (e) return e;
+    task_is26 = own26() && !getenv("RISCOS_32BIT");
+    snprintf(env_cmdline, sizeof env_cmdline, "%s%s%s", name, *tail ? " " : "", tail);
+    if (verbose) fprintf(stderr, "[riscos] running %s at &%X (%s-bit)\n", host, exec, task_is26 ? "26" : "32");
+    env_defaults(); shim26_reset();
+    enter_user(exec, task_is26 ? MODE_USR26 : MODE_USR);
+  }
   char cmdline[2048]; snprintf(cmdline, sizeof cmdline, "%s%s%s", name, *tail ? " " : "", tail);
   switch (type) {
     case 0xFF8: {
@@ -68,6 +81,19 @@ err_t cli_run_file(const char *name, const char *tail) {
       e = fs_load(name, 0xFFFFFFFFu, &size, 0); if (e) return e;
       if (APP_BASE + size > app_end) return mkerr(0x1E5, "No writeable memory at this address");
       e = fs_load(name, APP_BASE, 0, 0); if (e) return e;   /* (by its RISC OS name: the host path is no RISC OS name outside $) */
+      /* A program that starts with neither BLNV 0 nor MOV r0, r0 may be packed by a compressor of its own: FileSwitch
+       * offers it to the modules (Service_UKCompression, R0 0) for one to unpack in place, where it is entered at R4,
+       * then tells them it is ready (R0 1), as RISC OS does. */
+      uint32_t entry = APP_BASE;
+      uint32_t first = mem_rd32(APP_BASE);
+      if (first != 0xFB000000u && first != 0xE1A00000u) {
+        cpu.r[0] = 0; cpu.r[1] = 0xB7; cpu.r[2] = APP_BASE; cpu.r[3] = size; cpu.r[4] = APP_BASE;
+        service_call(0xB7);
+        if (!cpu.r[1] && cpu.r[4] >= APP_BASE && cpu.r[4] < app_end) entry = cpu.r[4];
+        uint32_t now = cpu.r[3];
+        cpu.r[0] = 1; cpu.r[1] = 0xB7; cpu.r[2] = APP_BASE; cpu.r[3] = now;
+        service_call(0xB7);
+      }
       /* AIF: SWI OS_Exit at +16; its address mode word says 26 or 32 bits. */
       int is26 = 0;
       if (mem_rd32(APP_BASE + 16) == 0xEF000011u) {
@@ -82,7 +108,7 @@ err_t cli_run_file(const char *name, const char *tail) {
       snprintf(env_cmdline, sizeof env_cmdline, "%s", cmdline);
       if (verbose) fprintf(stderr, "[riscos] running %s (%s-bit)\n", host, is26 ? "26" : "32");
       env_defaults(); shim26_reset();
-      enter_user(APP_BASE, is26 ? MODE_USR26 : MODE_USR);
+      enter_user(entry, is26 ? MODE_USR26 : MODE_USR);
     }
     case 0xFFC: {                                  /* Utility: a transient in the RMA, called with the tail */
       uint32_t size; e = fs_load(name, 0xFFFFFFFFu, &size, 0); if (e) return e;
@@ -282,6 +308,8 @@ static err_t obey(const char *tail) {
   int verbose_obey = 0;
   if (!strcasecmp(name, "-v")) { verbose_obey = 1; rest = split(rest, name, sizeof name); }
   if (!strcasecmp(name, "-c")) rest = split(rest, name, sizeof name);
+  /* Named with variables (Obey <Obey$Dir>.!Boot): expanded, so that the new Obey$Dir is a directory's name */
+  if (strchr(name, '<')) { char x[1024]; int l; err_t e = gstrans(name, x, sizeof x - 1, 0x80000000, &l); if (e) return e; x[l] = 0; snprintf(name, sizeof name, "%s", x); }
   if (obey_depth == (int)(sizeof obey_stack / sizeof obey_stack[0])) return mkerr(0x1E6, "Obey files nested too deeply");
   uint8_t *text; uint32_t len; err_t e = fs_read_all(name, &text, &len); if (e) return e;
   ObeyFrame *f = &obey_stack[obey_depth];
@@ -396,8 +424,29 @@ static err_t c_copy(const char *t) {
   uint32_t ab = KBUF_BASE + 0x1F00, bb = KBUF_BASE + 0x1E00; mem_write(ab, a, (uint32_t)strlen(a) + 1); mem_write(bb, b, (uint32_t)strlen(b) + 1);
   cpu.r[0] = 26; cpu.r[1] = ab; cpu.r[2] = bb; cpu.r[3] = flags; return swi_files(0x29);
 }
+#define SCRATCH_INFO (KBUF_BASE + 0x2000)   /* the kernel's scratch space: an entry of OS_GBPB 10 */
 static err_t c_info(const char *t) {
-  char n[1024]; split(t, n, sizeof n); uint32_t nb = KBUF_BASE + 0x1F00; mem_write(nb, n, (uint32_t)strlen(n) + 1);
+  char n[1024]; split(t, n, sizeof n); uint32_t nb = KBUF_BASE + 0x1F00;
+  /* A wildcarded leaf: each object that matches, by its leaf name (OS_GBPB 10 over the directory). */
+  char *dot = strrchr(n, '.'), *leaf = dot ? dot + 1 : n;
+  if (strpbrk(leaf, "*#")) {
+    char dir[1024]; snprintf(dir, sizeof dir, "%.*s", dot ? (int)(dot - n) : 1, dot ? n : "@");
+    uint32_t db = KBUF_BASE + 0x1E00, pb = KBUF_BASE + 0x1D00, buf = SCRATCH_INFO;
+    mem_write(db, dir, (uint32_t)strlen(dir) + 1); mem_write(pb, leaf, (uint32_t)strlen(leaf) + 1);
+    int found = 0;
+    for (uint32_t at = 0; at != 0xFFFFFFFFu;) {
+      cpu.r[0] = 10; cpu.r[1] = db; cpu.r[2] = buf; cpu.r[3] = 1; cpu.r[4] = at; cpu.r[5] = 256; cpu.r[6] = pb;
+      err_t e = swi_files(0x0C); if (e) return e;
+      at = cpu.r[4];
+      if (!cpu.r[3]) continue;
+      char nm[256]; mem_str(nm, sizeof nm, buf + 20, 0);
+      printf_vdu("%-20s WR/R %03X %08X %08X %08X\n", nm, (mem_rd32(buf) >> 8) & 0xFFF, mem_rd32(buf), mem_rd32(buf + 4), mem_rd32(buf + 8));
+      found = 1;
+    }
+    if (!found) return mkerr(0xD6, "File '%s' not found", n);
+    return 0;
+  }
+  mem_write(nb, n, (uint32_t)strlen(n) + 1);
   cpu.r[0] = 23; cpu.r[1] = nb; err_t e = swi_files(0x08); if (e) return e;
   if (!cpu.r[0]) return mkerr(0xD6, "File '%s' not found", n);
   printf_vdu("%-20s WR/R %03X %08X %08X %08X\n", n, cpu.r[6] & 0xFFF, cpu.r[2], cpu.r[3], cpu.r[4]);
@@ -442,19 +491,20 @@ static err_t c_fx(const char *t) {
   return swi_call(0x06);
 }
 static err_t c_time(const char *t) { (void)t; const char *d = vars_get("Sys$Date", 0); char dd[64]; snprintf(dd, sizeof dd, "%s", d ? d : ""); printf_vdu("%s %s.%s\n", dd, vars_get("Sys$Year", 0), vars_get("Sys$Time", 0)); return 0; }
+/* *WimpSlot [-min] <min> [-max] <max> [-next] <next>: a slot smaller than min grows to it. One larger than max is
+ * left (the ROM's Edit, a module task, shrinks its slot to 12K so, then grows it by what it needs and finds too little
+ * here). */
 static err_t c_wimpslot(const char *t) {
-  uint32_t min = 0, next = 0;
+  uint32_t v[3] = { 0, 0, 0 }; int given[3] = { 0, 0, 0 }, pos = 0;
   char w[64];
   for (const char *p = split(t, w, sizeof w);; p = split(p, w, sizeof w)) {
     if (!*w) break;
-    if (!strcasecmp(w, "-min")) { p = split(p, w, sizeof w); min = parse_size(w); }
-    else if (!strcasecmp(w, "-max")) { p = split(p, w, sizeof w); }
-    else if (!strcasecmp(w, "-next")) { p = split(p, w, sizeof w); next = parse_size(w); }
-    else min = parse_size(w);
+    int k = !strcasecmp(w, "-min") ? 0 : !strcasecmp(w, "-max") ? 1 : !strcasecmp(w, "-next") ? 2 : -1;
+    if (k >= 0) { p = split(p, w, sizeof w); pos = k; }
+    if (pos < 3) { v[pos] = parse_size(w); given[pos] = 1; pos++; }
     if (!*p) break;
   }
-  (void)next;
-  if (min && APP_BASE + min > app_end) set_app_end(APP_BASE + min);
+  if (given[0] && v[0] && APP_BASE + v[0] > app_end) set_app_end(APP_BASE + v[0]);
   return 0;
 }
 static err_t c_go(const char *t) {

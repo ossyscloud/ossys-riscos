@@ -50,6 +50,9 @@ err_t mode_from_spec(uint32_t spec, Mode *m);         /* a mode number, or a sel
 err_t mode_variable(uint32_t spec, uint32_t var, uint32_t *out);
 void screen_damage(int x0, int y0, int x1, int y1);   /* screen pixels, inclusive, from the top row */
 void screen_present(int force);
+uint32_t screen_area_size(void);                      /* the screen's dynamic area (2): its size */
+uint32_t screen_area_min(void);                       /* the least it may shrink to: one bank of the mode */
+void screen_area_set(uint32_t size);
 uint32_t palette_rgb(uint32_t pixel);                 /* the screen's colour of a pixel value, as &BBGGRR00 */
 uint32_t default_palette_rgb(int log2bpp, uint32_t pixel);
 /* icons.c: RGBA pixels as a PNG file (0, or -1); the --sprites and --boot modes, outside the machine. */
@@ -76,6 +79,9 @@ err_t wimp_read_pix_trans(void);
 
 /* sprites.c */
 err_t swi_spriteop(void);
+uint32_t sprite_area_size(void);                      /* the system sprite area, dynamic area 3 */
+uint32_t sprite_area_used(void);
+void sprite_area_set(uint32_t size);
 void sprites_init(void);
 uint32_t sprite_selected(void);
 err_t sprite_plot_at(uint32_t area, uint32_t sprite, int x, int y, int action, uint32_t trans, uint32_t factors, int masked_only);
