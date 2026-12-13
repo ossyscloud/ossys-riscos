@@ -419,6 +419,14 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     writeFileSync(join(dir, "doc,123"), "a document\n");
     expect(runNative(dir, ["-open", app, join(dir, "doc,123")]).stderr).toBe("");
     expect(readFileSync(join(dir, "r4c-ran"), "latin1")).toMatch(/^BASIC -quit ".*!RunImage" \$\.doc\n$/);
+    // An archiver's Archive type (&DDC): its zips are OSSys's own archives' (archivefs) unless RISCOS_ARCHIVES=1.
+    writeFileSync(join(app, "!Boot,feb"), "Set Alias$@RunType_DDC Run <Obey$Dir>.!Run %%*0\n");
+    const claims = (archives: string) => {
+      spawnSync(native(), ["--boot", app, join(dir, "arc.boot")], { env: { ...process.env, RISCOS_ARCHIVES: archives } });
+      return readFileSync(join(dir, "arc.boot"), "utf8").split("\n").filter((l) => l.startsWith("filer type"));
+    };
+    expect(claims("")).toEqual(['filer type ddc /usr/bin/riscos -open "$APP"']);
+    expect(claims("1")).toEqual(['filer type ddc /usr/bin/riscos -open "$APP"', 'filer type zip /usr/bin/riscos -open "$APP"']);
   }, 60_000);
 
   // A Toolbox application, the ROM's !Help (Sources/Apps/Help2, Apache-2.0), under the recording Wimp: the

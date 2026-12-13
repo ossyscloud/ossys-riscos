@@ -251,10 +251,12 @@ static int boot(const char *app, const char *outfile) {
       unsigned type;
       if (!strncasecmp(a, "Alias$@RunType_", 15) && strlen(a) == 18 && sscanf(a + 15, "%3x", &type) == 1) {
         if (!filer_own(type)) fprintf(out, "filer type %03x /usr/bin/riscos -open \"$APP\"\n", type);
-        /* An archiver's types are archives OSSys names by their extensions too, and nothing of OSSys's own opens: a zip
-         * (Archive, &DDC, before RISC OS 5's Zip, &A91) and a tar file (&C46), which it then opens. */
+        /* An archiver's types that OSSys names by their extensions too, a zip (Archive, &DDC, before RISC OS 5's Zip,
+         * &A91) and a tar file (&C46), are OSSys's own archives' (archivefs) unless the user asks for the archiver to
+         * open them: RISCOS_ARCHIVES=1 in the environment (set in their !Boot). Typed names (,ddc) are its anyway. */
         const char *ext = type == 0xDDC || type == 0xA91 ? "zip" : type == 0xC46 ? "tar" : 0;
-        if (ext) fprintf(out, "filer type %s /usr/bin/riscos -open \"$APP\"\n", ext);
+        const char *want = getenv("RISCOS_ARCHIVES");
+        if (ext && want && !strcmp(want, "1")) fprintf(out, "filer type %s /usr/bin/riscos -open \"$APP\"\n", ext);
       }
     } else if (!strcasecmp(cmd, "IconSprites")) {
       expand(a, v, sizeof v);
