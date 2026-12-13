@@ -204,5 +204,7 @@ int tasks_find_window(int slot, int nth, uint32_t *handle, Box *visible);  /* an
 int tasks_list(uint32_t *handles, char names[][32], int max);
 uint32_t tasks_window_at(int32_t x, int32_t y);  /* another task's open window under a point, or 0 */
 uint32_t tasks_start(const char *command);  /* Wimp_StartTask: another riscos process */
+int tasks_offer_open(const char *host);      /* riscos -open: a running task opens the file (DataOpen, or its run action); 1 if one did */
+void tasks_run_asked(void);                  /* in Wimp_Poll: a run action another process asked of this one */
 
 #endif

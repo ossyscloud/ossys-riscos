@@ -4,12 +4,15 @@
  * tree at /tmp/served/<name> for as long as the connection lasts and shows it in a viewer (a confined program cannot
  * reach the Filer itself); every program, of whatever kind, then reads the archive's files there. What ServedFS asks is
  * answered from Wimp_Poll (serve_pump), by the image filing system's own entries, as FileSwitch asks them for a name
- * inside the archive: listings, catalogue information and files, read only. The task that loaded the image filing
- * system serves; when it ends, the mount goes.
+ * inside the archive: listings, catalogue information and files, and the changes (a file written whole, deleted,
+ * renamed, a directory made, a time set), which the image filing system makes in the archive file itself. The mount
+ * is writable when the archive file is; an image filing system that cannot write says so, and that is the answer.
+ * The task that loaded the image filing system serves; when it ends, the mount goes.
  *
  * The messages (ServedFS's comment has them whole): each a 32-bit length and that many bytes; "S" path, "L" path, "R"
- * offset length path, answered with a status byte and what was asked. Paths are as OSSys names the files: "/" between
- * names, each a RISC OS name with dots for slashes and its type's ,xxx suffix unless its extension says as much.
+ * offset length path; "W" mtime path-length path data, "D" path, "M" path, "N" from-length from to, "T" mtime path;
+ * answered with a status byte and what was asked. Paths are as OSSys names the files: "/" between names, each a RISC
+ * OS name with dots for slashes and its type's ,xxx suffix unless its extension says as much.
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #include "kernel.h"
 #include "imagefs.h"
@@ -23,12 +26,14 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <strings.h>
+#include <time.h>
 #ifdef __wasm__
 #include <ossys.h>
 #include <ossys/abi.h>
 #endif
 
-enum { ST_OK, ST_NOENT, ST_NOTDIR, ST_ISDIR, ST_IO };
+enum { ST_OK, ST_NOENT, ST_NOTDIR, ST_ISDIR, ST_IO, ST_ACCESS, ST_INVAL, ST_EXIST, ST_NOTEMPTY, ST_ROFS };
 
 /* The archives this task serves: the image file, its image filing system, the connection and where it is mounted. */
 /* (`when`: the archive's own time, in ms, for what inside has none.) */
@@ -111,6 +116,23 @@ static uint64_t mtime_ms(const Served *s, const ImgCat *c) {
 static uint32_t type_of(const ImgCat *c) { return c->kind != 2 && (c->load >> 20) == 0xFFF ? (c->load >> 8) & 0xFFF : 0xFFFFFFFFu; }
 static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 
+/* A date stamp of a type at a time in ms since 1970 (0: now). */
+static void stamp_ms(uint32_t type, uint64_t ms, uint32_t *load, uint32_t *exec) {
+  if (!ms) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); ms = (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
+  uint64_t cs = ms / 10 + 220898880000ull;
+  *load = 0xFFF00000u | ((type & 0xFFF) << 8) | (uint32_t)((cs >> 32) & 0xFF);
+  *exec = (uint32_t)cs;
+}
+/* The status for a RISC OS error from a change. */
+static uint8_t status_of(err_t e) {
+  const char *m = errmsg(e);
+  if (strstr(m, "not empty")) return ST_NOTEMPTY;
+  if (strstr(m, "read only") || strstr(m, "read-only") || strstr(m, "cannot be written") || strstr(m, "not support")) return ST_ROFS;
+  if (strstr(m, "already there") || strstr(m, "already exists")) return ST_EXIST;
+  if (strstr(m, "not found")) return ST_NOENT;
+  return ST_IO;
+}
+
 /* The answer to one question. */
 /* Whether a path's last name is the one the tree lists the object by (with its type's suffix where it has one), so
  * that "prog" is not found beside "prog,ffb" and the type is never lost. */
@@ -125,10 +147,65 @@ static void answer(Served *s, const uint8_t *q, uint32_t n) {
   if (!n) return;
   char path[1024]; uint8_t op = q[0];
   const uint8_t *p = q + 1; uint32_t pn = n - 1; uint64_t off = 0; uint32_t want = 0;
+  const uint8_t *data = 0; uint32_t dn = 0;
   if (op == 'R') { if (pn < 12) { send_msg(s->fd, ST_IO, 0, 0); return; } memcpy(&off, p, 8); memcpy(&want, p + 8, 4); p += 12; pn -= 12; }
+  if (op == 'T') { if (pn < 8) { send_msg(s->fd, ST_INVAL, 0, 0); return; } memcpy(&off, p, 8); p += 8; pn -= 8; }
+  /* (W and N: a path whose length comes first, then the data or the second path.) */
+  if (op == 'W' || op == 'N') {
+    uint32_t l;
+    if (op == 'W') { if (pn < 12) { send_msg(s->fd, ST_INVAL, 0, 0); return; } memcpy(&off, p, 8); p += 8; pn -= 8; }
+    if (pn < 4 || (memcpy(&l, p, 4), l > pn - 4)) { send_msg(s->fd, ST_INVAL, 0, 0); return; }
+    data = p + 4 + l; dn = pn - 4 - l; pn = l; p += 4;
+  }
   if (pn >= sizeof path) pn = sizeof path - 1;
   memcpy(path, p, pn); path[pn] = 0;
   char inner[512]; inner_of(path, inner, sizeof inner);
+  if (op == 'W' || op == 'D' || op == 'M' || op == 'N' || op == 'T') {
+    /* A change: the file read last may be another now. */
+    free(last.data); last.data = 0;
+    if (!*inner) { send_msg(s->fd, op == 'M' ? ST_EXIST : ST_INVAL, 0, 0); return; }
+    const char *leaf = strrchr(path, '/'); leaf = leaf ? leaf + 1 : path;
+    ImgCat c; int there = !imagefs_info(s->fs, s->host, inner, &c) && c.kind;
+    err_t e = 0;
+    if (op == 'W') {
+      if (there && c.kind == 2) { send_msg(s->fd, ST_ISDIR, 0, 0); return; }
+      uint32_t load, exec; stamp_ms(fs_type_of_leaf(leaf), off, &load, &exec);
+      e = imagefs_save_data(s->fs, s->host, inner, load, exec, data, dn);
+    } else if (op == 'D') {
+      if (!there) { send_msg(s->fd, ST_NOENT, 0, 0); return; }
+      e = imagefs_delete(s->fs, s->host, inner);
+    } else if (op == 'M') {
+      if (there) { send_msg(s->fd, ST_EXIST, 0, 0); return; }
+      uint32_t load, exec; stamp_ms(0xFFD, 0, &load, &exec);
+      e = imagefs_mkdir(s->fs, s->host, inner, load, exec);
+    } else if (op == 'T') {
+      if (!there) { send_msg(s->fd, ST_NOENT, 0, 0); return; }
+      uint32_t load = c.load, exec = c.exec;
+      if ((c.load >> 20) == 0xFFF) stamp_ms((c.load >> 8) & 0xFFF, off ? off : 1, &load, &exec);
+      e = imagefs_set_cat(s->fs, s->host, inner, load, exec, c.attr);
+    } else {
+      char to[1024], tinner[512]; size_t tn = dn < sizeof to ? dn : sizeof to - 1;
+      memcpy(to, data, tn); to[tn] = 0; inner_of(to, tinner, sizeof tinner);
+      if (!there) { send_msg(s->fd, ST_NOENT, 0, 0); return; }
+      if (!*tinner) { send_msg(s->fd, ST_INVAL, 0, 0); return; }
+      const char *tleaf = strrchr(to, '/'); tleaf = tleaf ? tleaf + 1 : to;
+      ImgCat d; int was = !imagefs_info(s->fs, s->host, tinner, &d) && d.kind;
+      if (was && strcasecmp(inner, tinner)) {
+        /* What is at the new name goes, as rename(2) has it: a file, or a directory that is empty. */
+        if (d.kind == 2 && c.kind != 2) { send_msg(s->fd, ST_ISDIR, 0, 0); return; }
+        if (d.kind != 2 && c.kind == 2) { send_msg(s->fd, ST_NOTDIR, 0, 0); return; }
+        e = imagefs_delete(s->fs, s->host, tinner);
+      }
+      if (!e) e = imagefs_rename(s->fs, s->host, inner, tinner);
+      /* The new name's type, where it says one other than the file's. */
+      uint32_t t = fs_type_of_leaf(tleaf);
+      if (!e && c.kind != 2 && (c.load >> 20) == 0xFFF && ((c.load >> 8) & 0xFFF) != t)
+        e = imagefs_set_cat(s->fs, s->host, tinner, (c.load & 0xFFF000FFu) | (t << 8), c.exec, c.attr);
+    }
+    if (e && verbose) fprintf(stderr, "[riscos] %c %s: %s\n", op, path, errmsg(e));
+    send_msg(s->fd, e ? status_of(e) : ST_OK, 0, 0);
+    return;
+  }
   if (op == 'S') {
     uint8_t r[17]; memset(r, 0, sizeof r);
     if (!*inner) { r[0] = 2; put64(r + 9, s->when); }
@@ -215,7 +292,7 @@ static err_t serve_and_open(int fs, const char *host, const char *inside) {
   static int made;
   char sock[64]; snprintf(sock, sizeof sock, "riscos-served-%d-%d", (int)getpid(), ++made);
   int l = listen_on(sock); if (l < 0) return mkerr(0x1E6, "The archive cannot be shown in OSSys's Filer: no socket (%s)", strerror(errno));
-  snprintf(line, sizeof line, "servefs @%s \"%s\" -open \"%s\"", sock, name, inside);
+  snprintf(line, sizeof line, "servefs @%s \"%s\"%s -open \"%s\"", sock, name, access(host, W_OK) ? "" : " -rw", inside);
   int code = ossys_command(line, said, sizeof said);
   /* Mounted (its path said first), ServedFS's connection is waiting, whether or not the viewer opened. */
   int fd = code >= 0 && said[0] == '/' ? accept(l, 0, 0) : -1;

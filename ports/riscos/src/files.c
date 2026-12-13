@@ -1,7 +1,7 @@
 /* FileSwitch over OSSys's files: RISC OS names (. and / swapped, $, @, ^, path variables) onto host paths, file
  * types as the ,xxx suffix (or from the extension), and ResourceFS in memory. OS_File, OS_Find, OS_GBPB, OS_Args,
  * OS_BGet, OS_BPut, OS_FSControl. A name that runs into an image file of a type an image filing system in a module
- * takes (imagefs.c) goes on inside the image: what lies there is the image filing system's, and read only.
+ * takes (imagefs.c) goes on inside the image: what lies there, and changing it, is the image filing system's.
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #include "kernel.h"
 #include "imagefs.h"
@@ -14,6 +14,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 char fs_root[1024] = "/home";
@@ -284,8 +285,8 @@ static err_t resolve_in(const char *base_host, const char *rest, Obj *o, int mus
   return 0;
 }
 
-/* Changing what is inside an image: not here. */
-static err_t img_ro(const Obj *o) { return o->img && o->inner[0] ? mkerr(0xC1, "'%s' is inside an image, which is read-only here", o->inner) : 0; }
+/* Whether an object is inside an image (not the image file itself): what changes it is the image filing system's. */
+static int in_img(const Obj *o) { return o->img && o->inner[0]; }
 
 static int is_fs_name(const char *s) {
   static const char *names[] = { "HostFS", "ADFS", "SCSI", "SCSIFS", "SDFS", "RAM", "RAMFS", "IDEFS", "Net", "NetFS", "ShareFS", "DOSFS", "CDFS", "RISCOS", 0 };
@@ -479,19 +480,66 @@ static void catinfo(const Obj *o, Cat *c) {
 
 /* ------------------------------------------------------------------------------------------------ open files */
 
-typedef struct { int used, fd, res; uint32_t data, ext, ptr; int write, owned; char name[2048]; } Handle;   /* owned: data is an RMA block of ours */
+/* owned: data is an RMA block of ours. held: an image file's, which the image filing system holds (not closed by a
+ * close of all files). img: a file inside an image open for writing, its image filing system + 1, the image file and
+ * the path inside: written whole into the image when it is closed (data, ext; cap the block's size). */
+/* mem: an image file being written whose filing system cannot read a file open for writing (a connected host folder):
+ * held here whole while it is open (memlen, memcap), and written back whole when it is closed, if it changed. */
+typedef struct { int used, fd, res; uint32_t data, ext, ptr; int write, owned, held, img; uint32_t cap; char *img_host, *img_inner; uint8_t *mem; uint32_t memlen, memcap; int memdirty; char name[2048]; } Handle;
 static Handle handles[256];
 
+static err_t hclosed(void) { return mkerr(0xDE, "Channel not open"); }
 static Handle *hget(uint32_t h) { return h > 0 && h < 256 && handles[h].used ? &handles[h] : 0; }
 
-static void hclose(Handle *h) {
+static err_t hclose(Handle *h) {
+  err_t e = 0;
+  if (h->img) {
+    /* (Typed and stamped now, keeping the type it had.) */
+    uint32_t load = 0xFFF00000u | (0xFFDu << 8), exec = 0; ImgCat c;
+    if (!imagefs_info(h->img - 1, h->img_host, h->img_inner, &c) && c.kind == 1 && (c.load >> 20) == 0xFFF) load = c.load;
+    uint64_t cs = ((uint64_t)time(0) + 2208988800ull) * 100;
+    load = (load & 0xFFFFFF00u) | (uint32_t)((cs >> 32) & 0xFF); exec = (uint32_t)cs;
+    e = imagefs_save(h->img - 1, h->img_host, h->img_inner, load, exec, h->data, h->data + h->ext, 0);
+    free(h->img_host); free(h->img_inner);
+  }
+  if (h->mem) {
+    int fd = h->memdirty ? open(h->name, O_WRONLY | O_TRUNC) : -1;
+    if (fd >= 0) {
+      for (uint32_t at = 0; at < h->memlen;) { ssize_t w = write(fd, h->mem + at, h->memlen - at); if (w <= 0) { if (!e) e = mkerr(0xC6, "The archive '%s' could not be written back", h->name); break; } at += (uint32_t)w; }
+      close(fd);
+    } else if (h->memdirty && !e) e = mkerr(0xC1, "Can't write '%s': %s", h->name, strerror(errno));
+    free(h->mem); h->mem = 0;
+  }
   if (!h->res) close(h->fd);
   if (h->owned) heap_free(RMA_BASE, h->data);
   h->used = 0;
+  return e;
+}
+
+/* A host file's bytes, read, written, its length set or read: in memory for one held so (mem), else the file's. */
+static ssize_t hpread(Handle *h, void *to, size_t n, uint32_t at) {
+  if (!h->mem) return pread(h->fd, to, n, at);
+  if (at >= h->memlen) return 0;
+  if (n > h->memlen - at) n = h->memlen - at;
+  memcpy(to, h->mem + at, n);
+  return (ssize_t)n;
+}
+static int htrunc(Handle *h, uint32_t n) {
+  if (!h->mem) return ftruncate(h->fd, n);
+  if (n > h->memcap) { uint32_t cap = n + n / 2 + 4096; uint8_t *m = realloc(h->mem, cap); if (!m) return -1; h->mem = m; h->memcap = cap; }
+  if (n > h->memlen) memset(h->mem + h->memlen, 0, n - h->memlen);
+  h->memlen = n; h->memdirty = 1;
+  return 0;
+}
+static ssize_t hpwrite(Handle *h, const void *from, size_t n, uint32_t at) {
+  if (!h->mem) return pwrite(h->fd, from, n, at);
+  if (at + n > h->memlen && htrunc(h, at + (uint32_t)n)) return -1;
+  memcpy(h->mem + at, from, n); h->memdirty = 1;
+  return (ssize_t)n;
 }
 
 void fs_close_all(void) {
-  for (int i = 1; i < 256; i++) if (handles[i].used) hclose(&handles[i]);
+  for (int i = 1; i < 256; i++) if (handles[i].used && !handles[i].held) hclose(&handles[i]);
 }
 
 static int new_slot(void) { for (int i = 255; i >= 1; i--) if (!handles[i].used) return i; return 0; }
@@ -500,17 +548,34 @@ err_t fs_open_host(const char *host, uint32_t *handle) {
   int slot = new_slot(); if (!slot) return mkerr(0xC0, "Too many open files");
   int fd = open(host, O_RDONLY); if (fd < 0) return mkerr(0xD6, "File '%s' not found", host);
   Handle *h = &handles[slot]; memset(h, 0, sizeof *h);
-  h->used = 1; h->fd = fd; snprintf(h->name, sizeof h->name, "%s", host);
+  h->used = 1; h->held = 1; h->fd = fd; snprintf(h->name, sizeof h->name, "%s", host);
   *handle = (uint32_t)slot;
   return 0;
 }
 
-void fs_close_handle(uint32_t handle) { Handle *h = handle > 0 && handle < 256 && handles[handle].used ? &handles[handle] : 0; if (h) hclose(h); }
+err_t fs_handle_writable(uint32_t handle) {
+  Handle *h = hget(handle); if (!h || h->res) return hclosed();
+  if (h->write) return 0;
+  int fd = open(h->name, O_RDWR);
+  if (fd < 0) return errno == EACCES || errno == EROFS || errno == EPERM ? mkerr(0xC1, "The archive '%s' cannot be written", h->name) : mkerr(0xC1, "Can't write '%s': %s", h->name, strerror(errno));
+  uint8_t b;
+  if (pread(fd, &b, 1, 0) >= 0) { close(h->fd); h->fd = fd; h->write = 1; return 0; }
+  /* Its filing system cannot read it open for writing: held in memory, read through the handle for reading. */
+  close(fd);
+  struct stat st; if (fstat(h->fd, &st)) return mkerr(0xC1, "Can't read '%s'", h->name);
+  uint32_t n = (uint32_t)st.st_size;
+  uint8_t *m = malloc(n + 4096); if (!m) return mkerr(0x184, "Not enough memory to write '%s'", h->name);
+  for (uint32_t at = 0; at < n;) { ssize_t r = pread(h->fd, m + at, n - at, at); if (r <= 0) { free(m); return mkerr(0xC1, "Can't read '%s'", h->name); } at += (uint32_t)r; }
+  h->mem = m; h->memlen = n; h->memcap = n + 4096; h->memdirty = 0; h->write = 1;
+  return 0;
+}
 
-static err_t hclosed(void) { return mkerr(0xDE, "Channel not open"); }
+err_t fs_close_handle(uint32_t handle) { Handle *h = handle > 0 && handle < 256 && handles[handle].used ? &handles[handle] : 0; return h ? hclose(h) : 0; }
+
 
 static uint32_t hextent(Handle *h) {
   if (h->res) return h->ext;
+  if (h->mem) return h->memlen;
   struct stat st; if (fstat(h->fd, &st)) return 0;
   return (uint32_t)st.st_size;
 }
@@ -528,7 +593,7 @@ static err_t os_find(void) {
     uint32_t h = cpu.r[1];
     if (h == 0) { fs_close_all(); return 0; }
     Handle *x = hget(h); if (!x) return hclosed();
-    hclose(x); return 0;
+    return hclose(x);
   }
   char name[1024]; mem_str(name, sizeof name, cpu.r[1], 0);
   int path_kind = (int)(op & 3);
@@ -546,14 +611,22 @@ static err_t os_find(void) {
   if (!slot) return mkerr(0xC0, "Too many open files");
   Handle *h = &handles[slot]; memset(h, 0, sizeof *h);
   if (o.img && o.inner[0]) {
-    /* A file inside an image: read whole into the RMA, and served from there. */
-    if (!in) return mkerr(0xC1, "'%s' is inside an image, which is read-only here", name);
+    /* A file inside an image: read whole into the RMA, and served from there; one open for writing is written into
+     * the image whole when it is closed. */
     ImgCat ic; e = imagefs_info(o.img - 1, o.host, o.inner, &ic); if (e) return e;
-    if (ic.kind != 1) { if (ic.kind == 2 && (op & 4)) return mkerr(0xB5, "'%s' is a directory", name); if (op & 8) return mkerr(0xD6, "File '%s' not found", name); cpu.r[0] = 0; return 0; }
-    uint8_t *d; uint32_t len; e = imagefs_read(o.img - 1, o.host, o.inner, &d, &len); if (e) return e;
-    uint32_t b = heap_alloc(RMA_BASE, len ? len : 4); if (!b) { free(d); return mkerr(0x184, "Not enough memory in the RMA"); }
-    mem_write(b, d, len); free(d);
+    if (ic.kind == 2) { if (op & 4) return mkerr(0xB5, "'%s' is a directory", name); cpu.r[0] = 0; return 0; }
+    if (ic.kind != 1 && !out) { if (op & 8) return mkerr(0xD6, "File '%s' not found", name); cpu.r[0] = 0; return 0; }
+    uint8_t *d = 0; uint32_t len = 0;
+    if (!out && (e = imagefs_read(o.img - 1, o.host, o.inner, &d, &len))) return e;
+    uint32_t cap = len > 4096 ? len : 4096;
+    uint32_t b = heap_alloc(RMA_BASE, in ? (len ? len : 4) : cap); if (!b) { free(d); return mkerr(0x184, "Not enough memory in the RMA"); }
+    if (len) mem_write(b, d, len);
+    free(d);
+    /* (A slot taken now: opening the image may have taken the one found before.) */
+    if (!(slot = new_slot())) { heap_free(RMA_BASE, b); return mkerr(0xC0, "Too many open files"); }
+    h = &handles[slot]; memset(h, 0, sizeof *h);
     h->used = 1; h->res = 1; h->owned = 1; h->data = b; h->ext = len;
+    if (!in) { h->write = 1; h->img = o.img; h->cap = cap; h->img_host = strdup(o.host); h->img_inner = strdup(o.inner); }
     snprintf(h->name, sizeof h->name, "%s", name);
     cpu.r[0] = (uint32_t)slot; return 0;
   }
@@ -593,15 +666,35 @@ static int hread(Handle *h, uint32_t dst, uint32_t n, uint32_t at) {
     return (int)n;
   }
   uint8_t *tmp = malloc(n ? n : 1);
-  ssize_t r = pread(h->fd, tmp, n, at);
+  ssize_t r = hpread(h, tmp, n, at);
   if (r > 0) mem_write(dst, tmp, (uint32_t)r);
   free(tmp);
   return r < 0 ? 0 : (int)r;
 }
+/* A file inside an image open for writing: its block made at least `n` long (its extent is the caller's to set). */
+static err_t hgrow(Handle *h, uint32_t n) {
+  if (n <= h->cap) return 0;
+  uint32_t cap = n + n / 2, b = heap_alloc(RMA_BASE, cap);
+  if (!b) return mkerr(0xC6, "Not enough memory in the RMA for '%s'", h->name);
+  uint8_t *t = malloc(h->ext ? h->ext : 1); mem_read(t, h->data, h->ext); mem_write(b, t, h->ext); free(t);
+  heap_free(RMA_BASE, h->data); h->data = b; h->cap = cap;
+  return 0;
+}
+static err_t hsetext(Handle *h, uint32_t n) {
+  err_t e = hgrow(h, n); if (e) return e;
+  if (n > h->ext) { uint8_t *z = calloc(1, n - h->ext); mem_write(h->data + h->ext, z, n - h->ext); free(z); }
+  h->ext = n;
+  return 0;
+}
 static err_t hwrite(Handle *h, uint32_t src, uint32_t n, uint32_t at) {
+  if (h->img) {
+    err_t e = at + n > h->ext ? hsetext(h, at + n) : 0; if (e) return e;
+    uint8_t *tmp = malloc(n ? n : 1); mem_read(tmp, src, n); mem_write(h->data + at, tmp, n); free(tmp);
+    return 0;
+  }
   if (h->res || !h->write) return mkerr(0xC1, "File not open for writing");
   uint8_t *tmp = malloc(n ? n : 1); mem_read(tmp, src, n);
-  ssize_t r = pwrite(h->fd, tmp, n, at);
+  ssize_t r = hpwrite(h, tmp, n, at);
   free(tmp);
   if (r < 0 || (uint32_t)r != n) return mkerr(0xC6, "Disc full");
   return 0;
@@ -612,16 +705,17 @@ static err_t os_bget(void) {
   uint8_t c = 0;
   int n;
   if (h->res) { n = h->ptr < h->ext; if (n) c = mem_rd8(h->data + h->ptr); }
-  else n = (int)pread(h->fd, &c, 1, h->ptr);
+  else n = (int)hpread(h, &c, 1, h->ptr);
   if (n <= 0) { cpu.r[0] = 0xFFFFFFFFu; cpu.cpsr |= PSR_C; return 0; }
   h->ptr++; cpu.r[0] = c; cpu.cpsr &= ~PSR_C;
   return 0;
 }
 static err_t os_bput(void) {
   Handle *h = hget(cpu.r[1]); if (!h) return hclosed();
+  if (h->img) { uint8_t b = (uint8_t)cpu.r[0]; uint32_t at = h->ptr; err_t e = at + 1 > h->ext ? hsetext(h, at + 1) : 0; if (e) return e; mem_wr8(h->data + at, b); h->ptr++; return 0; }
   if (h->res || !h->write) return mkerr(0xC1, "File not open for writing");
   uint8_t c = (uint8_t)cpu.r[0];
-  if (pwrite(h->fd, &c, 1, h->ptr) != 1) return mkerr(0xC6, "Disc full");
+  if (hpwrite(h, &c, 1, h->ptr) != 1) return mkerr(0xC6, "Disc full");
   h->ptr++;
   return 0;
 }
@@ -635,13 +729,20 @@ static err_t os_args(void) {
     return 0;
   }
   Handle *h = hget(cpu.r[1]); if (!h) return hclosed();
+  if (h->img) switch (r) {                       /* a file inside an image open for writing */
+    case 1: h->ptr = cpu.r[2]; return h->ptr > h->ext ? hsetext(h, h->ptr) : 0;
+    case 3: { err_t e = hsetext(h, cpu.r[2]); if (h->ptr > h->ext) h->ptr = h->ext; return e; }
+    case 6: { err_t e = cpu.r[2] > h->ext ? hsetext(h, cpu.r[2]) : 0; cpu.r[2] = h->ext; return e; }
+    case 4: cpu.r[2] = h->cap; return 0;
+    case 255: return 0;
+  }
   switch (r) {
     case 0: cpu.r[2] = h->ptr; return 0;
-    case 1: h->ptr = cpu.r[2]; if (!h->res && h->ptr > hextent(h) && h->write) { if (ftruncate(h->fd, h->ptr)) {} } return 0;
+    case 1: h->ptr = cpu.r[2]; if (!h->res && h->ptr > hextent(h) && h->write) { if (htrunc(h, h->ptr)) {} } return 0;
     case 2: case 4: cpu.r[2] = hextent(h); return 0;
-    case 3: if (h->res || !h->write) return mkerr(0xC1, "File not open for writing"); if (ftruncate(h->fd, cpu.r[2])) return mkerr(0xC6, "Disc full"); if (h->ptr > cpu.r[2]) h->ptr = cpu.r[2]; return 0;
+    case 3: if (h->res || !h->write) return mkerr(0xC1, "File not open for writing"); if (htrunc(h, cpu.r[2])) return mkerr(0xC6, "Disc full"); if (h->ptr > cpu.r[2]) h->ptr = cpu.r[2]; return 0;
     case 5: if (h->ptr >= hextent(h)) cpu.r[2] = 1, cpu.cpsr |= PSR_C; else cpu.r[2] = 0, cpu.cpsr &= ~PSR_C; return 0;
-    case 6: if (!h->res && h->write && cpu.r[2] > hextent(h)) { if (ftruncate(h->fd, cpu.r[2])) {} } cpu.r[2] = hextent(h); return 0;
+    case 6: if (!h->res && h->write && cpu.r[2] > hextent(h)) { if (htrunc(h, cpu.r[2])) {} } cpu.r[2] = hextent(h); return 0;
     case 7: {                                    /* the canonical name */
       char name[2048];
       if (h->res) snprintf(name, sizeof name, "%s", h->name);
@@ -665,7 +766,7 @@ static err_t os_args(void) {
       return 0;
     }
     case 254: cpu.r[0] = h->write ? 0xC0 : 0x40; cpu.r[2] = h->res ? FS_RES : FS_HOST; return 0;
-    case 255: if (!h->res) fsync(h->fd); return 0;
+    case 255: if (!h->res && !h->mem) fsync(h->fd); return 0;
     default: return 0;
   }
 }
@@ -818,10 +919,21 @@ err_t fs_read_all(const char *roname, uint8_t **data, uint32_t *len) {
   return 0;
 }
 
-static err_t save_block(const char *name, uint32_t type, uint32_t start, uint32_t end, int create_only) {
+/* A date stamp for now, with a type. */
+static void stamp_now(uint32_t type, uint32_t *load, uint32_t *exec) {
+  struct stat st; memset(&st, 0, sizeof st); st.st_mtime = time(0);
+  stamp(&st, type, load, exec);
+}
+
+/* `le`: the load and execution addresses to give the file, for one saved inside an image (else typed and stamped now). */
+static err_t save_block_as(const char *name, uint32_t type, uint32_t start, uint32_t end, int create_only, const uint32_t *le) {
   Obj o; err_t e = resolve(name, &o, 0, 0); if (e) return e;
   if (o.res) return mkerr(0xC1, "ResourceFS is read-only");
-  if ((e = img_ro(&o))) return e;
+  if (in_img(&o)) {
+    uint32_t load, exec;
+    if (le) load = le[0], exec = le[1]; else stamp_now(type == TYPE_UNTYPED ? 0xFFD : type, &load, &exec);
+    return imagefs_save(o.img - 1, o.host, o.inner, load, exec, start, end > start ? end : start, create_only);
+  }
   struct stat st;
   if (!stat(o.host, &st) && S_ISDIR(st.st_mode)) return mkerr(0xB5, "'%s' is a directory", name);
   char path[2048]; typed_name(o.host, type, path, sizeof path);
@@ -839,11 +951,29 @@ static err_t save_block(const char *name, uint32_t type, uint32_t start, uint32_
   close(fd);
   return 0;
 }
+static err_t save_block(const char *name, uint32_t type, uint32_t start, uint32_t end, int create_only) { return save_block_as(name, type, start, end, create_only, 0); }
+
+/* Catalogue information written inside an image (OS_File 1 to 4, 9, 18): `which` 1 all, 2 load, 3 exec, 4 attributes,
+ * 9 stamped now, 18 the type. */
+static err_t set_cat_in_image(const Obj *o, const char *name, int which) {
+  Cat c; catinfo(o, &c);
+  if (!c.kind) return mkerr(0xD6, "File '%s' not found", name);
+  uint32_t load = c.load, exec = c.exec, attr = c.attr;
+  if (which == 1 || which == 2) load = cpu.r[2];
+  if (which == 1 || which == 3) exec = cpu.r[3];
+  if (which == 1 || which == 4) attr = cpu.r[5];
+  if (which == 9 || which == 18) {
+    uint32_t type = which == 18 ? cpu.r[2] & 0xFFF : (load >> 20) == 0xFFF ? (load >> 8) & 0xFFF : 0xFFD;
+    if (which == 18 && (load >> 20) == 0xFFF) load = (load & 0xFFF000FFu) | (type << 8);
+    else stamp_now(type, &load, &exec);
+  }
+  return imagefs_set_cat(o->img - 1, o->host, o->inner, load, exec, attr);
+}
 
 static err_t set_type(const char *name, uint32_t type) {
   Obj o; err_t e = resolve(name, &o, 1, 0); if (e) return e;
   if (o.res) return mkerr(0xC1, "ResourceFS is read-only");
-  if ((e = img_ro(&o))) return e;
+  if (in_img(&o)) { cpu.r[2] = type; return set_cat_in_image(&o, name, 18); }
   char path[2048]; typed_name(o.host, type, path, sizeof path);
   if (strcmp(path, o.host) && rename(o.host, path)) return mkerr(0xC1, "Can't set the type of '%s'", name);
   return 0;
@@ -858,17 +988,22 @@ static err_t os_file(void) {
   uint32_t r = cpu.r[0] & 0xFF;
   char name[1024]; mem_str(name, sizeof name, cpu.r[1], 0);
   switch (r) {
-    case 0: { uint32_t load = cpu.r[2]; uint32_t type = (load >> 20) == 0xFFF ? (load >> 8) & 0xFFF : 0xFFD; return save_block(name, type, cpu.r[4], cpu.r[5], 0); }
+    case 0: { uint32_t le[2] = { cpu.r[2], cpu.r[3] }; uint32_t type = (le[0] >> 20) == 0xFFF ? (le[0] >> 8) & 0xFFF : 0xFFD; return save_block_as(name, type, cpu.r[4], cpu.r[5], 0, le); }
     case 10: return save_block(name, cpu.r[2] & 0xFFF, cpu.r[4], cpu.r[5], 0);
-    case 7: { uint32_t load = cpu.r[2]; uint32_t type = (load >> 20) == 0xFFF ? (load >> 8) & 0xFFF : 0xFFD; return save_block(name, type, cpu.r[4], cpu.r[5], 1); }
+    case 7: { uint32_t le[2] = { cpu.r[2], cpu.r[3] }; uint32_t type = (le[0] >> 20) == 0xFFF ? (le[0] >> 8) & 0xFFF : 0xFFD; return save_block_as(name, type, cpu.r[4], cpu.r[5], 1, le); }
     case 11: return save_block(name, cpu.r[2] & 0xFFF, cpu.r[4], cpu.r[5], 1);
-    case 1: case 2: { uint32_t load = cpu.r[2]; if ((load >> 20) == 0xFFF) return set_type(name, (load >> 8) & 0xFFF); return 0; }
-    case 3: case 4: case 9: return 0;
+    case 1: case 2: case 3: case 4: case 9: {
+      Obj o; err_t e;
+      /* (Inside an image the image filing system keeps all of it; a host file keeps its type and its own time.) */
+      if (imagefs_any()) { if ((e = resolve(name, &o, 1, 0))) return e; if (in_img(&o)) return set_cat_in_image(&o, name, (int)r); }
+      if (r <= 2) { uint32_t load = cpu.r[2]; if ((load >> 20) == 0xFFF) return set_type(name, (load >> 8) & 0xFFF); }
+      return 0;
+    }
     case 18: return set_type(name, cpu.r[2] & 0xFFF);
     case 8: {
       Obj o; err_t e = resolve(name, &o, 0, 0); if (e) return e;
       if (o.res) return mkerr(0xC1, "ResourceFS is read-only");
-      if ((e = img_ro(&o))) return e;
+      if (in_img(&o)) { uint32_t load, exec; stamp_now(0xFFD, &load, &exec); return imagefs_mkdir(o.img - 1, o.host, o.inner, load, exec); }
       make_parents(o.host);
       if (mkdir(o.host, 0777) && errno != EEXIST) return mkerr(0xC1, "Can't create '%s': %s", name, strerror(errno));
       return 0;
@@ -878,7 +1013,7 @@ static err_t os_file(void) {
       Cat c; catinfo(&o, &c); put_cat(&c, 0);
       if (!c.kind) return 0;
       if (o.res) return mkerr(0xC1, "ResourceFS is read-only");
-      if ((e = img_ro(&o))) return e;
+      if (in_img(&o)) return imagefs_delete(o.img - 1, o.host, o.inner);
       if ((c.kind == 2 ? rmdir(o.host) : unlink(o.host))) return mkerr(errno == ENOTEMPTY ? 0xB4 : 0xBD, errno == ENOTEMPTY ? "Directory not empty" : "Access violation");
       return 0;
     }
@@ -1032,7 +1167,11 @@ static err_t os_fscontrol(void) {
       Obj a, b; err_t e = resolve(name, &a, 1, 0); if (e) return e;
       e = resolve(to, &b, 0, 0); if (e) return e;
       if (a.res || b.res) return mkerr(0xC1, "ResourceFS is read-only");
-      if ((e = img_ro(&a)) || (e = img_ro(&b))) return e;
+      if (in_img(&a) || in_img(&b)) {
+        /* Within one image, by its filing system; from one place to another, not (as RISC OS says). */
+        if (!in_img(&a) || !in_img(&b) || a.img != b.img || strcmp(a.host, b.host)) return mkerr(0xB0, "Bad rename");
+        return imagefs_rename(a.img - 1, a.host, a.inner, b.inner);
+      }
       /* Keep the type: carry the suffix to the new name. */
       char dest[2048]; uint32_t t; fs_type_of_host(a.host, &t);
       if (t == TYPE_DIR) snprintf(dest, sizeof dest, "%s", b.host); else typed_name(b.host, t, dest, sizeof dest);
@@ -1053,7 +1192,7 @@ static err_t os_fscontrol(void) {
     case 27: {
       Obj o; err_t e = resolve(name, &o, 1, 0); if (e) return e;
       if (o.res) return mkerr(0xC1, "ResourceFS is read-only");
-      if ((e = img_ro(&o))) return e;
+      if (in_img(&o)) return imagefs_delete(o.img - 1, o.host, o.inner);
       if (unlink(o.host) && rmdir(o.host)) return mkerr(0xBD, "Can't wipe '%s'", name);
       return 0;
     }

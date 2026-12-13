@@ -829,6 +829,7 @@ static err_t poll(int idle) {
     caret_hide();
     tasks_receive(0);
     serve_pump();                                           /* (archives this task serves to OSSys's Filer) */
+    tasks_run_asked();                                      /* (a file another process asked this one to open) */
     auto_redraws();
     if (pw_first && mem_rd32(pw)) { reason = 13; wrw(b, 0, pw); wrw(b, 4, mem_rd32(pw)); }
     if (reason == 0xFFFFFFFFu && !(mask & 2)) for (int k = 0; k < nstack; k++) { int i = stack[k]; if (wins[i].ninval && !wins[i].held) { reason = 1; wrw(b, 0, wins[i].handle); break; } }

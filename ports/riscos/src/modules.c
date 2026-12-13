@@ -468,6 +468,16 @@ int module_loaded_command(const char *name) {
   return 0;
 }
 
+/* Whether a module loaded from a file (*RMLoad, not RISC OS 5's own) has a *command of this name: a run action that
+ * names one acts in the process that loaded the module. */
+int module_file_command(const char *name) {
+  for (int i = 0; i < nmods; i++) {
+    if (!mods[i].base || mods[i].romaddr) continue;
+    for (int k = 0; k < mods[i].ncmds; k++) if (!strcasecmp(mods[i].cmds[k], name)) return 1;
+  }
+  return 0;
+}
+
 /* *Help for a module or a command: its help text. */
 int module_help(const char *topic) {
   for (int i = 0; i < nmods; i++) {

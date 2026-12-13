@@ -2,7 +2,7 @@
  * module names) FileSwitch opens as directories, and the plain kind (OS_FSControl 12), registered but reached only
  * by the module's own SWIs. FileSwitch here is ours (files.c), over OSSys's files: a name that runs through an image
  * file goes on inside it, and what is asked of the part inside is asked of the image filing system's entry points,
- * which read the image through a FileSwitch handle on the file, as on RISC OS. Images are read, not written.
+ * which read and write the image through a FileSwitch handle on the file, as on RISC OS.
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #include "kernel.h"
 #include "imagefs.h"
@@ -62,6 +62,7 @@ static err_t call_ifs(int fs, int entry, uint32_t r[8]) {
   ImageFS *f = &ifs[fs];
   if (!f->entry[entry]) return mkerr(0x1E6, "The image filing system has no entry for this");
   uint32_t in0 = r[0];
+  if (verbose > 1) fprintf(stderr, "[riscos] image filing system entry %d (%u) r1=%08X r2=%08X r3=%08X r4=%08X r6=%08X\n", entry, in0, r[1], r[2], r[3], r[4], r[6]);
   err_t e = call_entry(f->base + f->entry[entry], f->pw, r);
   if (e && verbose) fprintf(stderr, "[riscos] image filing system entry %d (%u): %s\n", entry, in0, errmsg(e));
   return e;
@@ -76,12 +77,12 @@ static uint32_t gstr(const char *s) {
   return a;
 }
 
-static void unmount(Mount *m) {
-  if (!m->used) return;
+static err_t unmount(Mount *m) {
+  if (!m->used) return 0;
   uint32_t r[8] = { 22, m->ih };
   call_ifs(m->fs, IE_FUNC, r);
-  fs_close_handle(m->fh);
   m->used = 0;
+  return fs_close_handle(m->fh);
 }
 
 /* The image filing system's handle for an image file, opening it the first time (and again if the file changed). */
@@ -170,6 +171,72 @@ err_t imagefs_read(int fs, const char *host, const char *inner, uint8_t **data, 
   if (e) { free(d); return e; }
   *data = d; *len = length;
   return 0;
+}
+
+/* ---- Writing. The image file's handle is made writable the first time (until then it is open for reading, so that
+ * an archive only looked at is never opened for writing), the image filing system's entry is called, and the image is
+ * then closed (Func 22) so that whatever it keeps is written into the file before the call returns; the next question
+ * opens it again (Func 21), from the file as it now is. */
+
+static err_t writable(int fs, const char *host, uint32_t *ih) {
+  err_t e = mount(fs, host, ih); if (e) return e;
+  for (int i = 0; i < (int)(sizeof mounts / sizeof *mounts); i++)
+    if (mounts[i].used && mounts[i].ih == *ih && mounts[i].fs == fs && !strcmp(mounts[i].host, host)) return fs_handle_writable(mounts[i].fh);
+  return 0;
+}
+static err_t written(int fs, const char *host, err_t e) {
+  for (int i = 0; i < (int)(sizeof mounts / sizeof *mounts); i++)
+    if (mounts[i].used && mounts[i].fs == fs && !strcmp(mounts[i].host, host)) { err_t c = unmount(&mounts[i]); if (!e) e = c; }
+  return e;
+}
+
+err_t imagefs_save(int fs, const char *host, const char *inner, uint32_t load, uint32_t exec, uint32_t start, uint32_t end, int create_only) {
+  uint32_t ih; err_t e = writable(fs, host, &ih); if (e) return e;
+  uint32_t r[8] = { create_only ? 7u : 0u, gstr(inner), load, exec, start, end, ih };
+  return written(fs, host, call_ifs(fs, IE_FILE, r));
+}
+
+err_t imagefs_save_data(int fs, const char *host, const char *inner, uint32_t load, uint32_t exec, const uint8_t *data, uint32_t len) {
+  uint32_t buf = heap_alloc(RMA_BASE, len ? len : 4); if (!buf) return mkerr(0x184, "Not enough memory in the RMA to write '%s'", inner);
+  mem_write(buf, data, len);
+  err_t e = imagefs_save(fs, host, inner, load, exec, buf, buf + len, 0);
+  heap_free(RMA_BASE, buf);
+  return e;
+}
+
+err_t imagefs_delete(int fs, const char *host, const char *inner) {
+  uint32_t ih; err_t e = writable(fs, host, &ih); if (e) return e;
+  uint32_t r[8] = { 6, gstr(inner), 0, 0, 0, 0, ih };
+  return written(fs, host, call_ifs(fs, IE_FILE, r));
+}
+
+err_t imagefs_mkdir(int fs, const char *host, const char *inner, uint32_t load, uint32_t exec) {
+  uint32_t ih; err_t e = writable(fs, host, &ih); if (e) return e;
+  uint32_t r[8] = { 8, gstr(inner), load, exec, 0, 0, ih };
+  return written(fs, host, call_ifs(fs, IE_FILE, r));
+}
+
+err_t imagefs_set_cat(int fs, const char *host, const char *inner, uint32_t load, uint32_t exec, uint32_t attr) {
+  uint32_t ih; err_t e = writable(fs, host, &ih); if (e) return e;
+  uint32_t r[8] = { 1, gstr(inner), load, exec, 0, attr, ih };
+  return written(fs, host, call_ifs(fs, IE_FILE, r));
+}
+
+err_t imagefs_rename(int fs, const char *host, const char *from, const char *to) {
+  uint32_t ih; err_t e = writable(fs, host, &ih); if (e) return e;
+  uint32_t r[8] = { 8, gstr(from), gstr(to), 0, 0, 0, ih };
+  e = written(fs, host, call_ifs(fs, IE_FUNC, r));
+  if (!e && !r[1]) return 0;
+  /* Not done (SparkFS's Zip does not rename): a file is saved under its new name, with its own catalogue
+   * information, and then deleted under the old. */
+  ImgCat c; uint8_t *d; uint32_t len;
+  if (imagefs_info(fs, host, from, &c) || c.kind != 1) return e ? e : mkerr(0xB0, "Bad rename");
+  ImgCat there; if (!imagefs_info(fs, host, to, &there) && there.kind) return mkerr(0xC4, "'%s' is already there", to);
+  if ((e = imagefs_read(fs, host, from, &d, &len))) return e;
+  e = imagefs_save_data(fs, host, to, c.load, c.exec, d, len);
+  free(d);
+  if (!e && c.attr) imagefs_set_cat(fs, host, to, c.load, c.exec, c.attr);
+  return e ? e : imagefs_delete(fs, host, from);
 }
 
 /* OS_FSControl 12 (AddFS), 16 (RemoveFS), 35 (RegisterImageFS), 36 (DeregisterImageFS). */

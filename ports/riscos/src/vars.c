@@ -184,7 +184,7 @@ static err_t substitute(const char *args, const char *tmpl, char *out, int size,
   return 0;
 }
 err_t substitute_args(const char *args, const char *tmpl, char *out, int size) { return substitute(args, tmpl, out, size, 1); }
-err_t substitute_obey(const char *args, const char *tmpl, char *out, int size) { return substitute(args, tmpl, out, size, 3); }
+err_t substitute_obey(const char *args, const char *tmpl, char *out, int size) { return substitute(args, tmpl, out, size, 2); }   /* (nothing appended: an Obey line takes what it names) */
 
 /* ------------------------------------------------------------------------------------------------ expressions */
 

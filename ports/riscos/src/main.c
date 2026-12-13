@@ -14,6 +14,7 @@
 #include "kernel.h"
 #include "screen.h"
 #include "addon.h"
+#include "wimp.h"
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -104,6 +105,18 @@ int main(int argc, char **argv) {
   char cwd[1024];
   if (getcwd(cwd, sizeof cwd) && !strncmp(cwd, fs_root, strlen(fs_root))) snprintf(fs_csd, sizeof fs_csd, "%s", cwd);
   else snprintf(fs_csd, sizeof fs_csd, "%s", fs_root);
+
+  /* -open: a running task may open each file itself, as on RISC OS (wimp_tasks.c); the application opens the rest. */
+  if (open_app) {
+    int left = i;
+    for (int k = i; k < argc; k++) {
+      char abs[2100];
+      if (argv[k][0] == '/' || !getcwd(cwd, sizeof cwd)) snprintf(abs, sizeof abs, "%s", argv[k]); else snprintf(abs, sizeof abs, "%s/%s", cwd, argv[k]);
+      if (!tasks_offer_open(abs)) argv[left++] = argv[k];
+    }
+    if (left == i) return 0;
+    argc = left;
+  }
 
   char command[1024] = ""; size_t l = 0;
   if (open_app) {

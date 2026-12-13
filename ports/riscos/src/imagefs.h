@@ -17,10 +17,19 @@ const char *imagefs_plain_name(uint32_t number);
 err_t imagefs_info(int fs, const char *host, const char *inner, ImgCat *c);
 err_t imagefs_list(int fs, const char *host, const char *inner, const char *pat, ImgEntry **out, int *count);
 err_t imagefs_read(int fs, const char *host, const char *inner, uint8_t **data, uint32_t *len);
+/* Changing what is inside: a file saved from memory (guest addresses; create_only: of its length, contents not
+ * given), or from a host buffer; deleted; a directory made; catalogue information set; renamed within the image. */
+err_t imagefs_save(int fs, const char *host, const char *inner, uint32_t load, uint32_t exec, uint32_t start, uint32_t end, int create_only);
+err_t imagefs_save_data(int fs, const char *host, const char *inner, uint32_t load, uint32_t exec, const uint8_t *data, uint32_t len);
+err_t imagefs_delete(int fs, const char *host, const char *inner);
+err_t imagefs_mkdir(int fs, const char *host, const char *inner, uint32_t load, uint32_t exec);
+err_t imagefs_set_cat(int fs, const char *host, const char *inner, uint32_t load, uint32_t exec, uint32_t attr);
+err_t imagefs_rename(int fs, const char *host, const char *from, const char *to);
 
 /* files.c */
 err_t fs_open_host(const char *host, uint32_t *handle);  /* a FileSwitch handle on a host file, for reading */
-void fs_close_handle(uint32_t handle);
+err_t fs_handle_writable(uint32_t handle);               /* the same, now open for writing too (once) */
+err_t fs_close_handle(uint32_t handle);                  /* (an image file held in memory is written back) */
 int fs_wild(const char *pat, const char *s);
 /* Where a name leads, for a directory viewer: an image file or a place inside one (its image filing system, the image
  * file, the path inside: "" its root), or a host directory (fs -1, its path). */

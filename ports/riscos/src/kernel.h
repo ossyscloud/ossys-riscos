@@ -165,6 +165,7 @@ void service_call(uint32_t service);                              /* to every mo
 err_t module_ensure(const char *title);
 int module_help(const char *topic);
 int module_loaded_command(const char *name);
+int module_file_command(const char *name);             /* of a module loaded from a file */
 int module_has_command(const char *name);              /* loaded or not */
 int module_file_is26(const char *host);
 extern char modules_dir[1024];
