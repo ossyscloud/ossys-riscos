@@ -246,7 +246,14 @@ static void trap(uint32_t n) {
     case TRAP_HLINE: screen_entry(); return;
     case TRAP_VEC_PASS: vec_claimed = 0; cpu.stop = 1; return;
     case TRAP_VEC_CLAIM: vec_claimed = 1; cpu.stop = 1; return;
-    case TRAP_PV_BRANCH0: case TRAP_PV_UNDEF: case TRAP_PV_SWI: case TRAP_PV_PABORT: case TRAP_PV_DABORT:
+    case TRAP_PV_BRANCH0:
+      /* Reached at address 0, a branch through zero: to the vector's claimant, else RISC OS's error. */
+      if (cpu.r[15] == 4) {
+        if (procvec_claimed(0)) { cpu.r[15] = procvec[0]; return; }
+        raise_error(mkerr(0x80000005u, "Internal error: branch through zero"), 0);
+      }
+      /* fall through */
+    case TRAP_PV_UNDEF: case TRAP_PV_SWI: case TRAP_PV_PABORT: case TRAP_PV_DABORT:
     case TRAP_PV_ADDREX: case TRAP_PV_IRQ:
       procvec_default_routine((int)(n - TRAP_PV_BRANCH0)); return;
     case TRAP_ESCAPE: case TRAP_EVENT: case TRAP_UPCALL: case TRAP_CALLBACK:
@@ -1144,6 +1151,7 @@ void kernel_init(void) {
   mem_map(IRQ_STACK_BASE, PAGE_SIZE); mem_map(SVC_STACK_BASE, PAGE_SIZE); mem_map(ABT_STACK_BASE, PAGE_SIZE); mem_map(UND_STACK_BASE, PAGE_SIZE);
   mem_map(KPAGE, PAGE_SIZE);
   for (uint32_t i = 0; i < TRAP_COUNT; i++) mem_wr32(TRAP_ADDR(i), 0xEF000000u | (TRAP_SWI_BASE + i));
+  mem_wr32(0, 0xEF000000u | (TRAP_SWI_BASE + TRAP_PV_BRANCH0));   /* the branch through zero vector, at 0 */
   hal_init();
   procvec_reset();
   for (uint32_t i = 0; i < 5; i++) mem_wr32(PLATFEAT_IRQDELAY + 4 * i, 0xE1A00000u);   /* MOV r0, r0 */
