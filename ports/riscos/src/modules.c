@@ -26,6 +26,7 @@ typedef struct Mod {
   uint32_t pw;            /* its private word */
   uint32_t romaddr;       /* where it ran in the ROM: it is put back there (some hold addresses within themselves) */
   int loading;
+  int is26;               /* a 26-bit module: its code in the 26-bit modules' heap, entered in the 26-bit SVC mode */
 } Mod;
 
 static Mod *mods; static int nmods;
@@ -230,14 +231,19 @@ static err_t init_module(Mod *m, const char *tail) {
 /* Puts a module's bytes into the RMA and starts it. */
 static err_t insert(Mod *m, const uint8_t *data, uint32_t len, const char *tail) {
   uint32_t b;
+  if (m->is26) {
+    /* (With RISCOS$26Bit Off, as RISC OS 5 does: refused, for an emulator the user has loaded to take.) */
+    if (!own26()) return mkerr(0x10D, "Module '%s' is not 32-bit compatible", m->title);
+    err_t e = mod26_area(); if (e) return e;
+  }
   if (m->romaddr) { b = m->romaddr; mem_map(b, len); }
-  else if (!(b = heap_alloc(RMA_BASE, len))) return mkerr(0x184, "Not enough room in the RMA for %s", m->title);
+  else if (!(b = heap_alloc(m->is26 ? MOD26_BASE : RMA_BASE, len))) return mkerr(0x184, "Not enough room in the RMA for %s", m->title);
   mem_write(b, data, len);
   m->base = b;
   m->loading = 1;
   err_t e = init_module(m, tail);
   m->loading = 0;
-  if (e) { if (!m->romaddr) heap_free(RMA_BASE, b); m->base = 0; return e; }
+  if (e) { if (!m->romaddr) heap_free(m->is26 ? MOD26_BASE : RMA_BASE, b); m->base = 0; return e; }
   if (verbose) fprintf(stderr, "[riscos] %s at &%08X\n", m->title, b);
   /* Others may want to know: Service_ModuleStarted would go here. */
   return 0;
@@ -320,11 +326,11 @@ err_t module_load_file(const char *host, const char *tail, uint32_t *base) {
   uint32_t len; uint8_t *d = read_host(host, &len);
   if (!d) return mkerr(0xD6, "File not found");
   Mod probe; memset(&probe, 0, sizeof probe); describe(&probe, d, len);
-  /* RISC OS 5 refuses a 26-bit module so, rather than have it fail when it runs. */
-  if (!says_32bit(d, len)) { free(d); return mkerr(0x10D, "Module '%s' is not 32-bit compatible", probe.title); }
   Mod *m = by_title(probe.title);
   if (m && m->base) { free(d); return mkerr(0x101, "Module %s is already loaded", probe.title); }   /* (RISC OS replaces it) */
   if (!m) { m = add_mod(probe.title); m->swibase = probe.swibase; snprintf(m->prefix, sizeof m->prefix, "%s", probe.prefix); m->swis = probe.swis; m->nswis = probe.nswis; m->cmds = probe.cmds; m->ncmds = probe.ncmds; }
+  /* One that does not say it is 32-bit (which RISC OS 5 refuses) runs in the 26-bit modes. */
+  m->is26 = !m->romaddr && !says_32bit(d, len);
   err_t e = insert(m, d, len, tail);
   free(d);
   if (!e && base) *base = m->base;
@@ -346,6 +352,7 @@ err_t module_swi(uint32_t number, int *found) {
     uint32_t r10 = cpu.r[10], r11 = cpu.r[11], r12 = cpu.r[12];
     uint32_t caller = cpu.cpsr;
     cpu.r[11] = number & 63; cpu.r[12] = m->pw;
+    if (m->is26) cpu.cpsr &= ~PSR_V;      /* (a 26-bit handler returns with the flags of its R14: V set is an error) */
     uint32_t psr = call_arm(m->base + h, MODE_SVC);
     cpu.r[10] = r10; cpu.r[11] = r11; cpu.r[12] = r12;
     /* The handler's flags go back to the caller (C, and V for an error). */
@@ -429,6 +436,15 @@ int module_find_command(const char *name, err_t *e, const char *tail) {
   return 0;
 }
 
+/* Whether a module that is loaded has a *command of this name. */
+int module_loaded_command(const char *name) {
+  for (int i = 0; i < nmods; i++) {
+    if (!mods[i].base) continue;
+    for (int k = 0; k < mods[i].ncmds; k++) if (!strcasecmp(mods[i].cmds[k], name)) return 1;
+  }
+  return 0;
+}
+
 /* *Help for a module or a command: its help text. */
 int module_help(const char *topic) {
   for (int i = 0; i < nmods; i++) {
@@ -489,7 +505,7 @@ static Mod *mod_by_number(uint32_t n) {
 
 static err_t enter(Mod *m, const char *params) {
   uint32_t start = hdr(m, 0);
-  if (!start) return mkerr(0x103, "%s is not an application", m->title);
+  if (!start) return 0;                  /* (as RISC OS does: *RMRun of a module with no start code only loads it) */
   snprintf(env_cmdline, sizeof env_cmdline, "%s%s%s", m->title, *params ? " " : "", params);
   /* A module that is not 32-bit (flags word bit 0) runs in the 26-bit modes. */
   uint32_t fo = hdr(m, 48), flags = fo ? mem_rd32(m->base + fo) : 0;
@@ -534,7 +550,7 @@ err_t swi_modules(uint32_t n) {
       if (!m) return mkerr(0x102, "Module '%s' not found", name);
       /* A module that is starting is not in the chain yet (the ROM applications' wrapper counts its instances so). */
       if (r == 18 && m->loading) return mkerr(0x102, "Module '%s' not found", name);
-      if (r == 4) { if (m->base) { uint32_t fin = hdr(m, 8); if (fin) { uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs); cpu.r[10] = 0; cpu.r[12] = m->pw; call_arm(m->base + fin, MODE_SVC); memcpy(cpu.r, regs, sizeof regs); } if (!m->romaddr) heap_free(RMA_BASE, m->base); m->base = 0; } return 0; }
+      if (r == 4) { if (m->base) { uint32_t fin = hdr(m, 8); if (fin) { uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs); cpu.r[10] = 0; cpu.r[12] = m->pw; call_arm(m->base + fin, MODE_SVC); memcpy(cpu.r, regs, sizeof regs); } if (!m->romaddr) heap_free(m->is26 ? MOD26_BASE : RMA_BASE, m->base); m->base = 0; } return 0; }
       err_t e = ensure_loaded(m); if (e) return e;
       if (r == 2) { char params[1024] = ""; if (cpu.r[2]) mem_str(params, sizeof params, cpu.r[2], 0); return enter(m, params); }
       if (r == 18) {
@@ -549,6 +565,7 @@ err_t swi_modules(uint32_t n) {
       Mod probe; memset(&probe, 0, sizeof probe); describe(&probe, d, len);
       Mod *m = by_title(probe.title);
       if (!m) { m = add_mod(probe.title); m->swibase = probe.swibase; snprintf(m->prefix, sizeof m->prefix, "%s", probe.prefix); m->swis = probe.swis; m->nswis = probe.nswis; m->cmds = probe.cmds; m->ncmds = probe.ncmds; }
+      if (!m->base) m->is26 = !m->romaddr && !says_32bit(d, len);
       err_t e = insert(m, d, len, "");
       free(d);
       return e;

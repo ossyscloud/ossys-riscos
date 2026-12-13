@@ -14,6 +14,14 @@
 #define APP_BASE      0x00008000u
 #define APP_END       0x01000000u   /* the default application space: 16 MiB less 32 KiB */
 #define APP_MAX       0x01C00000u
+/* 26-bit modules' code: a heap of its own in the application space's top 2 MiB below APP_MAX, made only when the
+ * first one loads (mod26_area), when the slot may no longer reach it. It lies below the space from APP_MAX up that an
+ * emulator of 26-bit RISC OS keeps its world in, so both can be present. */
+#define MOD26_SIZE    0x00200000u
+#define MOD26_BASE    (APP_MAX - MOD26_SIZE)
+/* and 32 KiB below the heap, mapped with it: a module made by the old stubs relocates a null weak reference (its
+ * root stack size) to its base less &8000 and reads it, which on RISC OS lands in the RMA. */
+#define MOD26_BELOW   0x8000u
 #define APP_LIMIT     0x20000000u   /* AplWorkMaxSize: the hard limit of application space */
 #define RMA_BASE      0x20000000u
 #define RMA_SIZE      0x00C00000u
@@ -59,9 +67,11 @@ const char *errmsg(err_t e);        /* the message of an error, as a host string
 int shim26_is_veneer(uint32_t num);
 void shim26_call(uint32_t num);
 void shim26_return(void);
-err_t shim26_lib_init(void);
+err_t shim26_lib_init(int module);  /* SharedCLibrary_LibInitAPCS_R, or (module) LibInitModule */
 void shim26_reset(void);
 int own26(void);                    /* the personality runs 26-bit programs itself (RISCOS$26Bit not Off) */
+/* Whether an address is 26-bit modules' code: in their area once it exists (svc26_lo, svc26_hi; see mod26_area). */
+err_t mod26_area(void);             /* makes the 26-bit modules' area when the first one loads */
 
 /* The environment handlers of OS_ChangeEnvironment. */
 enum { ENV_MEMLIMIT, ENV_UNDEF, ENV_PABORT, ENV_DABORT, ENV_ADDREX, ENV_OTHER, ENV_ERROR, ENV_CALLBACK, ENV_BREAK,
@@ -71,6 +81,8 @@ extern EnvHandler env[ENV_COUNT];
 void env_defaults(void);
 
 extern Arm cpu;
+/* Whether an address is 26-bit modules' code: in their area once it exists (svc26_lo, svc26_hi). */
+static inline int is_mod26(uint32_t a) { return a - cpu.svc26_lo < cpu.svc26_hi - cpu.svc26_lo; }
 extern uint32_t app_end;            /* the application space's end (OS_GetEnv's R1) */
 extern char env_cmdline[1024];      /* the current command line (OS_GetEnv's R0) */
 extern int verbose;                 /* RISCOS_TRACE: report SWIs and module loads on stderr */
@@ -92,6 +104,7 @@ const char *swi_name(uint32_t number, char *buf, int size);
 /* Pieces in other files. */
 err_t os_cli(const char *line);                                   /* cli.c */
 err_t cli_run_file(const char *name, const char *tail);
+int cli_loads_module(const char *line);
 void cli_supervisor(void);
 err_t vars_set(const char *name, const char *value, int type);   /* vars.c: type 0 string, 1 number, 2 macro, 4 literal */
 const char *vars_get(const char *name, int expand);              /* null when unset; a static buffer */
@@ -142,6 +155,7 @@ int call_vector(uint32_t vec);                                   /* through its 
 void service_call(uint32_t service);                              /* to every module, with cpu.r[] */
 err_t module_ensure(const char *title);
 int module_help(const char *topic);
+int module_loaded_command(const char *name);
 extern char modules_dir[1024];
 
 /* The terminal (vdu.c). */
