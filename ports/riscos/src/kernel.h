@@ -198,6 +198,9 @@ err_t substitute_obey(const char *args, const char *tmpl, char *out, int size); 
 void printf_vdu(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void modules_list(void (*line)(const char *));
 void fs_catalogue(const char *dir, void (*line)(const char *));
+/* serve.c */
+err_t serve_open_dir(const char *name);              /* *Filer_OpenDir: a viewer of OSSys's Filer on a directory or in an archive */
+void serve_pump(void);                               /* answers what ServedFS asks of the archives served, from Wimp_Poll */
 extern int task_is26, oneshot;
 
 #endif

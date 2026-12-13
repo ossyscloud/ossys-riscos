@@ -19,6 +19,9 @@
 char fs_root[1024] = "/home";
 char fs_csd[1024] = "/home";
 static char fs_psd[1024];
+/* A current directory inside an image (*Dir into an archive): its image filing system + 1 (0: the current directory is
+ * fs_csd, a host directory), the image file and the path inside it. */
+static int csd_img; static char csd_img_host[2048], csd_img_inner[512];
 
 /* The areas made on first write (by design): the emulated system's choices,
  * /home/!Boot/Choices/emulators/RISCOS (Choices$Write), and the scrap directory, /tmp/riscos-scrap (Wimp$ScrapDir).
@@ -115,6 +118,24 @@ void fs_ro_name(const char *host, char *out, int size) {
   const char *s = strrchr(host, '/');
   if (!s) { snprintf(out, (size_t)size, "%s", host); return; }
   ro_leaf(s + 1, leaf, sizeof leaf);
+  /* "Unix:" takes the host directory up to the last '/' before the first '.': a directory with a dot in its name
+   * (/tmp/served/a.zip) goes after it as RISC OS names, from the one before it (Unix:/tmp/served.a/zip.leaf). */
+  const char *dotted = memchr(host, '.', (size_t)(s - host));
+  const char *from = 0;
+  if (dotted) for (const char *q = host; q < dotted; q++) if (*q == '/') from = q;   /* the '/' before the dotted name */
+  if (from && from > host) {
+    const char *prev = from - 1; while (prev > host && *prev != '/') prev--;
+    int o = snprintf(out, (size_t)size, "Unix:%.*s", (int)(prev - host + 1), host);
+    for (const char *p = prev + 1; p < s && o < size - 1;) {
+      size_t n = strcspn(p, "/"); if (p + n > s) n = (size_t)(s - p);
+      char comp[256], rl[256]; if (n >= sizeof comp) n = sizeof comp - 1;
+      memcpy(comp, p, n); comp[n] = 0; ro_leaf(comp, rl, sizeof rl);
+      o += snprintf(out + o, (size_t)(size - o), "%s%s", p == prev + 1 ? "" : ".", rl);
+      p += n; while (p < s && *p == '/') p++;
+    }
+    if (o < size - 1) snprintf(out + o, (size_t)(size - o), ".%s", leaf);
+    return;
+  }
   snprintf(out, (size_t)size, "Unix:%.*s.%s", (int)(s - host), host, leaf);
 }
 
@@ -196,6 +217,36 @@ static int image_of(const char *host) {
 
 /* Splits off a filing system or path variable prefix ("Name:"). Returns the rest. */
 static err_t resolve(const char *name, Obj *o, int must_exist, int depth);
+static err_t resolve_in(const char *base_host, const char *rest, Obj *o, int must_exist);
+
+/* A place inside an image: `rest` (dot-separated) below `base` within it. "^" climbs, and above the image's root goes
+ * on in the host directory that holds the image file. */
+static err_t resolve_in_image(int img, const char *image, const char *base, const char *rest, Obj *o, int must_exist) {
+  char inner[512]; snprintf(inner, sizeof inner, "%s", base);
+  for (const char *p = rest; *p;) {
+    const char *dot = strchr(p, '.');
+    size_t n = dot ? (size_t)(dot - p) : strlen(p);
+    char comp[256]; if (n >= sizeof comp) n = sizeof comp - 1;
+    memcpy(comp, p, n); comp[n] = 0;
+    if (!strcmp(comp, "^")) {
+      char *s = strrchr(inner, '.');
+      if (s) *s = 0;
+      else if (*inner) *inner = 0;
+      else {
+        char dir[2048]; snprintf(dir, sizeof dir, "%s", image);
+        char *sl = strrchr(dir, '/'); if (sl && sl != dir) *sl = 0;
+        return resolve_in(dir, dot ? dot + 1 : "", o, must_exist);
+      }
+    } else if (*comp && strcmp(comp, "@")) {
+      size_t l = strlen(inner); snprintf(inner + l, sizeof inner - l, "%s%s", l ? "." : "", comp);
+    }
+    if (!dot) break;
+    p = dot + 1;
+  }
+  memset(o, 0, sizeof *o); o->img = img;
+  snprintf(o->host, sizeof o->host, "%s", image); snprintf(o->inner, sizeof o->inner, "%s", inner);
+  return 0;
+}
 
 static err_t resolve_in(const char *base_host, const char *rest, Obj *o, int must_exist) {
   /* rest: dot-separated RISC OS components below base_host. */
@@ -217,11 +268,7 @@ static err_t resolve_in(const char *base_host, const char *rest, Obj *o, int mus
         size_t l = strlen(cur); snprintf(cur + l, sizeof cur - l, "/%s", leaf);
         /* An image file with more of the name after it: the rest is inside the image. */
         int img;
-        if (dot && imagefs_any() && (img = image_of(cur))) {
-          memset(o, 0, sizeof *o); o->img = img; snprintf(o->host, sizeof o->host, "%s", cur);
-          snprintf(o->inner, sizeof o->inner, "%s", dot + 1);
-          return 0;
-        }
+        if (dot && imagefs_any() && (img = image_of(cur))) return resolve_in_image(img, cur, "", dot + 1, o, must_exist);
       }
       else {
         char h[512]; host_leaf(comp, h, sizeof h);
@@ -270,6 +317,30 @@ static err_t resolve(const char *name, Obj *o, int must_exist, int depth) {
     int l; if (!gstrans(name, ex, sizeof ex - 1, 0x80000000, &l)) { ex[l] = 0; if (strcmp(ex, name)) return resolve(ex, o, must_exist, depth + 1); }
   }
   /* A host path given as one (a Terminal user's): absolute and under the root, or relative with a slash. */
+  /* A filing system's special field, "Name#special:$.path", as SparkFS and ArcFS name what is inside an archive
+   * (SparkFS#$.Downloads.a/zip:$.dir): when Name is a filing system a module registered that also registered an image
+   * filing system, it is the same place as the archive's own name with the path after it. The special field may hold
+   * colons itself (Unix:/...): the path starts after the last ":$", else the last colon. */
+  const char *hash = strchr(name, '#'), *colon1 = strchr(name, ':');
+  if (hash && colon1 && hash < colon1 && imagefs_any()) {
+    char fsname[64]; size_t n = (size_t)(hash - name);
+    if (n < sizeof fsname) {
+      memcpy(fsname, name, n); fsname[n] = 0;
+      int by = imagefs_of_plain(fsname);
+      if (by != -2) {
+        const char *end = 0; for (const char *q = hash; (q = strstr(q, ":$")); q++) end = q;
+        if (!end) end = strrchr(name, ':');
+        char special[1024]; n = (size_t)(end - hash - 1); if (n >= sizeof special) n = sizeof special - 1;
+        memcpy(special, hash + 1, n); special[n] = 0;
+        Obj t; err_t e = resolve(special, &t, 1, depth + 1); if (e) return e;
+        if (t.res || (t.img && t.inner[0])) return mkerr(0xD6, "'%s' is not an archive this can open", special);
+        int img = t.img ? t.img : by + 1;
+        if (!img) return mkerr(0xD6, "'%s' is not an archive %s can open", special, fsname);
+        const char *rest = end + 1; if (*rest == '$') rest++; if (*rest == '.') rest++;
+        return resolve_in_image(img, t.host, "", rest, o, must_exist);
+      }
+    }
+  }
   /* A prefix "Name:" or "Name::disc." */
   const char *colon = strchr(name, ':');
   if (colon && colon > name) {
@@ -328,6 +399,7 @@ static err_t resolve(const char *name, Obj *o, int must_exist, int depth) {
     return resolve(full, o, 0, depth + 1);
   }
   if (name[0] == '$' && (name[1] == '.' || !name[1])) return resolve_in(fs_root, name[1] ? name + 2 : "", o, must_exist);
+  if (csd_img && name[0] != '/') return resolve_in_image(csd_img, csd_img_host, csd_img_inner, name, o, must_exist);
   err_t e = resolve_in(fs_csd, name, o, must_exist);
   if (e || (must_exist && access(o->host, F_OK))) {
     /* Not a RISC OS name that exists: a host path under the root, as typed at a Unix prompt. */
@@ -867,6 +939,18 @@ static err_t canonical(const char *name, char *out, int size) {
 }
 err_t fs_canonical(const char *name, char *out, int size) { return canonical(name, out, size); }
 
+err_t fs_place(const char *name, int *fs, char *host, int hsize, char *inner, int isize) {
+  Obj o; err_t e = resolve(name, &o, 1, 0); if (e) return e;
+  struct stat st;
+  if (o.res || (!o.img && (stat(o.host, &st) || !S_ISDIR(st.st_mode)))) return mkerr(0xD6, "Directory '%s' not found", name);
+  snprintf(host, (size_t)hsize, "%s", o.host);
+  snprintf(inner, (size_t)isize, "%s", o.img ? o.inner : "");
+  *fs = o.img - 1;
+  return 0;
+}
+void fs_host_leaf(const char *ro, uint32_t type, char *out, int size) { char h[512]; host_leaf(ro, h, sizeof h); typed_name(h, type, out, size); }
+void fs_ro_leaf(const char *host, char *out, int size) { ro_leaf(host, out, size); }
+
 static uint32_t type_from_string(const char *s, int *ok) {
   *ok = 1;
   while (*s == ' ') s++;
@@ -904,11 +988,19 @@ static err_t os_fscontrol(void) {
   char name[1024]; if (r != 21 && r != 33 && r != 38) mem_str(name, sizeof name, cpu.r[1], 0);
   switch (r) {
     case 0: {
-      if (!cpu.r[1] || !*name) { snprintf(fs_psd, sizeof fs_psd, "%s", fs_csd); snprintf(fs_csd, sizeof fs_csd, "%s", fs_root); return 0; }
+      if (!cpu.r[1] || !*name) { snprintf(fs_psd, sizeof fs_psd, "%s", fs_csd); snprintf(fs_csd, sizeof fs_csd, "%s", fs_root); csd_img = 0; return 0; }
       Obj o; err_t e = resolve(name, &o, 1, 0); if (e) return e;
-      if (o.img) return mkerr(0xD6, "'%s' is an image: the current directory can't be inside one here", name);
+      if (o.img) {
+        /* Into an image: its root, or a directory inside it. (The previous directory stays a host one.) */
+        ImgCat c;
+        if (o.inner[0] && (imagefs_info(o.img - 1, o.host, o.inner, &c) || c.kind != 2)) return mkerr(0xD6, "Directory '%s' not found", name);
+        if (!csd_img) snprintf(fs_psd, sizeof fs_psd, "%s", fs_csd);
+        csd_img = o.img; snprintf(csd_img_host, sizeof csd_img_host, "%s", o.host); snprintf(csd_img_inner, sizeof csd_img_inner, "%s", o.inner);
+        return 0;
+      }
       struct stat st; if (o.res || stat(o.host, &st) || !S_ISDIR(st.st_mode)) return mkerr(0xD6, "Directory '%s' not found", name);
-      snprintf(fs_psd, sizeof fs_psd, "%s", fs_csd); snprintf(fs_csd, sizeof fs_csd, "%s", o.host);
+      if (!csd_img) snprintf(fs_psd, sizeof fs_psd, "%s", fs_csd);
+      snprintf(fs_csd, sizeof fs_csd, "%s", o.host); csd_img = 0;
       return 0;
     }
     case 1: case 10: case 14: case 15: case 19: case 22: case 23: return 0;

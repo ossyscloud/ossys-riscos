@@ -100,6 +100,9 @@ err_t cli_run_file(const char *name, const char *tail) {
     default: {
       char var[40]; snprintf(var, sizeof var, "Alias$@RunType_%03X", type & 0xFFF);
       const char *tmpl = vars_get(var, 0);
+      /* A zip file (Zip, &A91) runs as an Archive (&DDC) where only that has a run action, as an archiver of before
+       * RISC OS 5 sets (SparkFS). */
+      if (!tmpl && (type & 0xFFF) == 0xA91) tmpl = vars_get("Alias$@RunType_DDC", 0);
       if (!tmpl) return mkerr(0xDE, "No run action is defined for type &%03X ('%s')", type & 0xFFF, name);
       char t[1024]; snprintf(t, sizeof t, "%s", tmpl);
       char args[2048]; snprintf(args, sizeof args, "%s%s%s", name, *tail ? " " : "", tail);
@@ -109,10 +112,10 @@ err_t cli_run_file(const char *name, const char *tail) {
   }
 }
 
-/* The user's PreDesk, as RISC OS's !Boot.Choices.Boot.PreDesk: the modules in Choices:Boot.PreDesk are loaded, in the
- * order of their names, when a riscos process starts (each task is one), before its first command, so that a module
- * such as an emulator is in every task. One that will not load is reported and the rest still load. Without the
- * directory this is one lookup of a name. */
+/* The user's PreDesk, as RISC OS's !Boot.Choices.Boot.PreDesk: the modules in Choices:Boot.PreDesk are loaded and its
+ * Obey files run, in the order of their names, when a riscos process starts (each task is one), before its first
+ * command, so that a module such as an emulator, or an archiver's modules with the settings they need, are in every
+ * task. One that fails is reported and the rest still run. Without the directory this is one lookup of a name. */
 void cli_predesk(void) {
   char host[2048]; uint32_t type;
   if (fs_resolve("Choices:Boot.PreDesk", host, sizeof host, &type, 1)) return;
@@ -120,14 +123,15 @@ void cli_predesk(void) {
   char **names = 0; int n = 0; struct dirent *de;
   while ((de = readdir(d))) {
     char p[4200]; snprintf(p, sizeof p, "%s/%s", host, de->d_name);
-    if (de->d_name[0] == '.' || !fs_type_of_host(p, &type) || type != 0xFFA) continue;
+    if (de->d_name[0] == '.' || !fs_type_of_host(p, &type) || (type != 0xFFA && type != 0xFEB)) continue;
     names = realloc(names, sizeof *names * (size_t)(n + 1)); names[n++] = strdup(p);
   }
   closedir(d);
   for (int i = 1; i < n; i++) for (int j = i; j > 0 && strcasecmp(names[j - 1], names[j]) > 0; j--) { char *t = names[j]; names[j] = names[j - 1]; names[j - 1] = t; }
   for (int i = 0; i < n; i++) {
     char ro[2100], cmd[2200]; fs_ro_name(names[i], ro, sizeof ro);
-    snprintf(cmd, sizeof cmd, "RMLoad %s", ro);
+    uint32_t t = 0; fs_type_of_host(names[i], &t);
+    snprintf(cmd, sizeof cmd, "%s %s", t == 0xFEB ? "Obey" : "RMLoad", ro);
     err_t e = cli_vectored(cmd);
     if (e) fprintf(stderr, "riscos: PreDesk: %s: %s\n", ro, errmsg(e));
     free(names[i]);
@@ -500,6 +504,8 @@ static err_t c_wimptask(const char *t) {
   memcpy(cpu.r, regs, sizeof regs);
   return e;
 }
+/* *Filer_OpenDir: a viewer of OSSys's Filer, on a directory or inside an archive (serve.c). */
+static err_t c_filer_opendir(const char *t) { char n[1024]; split(t, n, sizeof n); return serve_open_dir(n); }
 static err_t c_desktop(const char *t) { (void)t; return mkerr(0x1E5, "The desktop is OSSys's own: RISC OS applications in windows come in a later stage"); }
 
 static const struct { const char *name; Cmd fn; } commands[] = {
@@ -515,6 +521,7 @@ static const struct { const char *name; Cmd fn; } commands[] = {
   { "SpoolOn", c_ignore }, { "IconSprites", c_iconsprites }, { "Pointer", c_ignore }, { "Desktop", c_desktop },
   { "Unplug", c_ignore }, { "RMReInit", c_ignore }, { "RMTidy", c_ignore }, { "Filer_Run", c_run },
   { "WimpTask", c_wimptask },
+  { "Filer_OpenDir", c_filer_opendir }, { "Filer_CloseDir", c_ignore },
   { 0, 0 },
 };
 

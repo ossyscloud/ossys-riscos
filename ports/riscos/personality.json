@@ -1,7 +1,7 @@
 {
   "name": "riscos",
   "title": "RISC OS programs",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "kind": "confined",
   "program": "/usr/bin/riscos",
   "launch": ["/usr/bin/riscos", "-run"],
@@ -12,7 +12,7 @@
     "interfaces": ["ossys:kernel/process", "ossys:desktop/wimp", "ossys:audio/output", "ossys:net/local", "ossys:kernel/modules", "ossys:system/personalities"],
     "files": { "/home": "rw", "/tmp": "rw", "/usr/lib/riscos": "ro", "/apps": "ro" },
     "starts": ["/usr/bin/riscos", "/bin/curl", "/bin/wget"],
-    "commands": ["iconsprites"],
+    "commands": ["iconsprites", "servefs"],
     "network": true,
     "clipboard": true,
     "print": false

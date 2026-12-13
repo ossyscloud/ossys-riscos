@@ -828,6 +828,7 @@ static err_t poll(int idle) {
     uint32_t reason = 0xFFFFFFFFu; uint8_t b[256]; memset(b, 0, sizeof b);
     caret_hide();
     tasks_receive(0);
+    serve_pump();                                           /* (archives this task serves to OSSys's Filer) */
     auto_redraws();
     if (pw_first && mem_rd32(pw)) { reason = 13; wrw(b, 0, pw); wrw(b, 4, mem_rd32(pw)); }
     if (reason == 0xFFFFFFFFu && !(mask & 2)) for (int k = 0; k < nstack; k++) { int i = stack[k]; if (wins[i].ninval && !wins[i].held) { reason = 1; wrw(b, 0, wins[i].handle); break; } }
@@ -1311,7 +1312,11 @@ err_t swi_wimp(uint32_t n) {
       str_at(cpu.r[0], s1, sizeof s1);
       if (cli_loads_module(s1)) {                                 /* (a module: this task's, so loaded here) */
         wlog("Wimp_StartTask \"%s\" (a module, here)", s1);
-        err_t e = cli_vectored(s1); cpu.r[0] = 0; return e;
+        /* A helper the user's PreDesk put in every process is this task's already. */
+        extern int module_was_loaded;
+        module_was_loaded = 0;
+        err_t e = cli_vectored(s1); cpu.r[0] = 0;
+        return module_was_loaded ? 0 : e;
       }
       uint32_t t = tasks_start(s1);
       wlog("Wimp_StartTask \"%s\"%s", s1, t ? "" : " (not started)");

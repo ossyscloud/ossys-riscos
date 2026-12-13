@@ -28,7 +28,19 @@ int imagefs_any(void) { return nifs; }
 
 int imagefs_for_type(uint32_t type) {
   for (int i = nifs - 1; i >= 0; i--) if (ifs[i].type == type) return i;
+  /* A zip file is Zip (&A91) to RISC OS 5 and Archive (&DDC) to the archivers of before, SparkFS among them, whose
+   * image filing system then takes it. */
+  if (type == 0xA91) return imagefs_for_type(0xDDC);
   return -1;
+}
+
+int imagefs_of_plain(const char *name) {
+  for (int i = 0; i < npfs; i++) {
+    if (strcasecmp(pfs[i].name, name)) continue;
+    for (int k = nifs - 1; k >= 0; k--) if (ifs[k].base == pfs[i].base) return k;
+    return -1;
+  }
+  return -2;
 }
 
 /* Calls an entry with r[0..7] (in and out), R12 the filing system's word: the caller's registers are kept. */
@@ -74,6 +86,7 @@ static void unmount(Mount *m) {
 
 /* The image filing system's handle for an image file, opening it the first time (and again if the file changed). */
 static err_t mount(int fs, const char *host, uint32_t *ih) {
+  if (fs < 0 || fs >= nifs) return mkerr(0x1E6, "The image filing system has gone");
   struct stat st; if (stat(host, &st)) return mkerr(0xD6, "File '%s' not found", host);
   Mount *free_slot = 0, *oldest = &mounts[0];
   for (int i = 0; i < (int)(sizeof mounts / sizeof *mounts); i++) {

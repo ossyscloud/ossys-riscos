@@ -339,12 +339,13 @@ int module_has_command(const char *name) {
   return 0;
 }
 
+int module_was_loaded;   /* set when a load is refused because a module of that title is loaded already */
 err_t module_load_file(const char *host, const char *tail, uint32_t *base) {
   uint32_t len; uint8_t *d = read_host(host, &len);
   if (!d) return mkerr(0xD6, "File not found");
   Mod probe; memset(&probe, 0, sizeof probe); describe(&probe, d, len);
   Mod *m = by_title(probe.title);
-  if (m && m->base) { free(d); return mkerr(0x101, "Module %s is already loaded", probe.title); }   /* (RISC OS replaces it) */
+  if (m && m->base) { free(d); module_was_loaded = 1; return mkerr(0x101, "Module %s is already loaded", probe.title); }   /* (RISC OS replaces it) */
   if (!m) { m = add_mod(probe.title); m->swibase = probe.swibase; snprintf(m->prefix, sizeof m->prefix, "%s", probe.prefix); m->swis = probe.swis; m->nswis = probe.nswis; m->cmds = probe.cmds; m->ncmds = probe.ncmds; }
   /* One that does not say it is 32-bit (which RISC OS 5 refuses) runs in the 26-bit modes. */
   m->is26 = !m->romaddr && !says_32bit(d, len);

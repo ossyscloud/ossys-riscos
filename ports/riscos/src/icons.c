@@ -249,8 +249,13 @@ static int boot(const char *app, const char *outfile) {
       if (!strcasecmp(cmd, "Set")) expand(rest, v, sizeof v); else snprintf(v, sizeof v, "%s", rest);
       set(a, v);
       unsigned type;
-      if (!strncasecmp(a, "Alias$@RunType_", 15) && strlen(a) == 18 && sscanf(a + 15, "%3x", &type) == 1 && !filer_own(type))
-        fprintf(out, "filer type %03x /usr/bin/riscos -open \"$APP\"\n", type);
+      if (!strncasecmp(a, "Alias$@RunType_", 15) && strlen(a) == 18 && sscanf(a + 15, "%3x", &type) == 1) {
+        if (!filer_own(type)) fprintf(out, "filer type %03x /usr/bin/riscos -open \"$APP\"\n", type);
+        /* An archiver's types are archives OSSys names by their extensions too, and nothing of OSSys's own opens: a zip
+         * (Archive, &DDC, before RISC OS 5's Zip, &A91) and a tar file (&C46), which it then opens. */
+        const char *ext = type == 0xDDC || type == 0xA91 ? "zip" : type == 0xC46 ? "tar" : 0;
+        if (ext) fprintf(out, "filer type %s /usr/bin/riscos -open \"$APP\"\n", ext);
+      }
     } else if (!strcasecmp(cmd, "IconSprites")) {
       expand(a, v, sizeof v);
       icon_sprites(app, v, out);
