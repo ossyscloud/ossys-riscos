@@ -182,7 +182,7 @@ function extractSourcePrograms(tar: string, to: string): boolean {
 }
 
 /** A file from the cache, else fetched into it; checked against its hash either way. */
-async function cached(path: string, url: string, sha256: string): Promise<Uint8Array> {
+export async function cached(path: string, url: string, sha256: string): Promise<Uint8Array> {
   let data: Uint8Array;
   if (existsSync(path)) data = readFileSync(path);
   else {

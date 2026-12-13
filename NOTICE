@@ -32,10 +32,16 @@ The RISC OS add-on
 RISC OS 5's file-type sprites
     The PNG files in the image's /usr/systems/riscos/riscos/!Boot/Sprites are
     RISC OS 5's file-type sprites, converted by the recipe (tools/sprites.ts,
-    riscos --sprites) from the Wimp's Sprites file (RISC OS Open's
-    Sources/Desktop/Wimp/Resources/UK/Sovereign/Sprites,ff9, IOMD source
-    tree 5.31; the same bytes are in the IOMD ROM image 5.30's resources, which
-    is where the build takes them), under the Apache License 2.0. They are
+    riscos --sprites) from the Wimp's Sprites11 file, 68 by 68 pixels (RISC OS Open's
+    Sources/Desktop/Wimp/Resources/UK/Sovereign/DiscSprites/Sprites11,ff9, IOMD
+    source tree 5.31; the same bytes are in its stable hard disc image 5.30,
+    !Boot/Resources/!ThemeDefs/Themes/Sovereign/Sprites11, which is where the
+    build takes them) and, for a type it lacks, the Sprites file, 34 by 34
+    (the same tree's .../Sovereign/Sprites,ff9, the bytes of the IOMD ROM image
+    5.30's resources), under the Apache License 2.0. The files are converted to
+    PNG and their image data compressed (a palette in place of RGBA), the
+    pictures themselves unchanged: a modification, as that licence asks to be
+    said. They are
     built into the image, never kept in this repository; the image carries a
     LICENCE beside them and the licence text in system/Licences/Apache-2.0.
 

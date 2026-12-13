@@ -101,8 +101,9 @@ start for the group's members (the manifest's `desktop.start`; before the user's
 own `!Boot`, so the user can override it), and applications and utilities beside
 it. The `!Boot` is a plain list of `filer` lines, made by the recipe, so
 starting the desktop never starts the emulator: `filer sprites` for RISC OS 5's
-file-type sprites (34 types, converted to PNG at build time from the Wimp's
-Sprites file, RISC OS Open's, Apache-2.0: see NOTICE) and `filer type` for the
+file-type sprites (34 types at 68 by 68 pixels, converted to PNG at build time
+from the Wimp's Sprites11 file, RISC OS Open's, Apache-2.0: see NOTICE; fetched
+with the stable hard disc image into `.cache/riscos/dl`) and `filer type` for the
 types RISC OS 5's own !Draw and !Paint open. To add an application, put its
 `!Name` directory in `ports/riscos/riscos/`: the recipe copies it there, reads its
 `!Boot,feb` with `riscos --boot <app> <file> --into <dir>` and appends the

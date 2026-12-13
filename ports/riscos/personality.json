@@ -1,7 +1,7 @@
 {
   "name": "riscos",
   "title": "RISC OS programs",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "kind": "confined",
   "group": "riscos",
   "program": "/usr/bin/riscos",

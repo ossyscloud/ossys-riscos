@@ -1,22 +1,34 @@
-// The Wimp's sprite file out of RISC OS 5's ROM, for the file-type icons of the image's /usr/systems/riscos/riscos/!Boot.
+// The Wimp's sprite files out of RISC OS Open's releases, for the file-type icons of the image's
+// /usr/systems/riscos/riscos/!Boot.
 //
 //   node sprites.ts extract <Messages module> <out file>      the Wimp's Sprites (Resources.Wimp.Sprites, in ResourceFS
-//                                                             inside the module that holds the ROM's resources)
-//   node sprites.ts select <png dir> <out dir> <manifest>     file_xxx.png of each type with three hexadecimal digits
-//                                                             that OSSys does not show by an extension of its own
-//                                                             (the manifest's desktop.types), as riscos_file_xxx.png
+//                                                             inside the module that holds the ROM's resources): 90 dots
+//                                                             an inch, 34 pixels an icon
+//   node sprites.ts extract11 <cache dir> <out file>          the same theme's Sprites11, for 180 dots an inch: 68 pixels an
+//                                                             icon, the same pictures drawn finer. From RISC OS Open's
+//                                                             stable hard disc image 5.30 (fetched into <cache dir>/dl, as
+//                                                             fetch.ts does, checked by its SHA-256), where it is the
+//                                                             Sovereign theme's: !Boot/Resources/!ThemeDefs/Themes/Sovereign/Sprites11
+//   node sprites.ts select <out dir> <manifest> <png dir>...  file_xxx.png of each type with three hexadecimal digits that
+//                                                             OSSys does not show by an extension of its own (the manifest's
+//                                                             desktop.types), as riscos_file_xxx.png, of the types the last
+//                                                             directory has: from the first directory that has the type
 //
-// The same bytes are RISC OS Open's Sources/Desktop/Wimp/Resources/UK/Sovereign/Sprites,ff9, in a component whose
-// LICENSE is the Apache License 2.0 (checked against the IOMD source tree 5.31 when that is in .cache/riscos/dl).
+// Both files are RISC OS Open's Sources/Desktop/Wimp/Resources/UK/Sovereign (Sprites, and DiscSprites/Sprites11) in the IOMD
+// source tree 5.31, in a component whose LICENSE is the Apache License 2.0 (checked against that tree when it is in
+// .cache/riscos/dl: the bytes are the same).
 //
 // Copyright (c) 2026, the OSSys authors. BSD-3-Clause.
 
 import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { cached, HD4_ZIP_SHA256, HD4_ZIP_URL, unzipEntry } from './fetch.ts';
 import { deflateSync, inflateSync } from 'node:zlib';
 
 const WANT = 'Resources.Wimp.Sprites';
+const HD4_ENTRY = 'HardDisc4/!Boot/Resources/!ThemeDefs/Themes/Sovereign/Sprites11';
+const SPRITES11_SHA256 = '7117508350a6d6f212b23b07b6675e04c6baac33e55549fbb49a85f1d9f01c34';
 
 function u32(b: Uint8Array, o: number): number {
   return (b[o]! | (b[o + 1]! << 8) | (b[o + 2]! << 16) | (b[o + 3]! << 24)) >>> 0;
@@ -42,7 +54,18 @@ function extract(module: string, out: string): void {
   console.log(`${out}: ${file.length} bytes, sha256 ${createHash('sha256').update(file).digest('hex')}`);
 }
 
-/** A PNG file with its image data compressed (riscos writes it stored, which suits a program with no zlib). */
+async function extract11(cache: string, out: string): Promise<void> {
+  const zip = await cached(join(cache, 'dl/HardDisc4.5.30.zip'), HD4_ZIP_URL, HD4_ZIP_SHA256);
+  const file = unzipEntry(zip, HD4_ENTRY);
+  const hash = createHash('sha256').update(file).digest('hex');
+  if (hash !== SPRITES11_SHA256) throw new Error(`${HD4_ENTRY}: sha256 ${hash}, expected ${SPRITES11_SHA256}`);
+  mkdirSync(dirname(out), { recursive: true });
+  writeFileSync(out, file);
+  console.log(`${out}: ${file.length} bytes, sha256 ${hash}`);
+}
+
+/** A PNG file as small as it goes: an 8-bit RGBA picture of at most 256 colours (with their transparency) becomes an indexed
+ * one, and the image data is compressed (riscos writes it stored, which suits a program with no zlib). */
 function squeeze(png: Buffer): Buffer {
   const crcTable = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
   const crc = (b: Buffer): number => { let c = 0xffffffff; for (const x of b) c = crcTable[(c ^ x) & 255]! ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
@@ -51,33 +74,61 @@ function squeeze(png: Buffer): Buffer {
     out.writeUInt32BE(data.length, 0); body.copy(out, 4); out.writeUInt32BE(crc(body), body.length + 4);
     return out;
   };
-  const parts: Buffer[] = [png.subarray(0, 8)], idat: Buffer[] = [];
+  const chunks: { type: string; data: Buffer }[] = [];
   for (let at = 8; at < png.length;) {
-    const n = png.readUInt32BE(at), type = png.toString('latin1', at + 4, at + 8), data = png.subarray(at + 8, at + 8 + n);
-    if (type === 'IDAT') idat.push(data);
-    else if (type === 'IEND') parts.push(chunk('IDAT', deflateSync(inflateSync(Buffer.concat(idat)), { level: 9 })), chunk('IEND', Buffer.alloc(0)));
-    else parts.push(chunk(type, data));
+    const n = png.readUInt32BE(at);
+    chunks.push({ type: png.toString('latin1', at + 4, at + 8), data: png.subarray(at + 8, at + 8 + n) });
     at += n + 12;
   }
-  return Buffer.concat(parts);
+  const head = chunks.find((c) => c.type === 'IHDR')!.data;
+  const w = head.readUInt32BE(0), h = head.readUInt32BE(4);
+  const raw = inflateSync(Buffer.concat(chunks.filter((c) => c.type === 'IDAT').map((c) => c.data)));
+  let image = raw, ihdr = head, extra: Buffer[] = [];
+  if (head[8] === 8 && head[9] === 6 && raw.length === h * (1 + 4 * w)) {
+    const colours = new Map<number, number>(), index = Buffer.alloc(h * (1 + w));
+    let plain = true;
+    for (let y = 0; y < h && plain; y++) {
+      if (raw[y * (1 + 4 * w)] !== 0) { plain = false; break; }
+      for (let x = 0; x < w; x++) {
+        const o = y * (1 + 4 * w) + 1 + 4 * x, key = raw[o + 3] === 0 ? 0 : raw.readUInt32BE(o);
+        let i = colours.get(key);
+        if (i === undefined) { i = colours.size; colours.set(key, i); }
+        if (i > 255) { plain = false; break; }
+        index[y * (1 + w) + 1 + x] = i;
+      }
+    }
+    if (plain) {
+      const plte = Buffer.alloc(3 * colours.size), trns = Buffer.alloc(colours.size);
+      for (const [key, i] of colours) { plte[3 * i] = key >>> 24; plte[3 * i + 1] = (key >>> 16) & 255; plte[3 * i + 2] = (key >>> 8) & 255; trns[i] = key & 255; }
+      ihdr = Buffer.from(head); ihdr[9] = 3;
+      image = index;
+      extra = [chunk('PLTE', plte), ...(trns.some((v) => v !== 255) ? [chunk('tRNS', trns)] : [])];
+    }
+  }
+  return Buffer.concat([png.subarray(0, 8), chunk('IHDR', ihdr), ...extra, chunk('IDAT', deflateSync(image, { level: 9 })), chunk('IEND', Buffer.alloc(0))]);
 }
 
-function select(pngs: string, out: string, manifest: string): void {
+function select(out: string, manifest: string, dirs: string[]): void {
   const types = Object.keys(JSON.parse(readFileSync(manifest, 'utf8')).desktop.types as Record<string, string>).map((t) => t.toLowerCase());
   mkdirSync(out, { recursive: true });
-  let n = 0;
-  for (const f of readdirSync(pngs).sort()) {
-    const m = /^file_([0-9a-f]{3})\.png$/.exec(f);
-    if (!m || types.includes(m[1]!)) continue;
-    writeFileSync(join(out, `riscos_${f}`), squeeze(readFileSync(join(pngs, f))));
-    n++;
+  const taken = new Map<string, string>();
+  // (The types of the last directory are the ones wanted; each earlier one gives a larger picture of a type that has one.)
+  const wanted = new Set(readdirSync(dirs.at(-1)!));
+  for (const dir of dirs) {
+    for (const f of readdirSync(dir).sort()) {
+      const m = /^file_([0-9a-f]{3})\.png$/.exec(f);
+      if (!m || types.includes(m[1]!) || taken.has(m[1]!) || !wanted.has(f)) continue;
+      writeFileSync(join(out, `riscos_${f}`), squeeze(readFileSync(join(dir, f))));
+      taken.set(m[1]!, dir);
+    }
   }
-  console.log(`${n} file types`);
+  console.log(`${taken.size} file types, ${dirs.map((d) => `${[...taken.values()].filter((x) => x === d).length} from ${d}`).join(', ')}`);
 }
 
 if (process.argv[1] && process.argv[1].endsWith('sprites.ts')) {
-  const [cmd, a, b, c] = process.argv.slice(2);
+  const [cmd, a, b, ...rest] = process.argv.slice(2);
   if (cmd === 'extract' && a && b) extract(a, b);
-  else if (cmd === 'select' && a && b && c) select(a, b, c);
-  else { console.error('usage: sprites.ts extract <module> <file> | select <png dir> <out dir> <manifest>'); process.exit(2); }
+  else if (cmd === 'extract11' && a && b) extract11(a, b).catch((e: unknown) => { console.error(e instanceof Error ? e.message : e); process.exit(1); });
+  else if (cmd === 'select' && a && b && rest.length) select(a, b, rest);
+  else { console.error('usage: sprites.ts extract <module> <file> | extract11 <cache dir> <file> | select <out dir> <manifest> <png dir>...'); process.exit(2); }
 }

@@ -192,8 +192,7 @@ static void expand(const char *in, char *out, size_t size) {
 /* The types the Filer shows as OSSys's own (by their extensions): a run action for them would never be asked for. */
 static int filer_own(unsigned type) { static const unsigned own[] = { 0xFFF, 0xB60, 0xC85, 0x695, 0xFAF, 0xADF, 0xA91 }; for (size_t i = 0; i < sizeof own / sizeof *own; i++) if (own[i] == type) return 1; return 0; }
 
-/* IconSprites <name>: the application's own sprite file, as RISC OS chooses it for a screen of square pixels at
- * 90 dots an inch (!Sprites22, else !Sprites), converted into the cache unless it is there already. */
+/* IconSprites <name>: the application's own sprite file, the finest it has (!Sprites11, else !Sprites22, else !Sprites), converted into the cache unless it is there already. */
 static void icon_sprites(const char *app, const char *name, FILE *out) {
   /* Only a file of the application's own: <Obey$Dir> is "\1", the application's directory. */
   if (name[0] != 1 || name[1] != '.') return;
@@ -206,8 +205,12 @@ static void icon_sprites(const char *app, const char *name, FILE *out) {
     for (char *c = comp; *c; c++) if (*c == '/') *c = '.';
     if (!dot) {
       char found[2400], want[300];
-      snprintf(want, sizeof want, "%s22", comp);
-      if (!find_in(dir, want, found, sizeof found) && !find_in(dir, comp, found, sizeof found)) return;
+      /* The finest the application has: !Sprites11 (twice the pixels of !Sprites, for 180 dots an inch), else !Sprites22, else !Sprites. */
+      snprintf(want, sizeof want, "%s11", comp);
+      if (!find_in(dir, want, found, sizeof found)) {
+        snprintf(want, sizeof want, "%s22", comp);
+        if (!find_in(dir, want, found, sizeof found) && !find_in(dir, comp, found, sizeof found)) return;
+      }
       struct stat st; if (stat(found, &st) || !S_ISREG(st.st_mode)) return;
       uint32_t h = 2166136261u;
       for (const char *c = found; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;
