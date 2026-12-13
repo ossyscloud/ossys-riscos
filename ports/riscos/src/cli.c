@@ -333,7 +333,7 @@ static err_t c_rmensure(const char *t) {
   /* What this kernel does itself, in place of RISC OS's modules of these names. */
   static const struct { const char *name; double version; } builtin[] = {
     { "UtilityModule", 5.30 }, { "CallASWI", 0.08 }, { "FileSwitch", 2.87 }, { "ResourceFS", 0.30 }, { "FPEmulator", 4.40 },
-    { "WindowManager", 5.85 }, { 0, 0 } };
+    { "WindowManager", 5.85 }, { "SoundDMA", 1.72 }, { 0, 0 } };
   for (int i = 0; builtin[i].name; i++)
     if (!strcasecmp(n, builtin[i].name)) { if (builtin[i].version + 1e-9 >= atof(v)) return 0; return *r ? os_cli(r) : mkerr(0x101, "Module %s is too old", n); }
   err_t e = module_ensure(n);
@@ -382,9 +382,19 @@ static err_t c_rename(const char *t) {
   cpu.r[0] = 25; cpu.r[1] = ab; cpu.r[2] = bb; return swi_files(0x29);
 }
 static err_t c_copy(const char *t) {
-  char a[1024], b[1024]; const char *r = split(t, a, sizeof a); split(r, b, sizeof b);
+  char a[1024], b[1024], o[256]; const char *r = split(t, a, sizeof a); r = split(r, b, sizeof b);
+  /* The options (Copy$Options, then the command's own): only R, recursing into directories, is acted on. */
+  const char *dflt = vars_get("Copy$Options", 0);
+  uint32_t flags = 0;
+  for (int pass = 0; pass < 2; pass++) {
+    snprintf(o, sizeof o, "%s", pass ? r : dflt ? dflt : "");
+    for (const char *p = o; *p; p++) {
+      int neg = *p == '~'; if (neg && p[1]) p++;
+      if (toupper((unsigned char)*p) == 'R') flags = neg ? flags & ~1u : flags | 1u;
+    }
+  }
   uint32_t ab = KBUF_BASE + 0x1F00, bb = KBUF_BASE + 0x1E00; mem_write(ab, a, (uint32_t)strlen(a) + 1); mem_write(bb, b, (uint32_t)strlen(b) + 1);
-  cpu.r[0] = 26; cpu.r[1] = ab; cpu.r[2] = bb; cpu.r[3] = 0; return swi_files(0x29);
+  cpu.r[0] = 26; cpu.r[1] = ab; cpu.r[2] = bb; cpu.r[3] = flags; return swi_files(0x29);
 }
 static err_t c_info(const char *t) {
   char n[1024]; split(t, n, sizeof n); uint32_t nb = KBUF_BASE + 0x1F00; mem_write(nb, n, (uint32_t)strlen(n) + 1);
@@ -409,12 +419,13 @@ static err_t c_if(const char *t) {
   if (!then) return mkerr(0xDC, "Syntax: *If <expression> Then <command> [Else <command>]");
   char ex[1024]; size_t n = (size_t)(then - t); if (n > 1023) n = 1023; memcpy(ex, t, n); ex[n] = 0;
   const char *rest = then + 6, *els = 0;
-  for (const char *p = rest; *p; p++) if (!strncasecmp(p, " ELSE ", 6)) { els = p; break; }
+  /* (from the space after Then: "Then Else <command>" has an empty Then part) */
+  for (const char *p = rest - 1; *p; p++) if (!strncasecmp(p, " ELSE ", 6)) { els = p; break; }
   char cmd[1024];
   int is_str; int32_t v; char s[256];
   char ext[1024]; int l; err_t e = gstrans(ex, ext, sizeof ext, 0x80000000, &l); if (e) return e;
   e = eval_expression(ext, &is_str, &v, s, sizeof s); if (e) return e;
-  if (v) { size_t k = els ? (size_t)(els - rest) : strlen(rest); if (k > 1023) k = 1023; memcpy(cmd, rest, k); cmd[k] = 0; return os_cli(cmd); }
+  if (v) { size_t k = els ? (els > rest ? (size_t)(els - rest) : 0) : strlen(rest); if (k > 1023) k = 1023; memcpy(cmd, rest, k); cmd[k] = 0; return os_cli(cmd); }
   if (els) return os_cli(els + 6);
   return 0;
 }
@@ -466,6 +477,9 @@ static err_t c_quit(const char *t) {
   cpu.r[1] = 0; return swi_call(0x11);
 }
 static err_t c_ignore(const char *t) { (void)t; return 0; }
+static err_t c_audio(const char *t) { return sound_command("Audio", t); }
+static err_t c_speaker(const char *t) { return sound_command("Speaker", t); }
+static err_t c_stereo(const char *t) { return sound_command("Stereo", t); }
 static err_t c_iconsprites(const char *t) { char n[1024]; split(t, n, sizeof n); return wimp_iconsprites(n); }
 /* Whether a command only loads a module (*RMLoad, *RMEnsure, *Run of a module file) or sets one up (an Obey file of
  * nothing but commands of modules loaded here): a Wimp_StartTask of one is done in this process, since a module is the
@@ -520,7 +534,7 @@ static const struct { const char *name; Cmd fn; } commands[] = {
   { "Access", c_ignore }, { "Stamp", c_ignore }, { "Opt", c_ignore }, { "Shut", c_ignore }, { "Spool", c_ignore },
   { "SpoolOn", c_ignore }, { "IconSprites", c_iconsprites }, { "Pointer", c_ignore }, { "Desktop", c_desktop },
   { "Unplug", c_ignore }, { "RMReInit", c_ignore }, { "RMTidy", c_ignore }, { "Filer_Run", c_run },
-  { "WimpTask", c_wimptask },
+  { "WimpTask", c_wimptask }, { "Audio", c_audio }, { "Speaker", c_speaker }, { "Stereo", c_stereo }, { "SoundGain", c_ignore },
   { "Filer_OpenDir", c_filer_opendir }, { "Filer_CloseDir", c_ignore },
   { 0, 0 },
 };
@@ -559,6 +573,16 @@ err_t os_cli(const char *line) {
   for (int i = 0; commands[i].name; i++) if (!strcasecmp(commands[i].name, word)) return commands[i].fn(tail);
   err_t e;
   if (module_find_command(word, &e, tail)) return e;
+  /* A command's name run into a number, as "FX200,1": the letters are the command, the rest its first argument. */
+  size_t nl = 0;
+  while (isalpha((unsigned char)word[nl])) nl++;
+  if (nl && isdigit((unsigned char)word[nl])) {
+    char rest[1100]; snprintf(rest, sizeof rest, "%s%s%s", word + nl, *tail ? " " : "", tail);
+    word[nl] = 0;
+    for (int i = 0; commands[i].name; i++) if (!strcasecmp(commands[i].name, word)) return commands[i].fn(rest);
+    if (module_find_command(word, &e, rest)) return e;
+    word[nl] = rest[0];
+  }
   return cli_run_file(word, tail);
 }
 

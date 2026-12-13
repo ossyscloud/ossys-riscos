@@ -64,6 +64,7 @@ void kernel_swi(Arm *s, uint32_t number);           /* r[15] is the return addre
 void kernel_exception(Arm *s, int kind, uint32_t pc, uint32_t addr); /* an abort or undefined instruction */
 void kernel_poll(Arm *s);                           /* called every few hundred thousand instructions */
 void kernel_enter26(Arm *s);                        /* r[15] is the address entered (see enter26_lo, svc26_lo); may change it */
+void kernel_leave26(Arm *s);                        /* r[15] is where 26-bit module code went outside its range; may change it */
 
 void arm_reset(Arm *s);
 void arm_set_mode(Arm *s, uint32_t mode);           /* switches the banked registers */

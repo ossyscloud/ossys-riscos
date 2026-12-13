@@ -296,6 +296,9 @@ void arm_run(Arm *s) {
         } else if (m == MODE_SVC && (pc & PC26_MASK) - s->svc26_lo < s->svc26_hi - s->svc26_lo) {
           /* (a call, or the library returning through a 26-bit return address the module stacked, flags and all) */
           R[15] = pc; kernel_enter26(s); pc = R[15];
+        } else if (m == MODE_SVC26 && s->svc26_hi && pc - s->svc26_lo >= s->svc26_hi - s->svc26_lo) {
+          /* (perhaps a return to the 32-bit code that called the module, through the PC that code stacked) */
+          R[15] = pc; kernel_leave26(s); pc = R[15];
         }
       }
       fbase = pc & ~(PAGE_SIZE - 1); fpage = mem_page[pc >> PAGE_SHIFT];

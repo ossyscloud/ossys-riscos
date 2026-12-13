@@ -119,6 +119,7 @@ void enter_user(uint32_t pc, uint32_t mode) {
   reset_stacks();
   arm_set_mode(&cpu, mode);
   cpu.cpsr &= ~(PSR_I | PSR_F);
+  cpu.r[14] = KEXIT;
   cpu.r[15] = pc;
   cpu.abort_jmp = 0;
   longjmp(top_jb, TOP_RUN);
@@ -1147,7 +1148,8 @@ static err_t swi_native(uint32_t num, int *found) {
       break;                                                    /* (else the library's own, which refuses it) */
     case 0x80682: return shim26_lib_init(1);                    /* SharedCLibrary_LibInitModule: the same for a module */
   }
-  if ((num & ~63u) == 0x400C0u) return swi_wimp(num);           /* the Wimp is ours (wimp.c): never RISC OS's WindowManager */
+  if ((num & ~63u) == 0x400C0u) return swi_wimp(num);
+  if ((num & ~63u) == 0x40140u) return swi_sound0(num);         /* SoundDMA is ours (sound.c): there is no sound controller */           /* the Wimp is ours (wimp.c): never RISC OS's WindowManager */
   if ((num & ~63u) == 0x42680u && wimp_task_active()) return swi_taskmanager(num);  /* TaskManager's, from the task list */
   if ((num & ~63u) == 0x406C0u && wimp_task_active()) return swi_hourglass(num);  /* Hourglass: the desktop's busy pointer */
   if (num == 0x43380u) { cpu.r[0] = 0; return 0; }               /* TaskWindow_TaskInfo: a task is never in a task window */
@@ -1177,12 +1179,14 @@ void kernel_init(void) {
   mem_map(KBUF_BASE, PAGE_SIZE);
   mem_map(IRQ_STACK_BASE, PAGE_SIZE); mem_map(SVC_STACK_BASE, PAGE_SIZE); mem_map(ABT_STACK_BASE, PAGE_SIZE); mem_map(UND_STACK_BASE, PAGE_SIZE);
   mem_map(KPAGE, PAGE_SIZE);
+  mem_map(SOUND_WS, SOUND_WS_SIZE);
   for (uint32_t i = 0; i < TRAP_COUNT; i++) mem_wr32(TRAP_ADDR(i), 0xEF000000u | (TRAP_SWI_BASE + i));
   mem_wr32(0, 0xEF000000u | (TRAP_SWI_BASE + TRAP_PV_BRANCH0));   /* the branch through zero vector, at 0 */
   hal_init();
   procvec_reset();
   for (uint32_t i = 0; i < 5; i++) mem_wr32(PLATFEAT_IRQDELAY + 4 * i, 0xE1A00000u);   /* MOV r0, r0 */
   mem_wr32(PLATFEAT_IRQDELAY + 20, 0xE1A0F00Eu);                                     /* MOV pc, lr */
+  mem_wr32(KEXIT, 0xEF000011u);                                                      /* SWI OS_Exit */
   heap_init(RMA_BASE, RMA_SIZE);
   heap_init(SYSHEAP_BASE, SYSHEAP_SIZE);
   env_defaults();

@@ -110,6 +110,25 @@ void kernel_enter26(Arm *s) {
   }
 }
 
+/* 26-bit module code going outside its range in the 26-bit SVC mode. Most often a call (a trap of ours, a 26-bit
+ * program's code), but it may be a return to the 32-bit code that called it, made not through R14 but by loading the
+ * PC from where that code stacked it: SoundChannels calls a voice generator so (it stacks the PC, then jumps), and the
+ * generator's LDMFD sp!, {..., pc} cut the address to 26 bits. Such a return is known by its address, the 26-bit part
+ * of the return address of the call on top of the SVC mode's shadow stack (within a word or two: the stacked PC and
+ * R14 may differ by one instruction): the address is made whole again and the 32-bit SVC mode put back. The flags
+ * stay as they are, as a 32-bit return by LDM leaves them. */
+void kernel_leave26(Arm *s) {
+  Shadow *sh = &shadow[1];
+  if (!sh->n) return;
+  Frame *f = &sh->f[sh->n - 1];
+  if (f->mode != MODE_SVC || !(f->ret & ~PC26_MASK & ~3u)) return;
+  uint32_t pc = (f->ret & ~PC26_MASK) | (s->r[15] & PC26_MASK);
+  if (pc - f->ret + 8u > 16u) return;
+  sh->n--;
+  arm_set_mode(s, MODE_SVC);
+  s->r[15] = pc;
+}
+
 /* A new program, or none: the shim is off for programs until one starts the library through LibInitAPCS_R. (The
  * veneers stay: modules' are in use, and every client's are the same.) The SVC stack starts again with the program. */
 void shim26_reset(void) {

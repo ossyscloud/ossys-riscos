@@ -28,6 +28,17 @@ The RISC OS add-on
     component's origin and licence. ports/riscos/addon.lock (ours) holds
     only the archive's name, size and SHA-256.
 
+SharedUnixLibrary
+    The add-on also carries one module that is not RISC OS Open's:
+    SharedUnixLibrary 1.16 (System/Modules/SharedULib,ffa), the support
+    module of UnixLib, the C library of programs ported to RISC OS with
+    GCCSDK. ports/riscos/tools/fetch.ts fetches the GCCSDK developers'
+    package of it (SharedUnixLibrary 1.16-1, from riscos.info's package
+    index, checked by its SHA-256) into .cache, never into the tree. It is
+    under UnixLib's revised BSD licence; the add-on carries the package's
+    Copyright file whole as Licences/SharedUnixLibrary, and names the
+    module's origin and licence in its manifest.
+
 
 RISC OS 5's file-type sprites
     The PNG files in the image's /usr/systems/riscos/riscos/!Boot/Sprites are

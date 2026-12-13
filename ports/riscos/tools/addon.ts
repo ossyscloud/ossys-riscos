@@ -24,9 +24,9 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { SRC_TAR, SRC_TAR_SHA256 } from './fetch.ts';
+import { SRC_TAR, SRC_TAR_SHA256, SULIB_COPYRIGHT, SULIB_ZIP, SULIB_ZIP_SHA256, SULIB_ZIP_URL, unzipEntry } from './fetch.ts';
 
-export const ADDON_VERSION = '5.30-1';
+export const ADDON_VERSION = '5.30-2';
 export const ADDON_FILE = `riscos-addon-${ADDON_VERSION}.tar`;
 const MTIME = 1798761600; // 1 January 2027, for every entry
 const SRC_ROOT = 'IOMDHAL/RiscOS/';
@@ -34,6 +34,7 @@ const APACHE_URL = 'https://www.apache.org/licenses/LICENSE-2.0.txt';
 const APACHE_SHA256 = 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30';
 const ORIGIN_ROM = 'RISC OS Open, IOMD ROM 5.30 (https://www.riscosopen.org/zipfiles/platform/riscpc/IOMD-Soft.5.30.zip)';
 const ORIGIN_SRC = `RISC OS Open, IOMD source tree 5.31 (${SRC_TAR})`;
+const ORIGIN_SULIB = `the GCCSDK developers, the package SharedUnixLibrary 1.16-1 (${SULIB_ZIP_URL})`;
 
 /** Notices beside the Apache licence: the file in the source tree, and the modules (by title) they cover. */
 const NOTICES: { file: string; src: string; modules: string[]; licence: string }[] = [
@@ -139,7 +140,8 @@ export async function buildAddon(cache: string, out: string): Promise<{ file: st
   for (const line of index.toString('latin1').split('\n')) {
     if (!line || line.startsWith('#')) continue;
     const [title, file] = line.split('\t') as [string, string];
-    add(`System/Modules/${file}`, readFileSync(join(modDir, file)), { name: title, origin: ORIGIN_ROM, licence: licenceOf(title) });
+    const ours = title === 'SharedUnixLibrary' ? { origin: ORIGIN_SULIB, licence: 'BSD-3-Clause (Licences/SharedUnixLibrary)' } : { origin: ORIGIN_ROM, licence: licenceOf(title) };
+    add(`System/Modules/${file}`, readFileSync(join(modDir, file)), { name: title, ...ours });
   }
   if (existsSync(join(modDir, 'SystemFont'))) add('System/Modules/SystemFont', readFileSync(join(modDir, 'SystemFont')), { name: 'System font (the Kernel\'s)', origin: ORIGIN_ROM, licence: 'Apache-2.0' });
   const old = join(cache, 'Tools/26bit');
@@ -148,6 +150,10 @@ export async function buildAddon(cache: string, out: string): Promise<{ file: st
     add(`Tools/26bit/${f}`, readFileSync(join(old, f)), { name: `26-bit test program ${f}`, origin: ORIGIN_SRC, licence: f.startsWith('makegen') ? 'Apache-2.0' : licenceOf('SpriteExtend') });
   // The licences.
   add('Licences/Apache-2.0', await apacheText(dl), null);
+  // SharedUnixLibrary's licence: its package's Copyright file, whole.
+  const sulibZip = join(dl, SULIB_ZIP);
+  if (!existsSync(sulibZip) || sha256(readFileSync(sulibZip)) !== SULIB_ZIP_SHA256) throw new Error(`${sulibZip}: run tools/fetch.ts first`);
+  add('Licences/SharedUnixLibrary', unzipEntry(readFileSync(sulibZip), SULIB_COPYRIGHT), null);
   const missing: string[] = [];
   for (const n of NOTICES) {
     const t = sourceText(dl, n.src);
@@ -162,6 +168,11 @@ export async function buildAddon(cache: string, out: string): Promise<{ file: st
     '(Licences/Apache-2.0; https://www.riscosopen.org/content/documents/licences). Some components carry further notices',
     'that their licences ask to keep; each is in Licences/ under the component\'s name:',
     ...NOTICES.filter((n) => !missing.includes(n.src)).map((n) => `  ${n.file}: ${n.licence}, for ${n.modules.join(', ')} (RISC OS Open's ${n.src})`),
+    '',
+    'One module is not RISC OS Open\'s: System/Modules/SharedULib,ffa, SharedUnixLibrary 1.16, the support module of',
+    'UnixLib (the C library of programs ported to RISC OS with GCCSDK), unchanged from the GCCSDK developers\' package',
+    `SharedUnixLibrary 1.16-1 (${SULIB_ZIP_URL}). Its licence is UnixLib's revised BSD licence; Licences/SharedUnixLibrary`,
+    'is the package\'s Copyright file, whole, with the notices of the parts of UnixLib that came from others.',
     '',
     'Manifest.json lists every file with its size, SHA-256, origin and licence. The sources are offered by RISC OS',
     'Open at https://www.riscosopen.org/content/downloads/risc-os-tarballs. Index (the list of modules) was made from',

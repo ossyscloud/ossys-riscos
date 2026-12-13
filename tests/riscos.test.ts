@@ -339,6 +339,26 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stdout).toBe("Program renumbered\n         1 &FFB one\nfound\n        -1\n");
   }, 60_000);
 
+  // What old games and their run files met: the sound system (SoundChannels works in its fixed workspace, over our
+  // level 0), "*FX200,1" with no space, "If ... Then Else ...", an Absolute that ends with MOV pc, lr, a directory
+  // copied with *Copy's R, and the end of an enumeration of variables with R3 0.
+  it("runs SoundChannels over our SoundDMA, and the commands, exits and calls old programs make", () => {
+    mkdirSync(join(dir, "sd", "from", "in"), { recursive: true });
+    writeFileSync(join(dir, "sd", "from", "in", "f,ffd"), "x");
+    writeFileSync(join(dir, "sd", "ret,ff8"), Buffer.from([0x0e, 0xf0, 0xa0, 0xe1]));   // MOV pc, lr
+    writeFileSync(join(dir, "sd", "snd,fff"), [
+      'OSCLI "FX200,0"', 'OSCLI "If 1 Then Else Echo wrong"', 'OSCLI "Copy $.sd.from $.sd.to ~CR~V"',
+      'SYS "XOS_ReadVarVal","NoSuchVar*",0,-1,0,0 TO ,,,c%', 'PRINT "context ";c%',
+      "VOICES 2", "SOUND 1,-15,53,2", 'SYS "Sound_Configure",0,0,0,0,0 TO ch%', 'SYS "Sound_Enable",0 TO en%',
+      'PRINT "channels ";ch%;" enabled ";en%', "",
+    ].join("\n"));
+    writeFileSync(join(dir, "sd", "t,feb"), "BASIC -quit $.sd.snd\n$.sd.ret\nEcho after\n");
+    const r = runNative(dir, ["Obey", "$.sd.t"]);
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("context 0\nchannels 2 enabled 2\nafter\n");
+    expect(readFileSync(join(dir, "sd", "to", "in", "f,ffd"), "utf8")).toBe("x");
+  }, 60_000);
+
   // OS_SpriteOp 17, which the ROM's !Paint calls on every sprite file it loads: RISC OS 5's SpriteExtend answers it
   // (as ARM code, from the sources), and gives an error, "Unrecognised sprite data", for a bad one: a count that is wrong, a free
   // pointer past the end, a first sprite not at a word, a sprite that runs on past the used part.

@@ -39,8 +39,14 @@
 #define ABT_STACK_TOP  0xFA302000u
 #define UND_STACK_BASE 0xFA400000u
 #define UND_STACK_TOP  0xFA402000u
+/* The sound system's workspace at its fixed place, as RISC OS 5's kernel keeps it: SoundDMA's and SoundChannels'
+ * words from SOUND_WS, the two DMA buffers above them. Both modules address it directly. */
+#define SOUND_WS      0xFAFF4000u
+#define SOUND_WS_SIZE 0x00004000u
 #define DA_BASE       0x40000000u   /* dynamic areas, from here up */
 #define KPAGE         0x00007000u   /* the kernel's trampolines (stop traps, default handlers, the HAL): 4 KiB */
+/* SWI OS_Exit: the return address a program is entered with, so that one ending with MOV pc, lr exits. */
+#define KEXIT         (KPAGE + 0x720u)
 
 /* Addresses in the trampoline page: each holds SWI (OS_Private + n). */
 #define TRAP_SWI_BASE 0xDFF00u      /* our private SWI numbers (X bit clear): never a real one */
@@ -126,6 +132,8 @@ err_t obey_continue(void);
 err_t swi_wimp(uint32_t n);
 err_t swi_taskmanager(uint32_t n);
 err_t swi_hourglass(uint32_t n);
+err_t swi_sound0(uint32_t n);                                       /* sound.c: SoundDMA's SWIs */
+err_t sound_command(const char *name, const char *tail);
 int wimp_task_active(void);                                        /* wimp.c */
 err_t wimp_iconsprites(const char *file);
 uint32_t heap_alloc(uint32_t heap, uint32_t size);

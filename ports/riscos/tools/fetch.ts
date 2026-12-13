@@ -139,6 +139,18 @@ export function splitRom(rom: Uint8Array, chain = CHAIN): ModuleInfo[] {
   return out;
 }
 
+// SharedUnixLibrary, the support module of UnixLib (GCCSDK's C library for programs ported to RISC OS), which every
+// UnixLib program asks for at its start (RMEnsure SharedUnixLibrary ... RMLoad System:Modules.SharedULib). The
+// GCCSDK developers' package of it, from riscos.info's package index: the module unchanged, and the package's
+// Copyright file, its licence (the revised BSD licence of UnixLib, with the notices of the parts UnixLib took from
+// others), which the add-on carries.
+export const SULIB_ZIP_URL = 'https://www.riscos.info/packages/arm/Develop/gcc/SharedUnixLibrary_1.16-1.zip';
+export const SULIB_ZIP_SHA256 = '1c3adacacb22cd4e3efd1af24f0160bd500710f3ade726ba726c6a67dfd4ee6e';
+export const SULIB_ZIP = 'SharedUnixLibrary_1.16-1.zip';
+export const SULIB_COPYRIGHT = 'RiscPkg/Copyright';
+const SULIB_ENTRY = 'System/310/Modules/SharedULib';
+const SULIB_INDEX = ['SharedUnixLibrary', 'SharedULib,ffa', '55c80', 'SharedUnixLibrary', 'RegisterUpCall,DeRegisterUpCall,SetValue,Count,Initialise', '', ''];
+
 // The tests' C programs, from RISC OS Open's stable hard disc image (not the add-on: only for the tests, into .cache):
 // djpeg and cjpeg (the Independent JPEG Group's, IJG licence), MD5 and Squash, each linked with the SharedCLibrary's stubs.
 export const HD4_ZIP_URL = 'https://www.riscosopen.org/zipfiles/platform/common/HardDisc4.5.30.zip';
@@ -215,6 +227,9 @@ async function main(): Promise<void> {
     if (LEFT_OUT.has(m.title)) continue;
     index.push([m.title, m.file, m.swiBase.toString(16), m.prefix, m.swis.join(','), m.commands.join(','), m.address.toString(16)].join('\t'));
   }
+  const sulib = await cached(join(dl, SULIB_ZIP), SULIB_ZIP_URL, SULIB_ZIP_SHA256);
+  writeFileSync(join(dir, SULIB_INDEX[1]!), unzipEntry(sulib, SULIB_ENTRY));
+  index.push(SULIB_INDEX.join('\t'));
   writeFileSync(join(dir, 'Index'), index.join('\n') + '\n');
   writeFileSync(join(out, 'LICENCE'), LICENCE_NOTE);
   // Kept beside the modules, so that whatever packs them (the development image, the tests) takes it too.

@@ -867,6 +867,28 @@ static err_t os_gbpb(void) {
   return mkerr(0x1E6, "OS_GBPB %u not supported", r);
 }
 
+/* A directory copied whole, host to host: names keep their type suffixes, so types go with them. */
+static err_t copy_tree(const char *from, const char *to) {
+  if (mkdir(to, 0777) && errno != EEXIST) return mkerr(0xC1, "Can't create '%s': %s", to, strerror(errno));
+  DIR *d = opendir(from); if (!d) return mkerr(0xD6, "Can't read '%s'", from);
+  struct dirent *de; err_t e = 0;
+  while (!e && (de = readdir(d))) {
+    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+    char s[2048], t[2048]; struct stat st;
+    snprintf(s, sizeof s, "%s/%s", from, de->d_name); snprintf(t, sizeof t, "%s/%s", to, de->d_name);
+    if (stat(s, &st)) continue;
+    if (S_ISDIR(st.st_mode)) { e = copy_tree(s, t); continue; }
+    int in = open(s, O_RDONLY), out = in < 0 ? -1 : open(t, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    char buf[65536]; ssize_t n = 0;
+    while (out >= 0 && (n = read(in, buf, sizeof buf)) > 0) if (write(out, buf, (size_t)n) != n) { n = -1; break; }
+    if (in < 0 || out < 0 || n < 0) e = mkerr(0xC1, "Can't copy '%s'", s);
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+  }
+  closedir(d);
+  return e;
+}
+
 /* ------------------------------------------------------------------------------------------------ OS_File */
 
 err_t fs_load(const char *roname, uint32_t addr, uint32_t *size, uint32_t *type) {
@@ -1178,10 +1200,16 @@ static err_t os_fscontrol(void) {
       if (rename(a.host, dest)) return mkerr(0xB0, "Bad rename");
       return 0;
     }
-    case 26: {                                     /* copy: a file to a file (no recursion yet) */
+    case 26: {                                     /* copy: a file to a file, or (recursing, R3 bit 0) a directory */
       char to[1024]; mem_str(to, sizeof to, cpu.r[2], 0);
       uint32_t size, type; Obj a; err_t e = resolve(name, &a, 1, 0); if (e) return e;
-      Cat c; catinfo(&a, &c); if (c.kind != 1 && c.kind != 3) return mkerr(0x1E5, "Only files can be copied");
+      Cat c; catinfo(&a, &c);
+      if (c.kind == 2 && (cpu.r[3] & 1)) {
+        Obj b; e = resolve(to, &b, 0, 0); if (e) return e;
+        if (a.res || in_img(&a) || b.res || in_img(&b)) return mkerr(0x1E5, "Directories are copied only between the computer's own folders");
+        return copy_tree(a.host, b.host);
+      }
+      if (c.kind != 1 && c.kind != 3) return mkerr(0x1E5, "Only files can be copied");
       size = c.len; type = c.type;
       uint32_t tmp = heap_alloc(RMA_BASE, size + 1); if (!tmp) return mkerr(0x184, "Not enough memory");
       e = fs_load(name, tmp, 0, 0);

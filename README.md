@@ -88,6 +88,12 @@ the user's /home. Where it is fetched from is a build-time setting:
   with them may be released only with them inside that directory and the
   access map given to the gate.
 
+The add-on also carries SharedUnixLibrary (`System/Modules/SharedULib,ffa`),
+the support module every UnixLib program asks for: GCCSDK's, under UnixLib's
+revised BSD licence, fetched by `fetch.ts` from riscos.info's package index
+(pinned by its SHA-256) with the package's Copyright file, which the add-on
+keeps as `Licences/SharedUnixLibrary`.
+
 `riscos` looks for the modules in `-modules`, `RISCOS_MODULES`,
 `/usr/systems/riscos/system/System/Modules`, then an add-on already unpacked in
 `/home/!Boot/Resources/emulators/RISCOS`; with none, it fetches the add-on

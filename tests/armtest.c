@@ -13,6 +13,7 @@ void kernel_swi(Arm *s, uint32_t n) { if ((n & ~0x20000u) == 0x11) s->stop = 1; 
 void kernel_exception(Arm *s, int kind, uint32_t pc, uint32_t addr) { (void)addr; exc_kind = kind; exc_pc = pc; s->stop = 1; }
 void kernel_poll(Arm *s) { (void)s; }
 void kernel_enter26(Arm *s) { (void)s; }
+void kernel_leave26(Arm *s) { (void)s; }
 
 static int failures, checks;
 static void check(const char *what, uint32_t got, uint32_t want) {

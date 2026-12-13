@@ -297,7 +297,8 @@ err_t swi_vars(uint32_t n) {
       if (ctx) { char cn[256]; mem_str(cn, sizeof cn, ctx, 1); for (; v; v = v->next) if (!strcasecmp(v->name, cn)) { v = v->next; break; } }
       for (; v; v = v->next) if (wild(name, v->name)) break;
       if (verbose > 1) fprintf(stderr, "[var]  %s%s\n", name, v ? "" : " (unset)");
-      if (!v) { cpu.r[2] = 0; return mkerr(0x124, "System variable '%s' not found", name); }
+      /* (R3 0 as well: the end of an enumeration, which UnixLib's environment reader waits for) */
+      if (!v) { cpu.r[2] = 0; cpu.r[3] = 0; return mkerr(0x124, "System variable '%s' not found", name); }
       char val[1024]; int len;
       /* Sys$ReturnCode and Sys$RCLimit are the kernel's code variables, read as decimal text whatever is asked: the C
        * library's exit reads the limit so, and took "\0\1\0\0" for a limit of 0 ("Return code too large"). */

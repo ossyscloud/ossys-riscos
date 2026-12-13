@@ -225,6 +225,9 @@ static err_t init_module(Mod *m, const char *tail) {
   err_t e = (psr & PSR_V) ? cpu.r[0] : 0;
   memcpy(cpu.r, regs, sizeof regs);
   if (e && verbose) fprintf(stderr, "[riscos] %s failed to start: %s\n", m->title, errmsg(e));
+  /* As RISC OS discards a module that will not start: a later start begins with a private word of nothing, not the
+   * one the failed start left. */
+  if (e) mem_wr32(m->pw, 0);
   return e;
 }
 
@@ -277,6 +280,7 @@ static err_t ensure_loaded(Mod *m) {
   if (!m->file[0]) return mkerr(0x102, "Module %s not found", m->title);
   /* The Wimp is the personality's own (wimp.c): RISC OS's WindowManager, which owns a whole screen, never runs. */
   if (!strcmp(m->title, "WindowManager")) return mkerr(0x101, "WindowManager is the personality's own");
+  if (!strcmp(m->title, "SoundDMA")) return mkerr(0x101, "SoundDMA is the personality's own");
   if (!strcmp(m->title, "TaskWindow")) return mkerr(0x101, "TaskWindow needs RISC OS's WindowManager");
   /* Modules with no SWIs are started for those that need them: the ROM's fonts (in ResourceFS) for the FontManager. */
   if (!strcmp(m->title, "FontManager")) module_ensure("ROMFonts");
