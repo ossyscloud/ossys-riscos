@@ -160,6 +160,10 @@ int main(void) {
   RUN(MODE_USR, 0xE3A00440, 0xE5901000, EXIT);  /* MOV r0, #&40000000; LDR r1, [r0] */
   check("data abort", (uint32_t)exc_kind, 0);
   check("data abort's address", exc_pc, 0x8004);
+  /* An LDM that aborts leaves its base as it was (base-restored aborts, as OS_PlatformFeatures says). */
+  RUN(MODE_USR, 0xE3A00440, 0xE8B00006, EXIT);  /* MOV r0, #&40000000; LDMIA r0!, {r1, r2} */
+  check("LDM abort", (uint32_t)exc_kind, 0);
+  check("LDM abort's base restored", cpu.r[0], 0x40000000);
 
   /* CP15 in a privileged mode: the processor's ID, a fault register kept as written, the control register as reset
    * leaves it. In a user mode it is an undefined instruction. */

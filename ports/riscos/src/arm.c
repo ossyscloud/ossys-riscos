@@ -559,11 +559,22 @@ void arm_run(Arm *s) {
       if (op & 1) {
         uint32_t oldmode = s->cpsr & 0x1F;
         if (user && bank_of(oldmode) | is_fiq(oldmode)) arm_set_mode(s, arm_is26(s) ? MODE_USR26 : MODE_USR);
-        if (op & 2) R[rn] = end;
-        for (int i = 0; i < 15; i++) if (list & (1u << i)) { R[i] = ld32a(s, a, addr); a += 4; }
+        /* The base is written back after the loads, so that an abort leaves it as it was (the base-restored model
+           OS_PlatformFeatures gives); one that is in the list is loaded last, and the loaded value stands. */
+        uint32_t vpc = 0;
+        if (__builtin_expect(!(list & 0x7FFF & (1u << rn)), 1)) {
+          for (int i = 0; i < 15; i++) if (list & (1u << i)) { R[i] = ld32a(s, a, addr); a += 4; }
+          if (list & 0x8000) vpc = ld32a(s, a, addr);
+          if (op & 2) R[rn] = end;
+        } else {
+          uint32_t vrn = 0;
+          for (int i = 0; i < 15; i++) if (list & (1u << i)) { uint32_t v = ld32a(s, a, addr); if (i == (int)rn) vrn = v; else R[i] = v; a += 4; }
+          if (list & 0x8000) vpc = ld32a(s, a, addr);
+          R[rn] = vrn;
+        }
         if (user) arm_set_mode(s, oldmode);
         if (list & 0x8000) {
-          uint32_t v = ld32a(s, a, addr);
+          uint32_t v = vpc;
           if (arm_is26(s)) pc = pc26(s, v, S);
           else { if (S && bank_of(s->cpsr)) { uint32_t sp = s->spsr; set_cpsr(s, sp, 0xFFFFFFFFu); } pc = v & ~3u; if (arm_is26(s)) pc &= PC26_MASK; }
           R[15] = pc;
