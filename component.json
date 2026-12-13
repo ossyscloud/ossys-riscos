@@ -12,7 +12,7 @@
   "bundles": [],
   "iconsets": [],
   "image-groups": {
-    "usr/systems/riscos": { "group": "riscos", "from": "systems/riscos", "mode": "0750", "public": ["Licences/"] }
+    "usr/systems/riscos": { "group": "riscos", "from": "systems/riscos", "mode": "0750", "public": ["system/Licences/"] }
   },
   "tests": [
     "tests/addon.test.ts",

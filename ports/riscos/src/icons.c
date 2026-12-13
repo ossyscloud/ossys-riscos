@@ -4,6 +4,8 @@
  *                                         Filer's own plain lines: `filer sprites` for its converted !Sprites (each
  *                                         named riscos_<name>, PREFIX below), `filer
  *                                         type` for each file type it runs (Alias$@RunType_xxx), by `riscos -open`
+ *   riscos --boot <application> <file> --into <directory>
+ *                                         the same, the sprites converted into <directory>/1, /2 ... (the image's build)
  * Nothing of the !Boot is run: Set, SetMacro and IconSprites are read (an "If "<X>"="" Then" before one too), the rest
  * is left for the task, which runs the whole file when the application starts. A sprite file is converted once: its
  * PNGs are kept in /tmp/riscos-icons, under a name made of its path, size and time.
@@ -19,6 +21,9 @@
 #include <unistd.h>
 
 #define ICONS "/tmp/riscos-icons"
+/* With --into <dir>, an application's sprites are converted into <dir>/1, <dir>/2, ... in place of the cache (the build of
+ * the image's own applications), and the `filer sprites` lines name those. */
+static const char *into; static int into_n;
 /* What a RISC OS application's sprites are called in the desktop's pool: RISC OS's names behind a prefix of their
  * own, so that its !help or file_xxx never replaces OSSys's own or an icon set's, while RISC OS applications still share
  * them among themselves as RISC OS means (file_xxx, !name, sm!name). The back end's icon-bar sprites have it too. */
@@ -206,10 +211,15 @@ static void icon_sprites(const char *app, const char *name, FILE *out) {
       struct stat st; if (stat(found, &st) || !S_ISREG(st.st_mode)) return;
       uint32_t h = 2166136261u;
       for (const char *c = found; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;
-      char cache[128]; snprintf(cache, sizeof cache, ICONS "/%08x-%llx-%llx-" PREFIX, h, (unsigned long long)st.st_size, (unsigned long long)st.st_mtime);
-      mkdir(ICONS, 0755);
+      char cache[2200]; snprintf(cache, sizeof cache, ICONS "/%08x-%llx-%llx-" PREFIX, h, (unsigned long long)st.st_size, (unsigned long long)st.st_mtime);
       struct stat cs;
-      if (stat(cache, &cs) && sprites_to_pngs(found, cache, PREFIX) <= 0) { rmdir(cache); return; }
+      if (into) {
+        snprintf(cache, sizeof cache, "%s/%d", into, ++into_n);
+        if (sprites_to_pngs(found, cache, PREFIX) <= 0) { rmdir(cache); return; }
+      } else {
+        mkdir(ICONS, 0755);
+        if (stat(cache, &cs) && sprites_to_pngs(found, cache, PREFIX) <= 0) { rmdir(cache); return; }
+      }
       fprintf(out, "filer sprites %s\n", cache);
       return;
     }
@@ -276,7 +286,8 @@ int icons_main(int argc, char **argv) {
     if (n < 0) fprintf(stderr, "riscos: %s is not a sprite file\n", argv[2]);
     return n < 0;
   }
+  if (argc == 6 && !strcmp(argv[1], "--boot") && !strcmp(argv[4], "--into")) { into = argv[5]; mkdir(into, 0755); return boot(argv[2], argv[3]); }
   if (argc == 4 && !strcmp(argv[1], "--boot")) return boot(argv[2], argv[3]);
-  fprintf(stderr, "usage: riscos --sprites <file> <directory> | riscos --boot <application> <file>\n");
+  fprintf(stderr, "usage: riscos --sprites <file> <directory> | riscos --boot <application> <file> [--into <directory>]\n");
   return 2;
 }

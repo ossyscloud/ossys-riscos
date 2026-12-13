@@ -9,6 +9,8 @@
 /* RISC OS's system files in the image: the add-on's contents, laid out as it unpacks, in a directory of the group
  * riscos (absent to anyone outside it), used in place and never written. */
 #define RISCOS_SYSTEM_DIR "/usr/systems/riscos"
+/* ... and the half of it that is RISC OS 5's own files: System/Modules, Tools, LICENCE, Licences/ (the other half, riscos/, is OSSys's: the desktop's !Boot and the applications there). */
+#define RISCOS_SYSTEM_FILES RISCOS_SYSTEM_DIR "/system"
 /* Where the add-on is unpacked: RISCOS_ADDON_DIR, else /home/!Boot/Resources/emulators/RISCOS. */
 const char *addon_dir(void);
 /* Fetches the add-on when its modules are absent and an address is known (a build for a site that serves it), checks

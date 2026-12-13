@@ -47,8 +47,11 @@ static int open_with(const char *app, char **files, int n, char *command, size_t
   snprintf(boot, sizeof boot, "%s/!Boot,feb", app);
   snprintf(obey, sizeof obey, "/tmp/riscos-open-%d,feb", (int)getpid());
   FILE *out = fopen(obey, "w"); if (!out) return -1;
-  fs_ro_name(app, ro, sizeof ro);
-  FILE *in = fopen(boot, "r");
+  /* A ROM application ("Resources:$.Apps.!Draw"): its !Boot is in ResourceFS, and is run by name, as its own !Run does. */
+  int rom = !strncasecmp(app, "Resources:", 10);
+  if (rom) fprintf(out, "Run %s.!Boot\n", app);
+  else fs_ro_name(app, ro, sizeof ro);
+  FILE *in = rom ? 0 : fopen(boot, "r");
   while (in && fgets(line, sizeof line, in)) {
     for (char *p = line; *p; p++) {
       if (!strncasecmp(p, "<Obey$Dir>", 10)) { fputs(ro, out); p += 9; }
@@ -91,14 +94,14 @@ int main(int argc, char **argv) {
   }
   /* -quit belongs to BASIC: "riscos -quit prog" means "BASIC -quit prog". */
   int quit = !run_file && i > 1 && !strcmp(argv[i - 1], "-quit");
-  /* The modules: -modules, else RISCOS_MODULES, else the image's /usr/systems/riscos, the group riscos's, used in
+  /* The modules: -modules, else RISCOS_MODULES, else the image's /usr/systems/riscos/system, the group riscos's, used in
    * place (absent to one outside the group, or not readable: as if the image had none), else an add-on already
    * unpacked into /home/!Boot/Resources/emulators/RISCOS (left alone when the image's is there); none of them, the
    * add-on is fetched where this riscos names an address for it. */
   if (!mods) {
     static char addon[2100];
     snprintf(addon, sizeof addon, "%s/System/Modules", addon_dir());
-    const char *dirs[] = { RISCOS_SYSTEM_DIR "/System/Modules", addon, 0 };
+    const char *dirs[] = { RISCOS_SYSTEM_FILES "/System/Modules", addon, 0 };
     for (int k = 0; dirs[k]; k++) if (is_dir(dirs[k]) && !access(dirs[k], R_OK | X_OK)) { mods = dirs[k]; break; }
     if (!mods) mods = addon_fetch();
   }

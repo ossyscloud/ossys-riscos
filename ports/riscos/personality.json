@@ -1,7 +1,7 @@
 {
   "name": "riscos",
   "title": "RISC OS programs",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "kind": "confined",
   "group": "riscos",
   "program": "/usr/bin/riscos",
@@ -22,9 +22,10 @@
     "label": "RISC OS",
     "app": "!Run,feb",
     "boot": ["/usr/bin/riscos", "--boot"],
+    "start": "/usr/systems/riscos/riscos/!Boot",
     "sprites": "riscos_",
     "typed": ",xxx",
     "types": { "fff": "txt", "b60": "png", "c85": "jpg", "695": "gif", "faf": "html", "adf": "pdf", "a91": "zip" }
   },
-  "note": "BASIC (,ffb), Obey (,feb), Absolute (,ff8) and Utility (,ffc) files, and applications whose run file is !Run,feb: each task an OSSys process, its windows OSSys windows. RISC OS 5's modules are in /usr/systems/riscos for the group riscos where the image has them, else an add-on fetched at the first start."
+  "note": "BASIC (,ffb), Obey (,feb), Absolute (,ff8) and Utility (,ffc) files, and applications whose run file is !Run,feb: each task an OSSys process, its windows OSSys windows. RISC OS 5's modules are in /usr/systems/riscos/system for the group riscos where the image has them, else an add-on fetched at the first start; /usr/systems/riscos/riscos has OSSys's !Boot (RISC OS 5's file-type sprites, run actions) and applications."
 }

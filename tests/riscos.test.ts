@@ -416,6 +416,11 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(readdirSync(icons).sort()).toEqual(["riscos_!r4c.png", "riscos_file_123.png"]);
     const png = readFileSync(join(icons, "riscos_!r4c.png"));
     expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([1, 4]);
+    // The same for the image's own applications (the recipe): the sprites converted into a directory named, no cache.
+    const into = join(dir, "r4c-into");
+    expect(spawnSync(native(), ["--boot", app, join(dir, "r4c.into"), "--into", into]).status).toBe(0);
+    expect(readFileSync(join(dir, "r4c.into"), "utf8").split("\n")[0]).toBe(`filer sprites ${into}/1`);
+    expect(readdirSync(join(into, "1")).sort()).toEqual(["riscos_!r4c.png", "riscos_file_123.png"]);
     writeFileSync(join(dir, "doc,123"), "a document\n");
     expect(runNative(dir, ["-open", app, join(dir, "doc,123")]).stderr).toBe("");
     expect(readFileSync(join(dir, "r4c-ran"), "latin1")).toMatch(/^BASIC -quit ".*!RunImage" \$\.doc\n$/);
@@ -504,6 +509,16 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(readdirSync(tasks)).toEqual([]);
   }, 60_000);
 
+  // The run action of the image's !Boot for Draw files: a ROM application named as the application, its !Boot run first.
+  it.skipIf(!existsSync(new URL("!Draw,ffa", modules)))("opens a Draw file with the ROM's !Draw, named as the application", () => {
+    writeFileSync(join(dir, "pic,aff"), "Draw not really a drawing");
+    writeFileSync(join(dir, "open.script"), ["null", "null", "quit", ""].join("\n"));
+    const log = join(dir, "open.log");
+    const r = runNative(dir, ["-open", "Resources:Apps.!Draw", join(dir, "pic,aff")], { RISCOS_WIMP: "screen", RISCOS_WIMP_LOG: log, RISCOS_WIMP_SCRIPT: join(dir, "open.script") });
+    expect(r.status).toBe(0);
+    expect(readFileSync(log, "utf8")).toContain('Wimp_Initialise version 300, "Draw"');
+  }, 60_000);
+
   // RISC OS 5's !Draw and !Paint on the single-screen Wimp: a line drawn and saved; a new sprite made and painted.
   it.skipIf(!existsSync(new URL("!Draw,ffa", modules)) || !existsSync(new URL("!Paint,ffa", modules)))("runs the ROM's !Draw and !Paint to their basic use", () => {
     writeFileSync(join(dir, "draw.script"), ["null", "raw 1980 66 4", "null", "raw 66 870 4", "raw 300 800 4", "raw 600 600 4", "raw 800 750 4",
@@ -565,7 +580,7 @@ describe.skipIf(!ready)("riscos on the whole stack", () => {
     // the table starts is /bin/sh saying so. bash and sh, if the ports are built.)
     const files: Record<string, URL> = { "usr/bin/riscos": program, "usr/lib/personalities/riscos.json": new URL("../ports/riscos/personality.json", import.meta.url) };
     if (haveBash) Object.assign(files, { "bin/bash": bash, "bin/sh": new URL("sh", bash) });
-    for (const name of readdirSync(modules)) files[`usr/systems/riscos/System/Modules/${name}`] = new URL(name, modules);
+    for (const name of readdirSync(modules)) files[`usr/systems/riscos/system/System/Modules/${name}`] = new URL(name, modules);
     if (haveTools) for (const name of ["md5,ff8", "cjpeg,ff8", "djpeg,ff8"]) files[`home/${name}`] = new URL(name, tools);
     s = await bootStack(files);
     // A program's screen otherwise stays up when it ends, until a key or its window's closing.
@@ -642,9 +657,9 @@ describe.skipIf(!ready)("riscos on the whole stack", () => {
       'f%=OPENIN("$.mine"):PRINT "home ";(f%<>0):CLOSE#f%',
       // (Its manifest is there, outside the reach; its modules are there to read, not to write.)
       'f%=OPENIN("Unix:/usr/lib/personalities/riscos.json"):PRINT "elsewhere ";f%',
-      'f%=OPENIN("Unix:/usr/systems/riscos/System/Modules/Index"):PRINT "modules ";(f%<>0):CLOSE#f%',
+      'f%=OPENIN("Unix:/usr/systems/riscos/system/System/Modules/Index"):PRINT "modules ";(f%<>0):CLOSE#f%',
       'ON ERROR PRINT "refused: ";REPORT$:END',
-      'f%=OPENOUT("Unix:/usr/systems/riscos/System/Modules/new"):PRINT "wrote ";f%',
+      'f%=OPENOUT("Unix:/usr/systems/riscos/system/System/Modules/new"):PRINT "wrote ";f%',
       "",
     ].join("\n"));
     const out = await s.run("/usr/bin/riscos -quit reach", 60_000);

@@ -78,9 +78,9 @@ the user's /home. Where it is fetched from is a build-time setting:
   program's environment names another address (the hash stays the compiled
   one).
 - `OSSYS_RISCOS_MODULES=1`: the recipe also puts the add-on's contents into
-  the image, as `/usr/systems/riscos` (laid out as the add-on unpacks:
+  the image, in `/usr/systems/riscos/system` (laid out as the add-on unpacks:
   `System/Modules`, `Tools/26bit`, `LICENCE`, `Licences/`, `Manifest.json`),
-  a directory of the group `riscos` (`image-groups` in `component.json`): only
+  with OSSys's half beside it, `/usr/systems/riscos/riscos` (below): a directory of the group `riscos` (`image-groups` in `component.json`): only
   that group's members see it, and a gate gives its files only to them.
   `riscos` uses it in place, read-only, and fetches nothing. The files are
   staged in the base's `.cache/ports/systems/riscos`, outside what goes into
@@ -89,10 +89,24 @@ the user's /home. Where it is fetched from is a build-time setting:
   access map given to the gate.
 
 `riscos` looks for the modules in `-modules`, `RISCOS_MODULES`,
-`/usr/systems/riscos/System/Modules`, then an add-on already unpacked in
+`/usr/systems/riscos/system/System/Modules`, then an add-on already unpacked in
 `/home/!Boot/Resources/emulators/RISCOS`; with none, it fetches the add-on
 only if built with an address, and otherwise says that RISC OS's system files
 are not available to this user (membership of the group `riscos` gives them).
+
+## OSSys's half of /usr/systems/riscos
+
+`/usr/systems/riscos/riscos` holds a `!Boot`, which the Filer runs at the desktop's
+start for the group's members (the manifest's `desktop.start`; before the user's
+own `!Boot`, so the user can override it), and applications and utilities beside
+it. The `!Boot` is a plain list of `filer` lines, made by the recipe, so
+starting the desktop never starts the emulator: `filer sprites` for RISC OS 5's
+file-type sprites (34 types, converted to PNG at build time from the Wimp's
+Sprites file, RISC OS Open's, Apache-2.0: see NOTICE) and `filer type` for the
+types RISC OS 5's own !Draw and !Paint open. To add an application, put its
+`!Name` directory in `ports/riscos/riscos/`: the recipe copies it there, reads its
+`!Boot,feb` with `riscos --boot <app> <file> --into <dir>` and appends the
+lines for its sprites and the types it opens.
 
 ## Tests
 

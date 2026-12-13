@@ -15,13 +15,17 @@
 #   OSSYS_RISCOS_ADDON_URL   (in the environment or the base's .env) the add-on's address on the site that serves
 #                            OSSys; unset by default, and riscos then says it is not set. The archive's SHA-256 comes
 #                            from addon.lock beside this file.
-#   OSSYS_RISCOS_MODULES=1   the add-on's contents go into the image as well, as /usr/systems/riscos, laid out as the
-#                            add-on unpacks (System/Modules with its Index and the system font, Tools/26bit, LICENCE,
-#                            Licences/, Manifest.json: tools/addon.ts makes them from .cache/riscos), which riscos uses in
-#                            place, so that nothing is fetched or kept in /home: a directory of the group riscos
-#                            (component.json's image-groups), which only that group's members see and the gate gives only
-#                            to them. Staged in .cache/ports/systems/riscos, never in out/, which goes into the image
-#                            whole; without it, anything staged by an earlier run is taken out again.
+#   OSSYS_RISCOS_MODULES=1   the image gets /usr/systems/riscos, a directory of the group riscos (component.json's
+#                            image-groups), which only that group's members see and the gate gives only to them, in two
+#                            halves. system/ is the add-on's contents, laid out as it unpacks (System/Modules with its
+#                            Index and the system font, Tools/26bit, LICENCE, Licences/, Manifest.json: tools/addon.ts
+#                            makes them from .cache/riscos), which riscos uses in place, so that nothing is fetched or
+#                            kept in /home. riscos/ is OSSys's: !Boot, which the Filer runs at start-up (the manifest's
+#                            `start`: RISC OS 5's file-type sprites as PNG files, built here with riscos --sprites, and
+#                            the run actions of the types the ROM's applications and the applications beside it open),
+#                            and those applications (ports/riscos/riscos/!Name, none yet), each one's !Boot read here.
+#                            Staged in .cache/ports/systems/riscos, never in out/, which goes into the image whole;
+#                            without it, anything staged by an earlier run is taken out again.
 source "${OSSYS_ROOT:?the base checkout: pnpm ports sets it}/toolchains/ports/lib.sh"
 here="$(port riscos)"
 work="$repo/.cache/riscos"
@@ -56,10 +60,55 @@ rm -rf "$out/usr/lib/riscos" "$ports/systems/riscos" "$work/addon-image"
 if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
   [ -f "$work/System/Modules/Index" ] || { echo "riscos: OSSYS_RISCOS_MODULES=1, but no modules in $work/System: run node $here/tools/fetch.ts" >&2; exit 1; }
   node "$here/tools/addon.ts" --no-lock --cache="$work" --out="$work/addon-image" >/dev/null
-  mkdir -p "$ports/systems/riscos"
-  tar -xf "$work"/addon-image/riscos-addon-*.tar -C "$ports/systems/riscos" --no-same-owner
+  sys="$ports/systems/riscos"
+  mkdir -p "$sys/system"
+  tar -xf "$work"/addon-image/riscos-addon-*.tar -C "$sys/system" --no-same-owner
   rm -rf "$work/addon-image"
-  echo "port: riscos: RISC OS's system files -> $ports/systems/riscos (the image's /usr/systems/riscos, the group riscos's)"
+  echo "port: riscos: RISC OS's system files -> $sys/system (the image's /usr/systems/riscos/system, the group riscos's)"
+
+  # OSSys's half, /usr/systems/riscos/riscos: converted here by the build machine's riscos (never at start-up).
+  native="$work/native/riscos"
+  if [ ! -x "$native" ] || [ -n "$(find "${srcs[@]}" "$here"/src/*.h -newer "$native" -print -quit)" ]; then
+    mkdir -p "$work/native"
+    gcc -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation -Werror "${addon_defs[@]}" -o "$native" "${srcs[@]}" -lm
+  fi
+  boot="$sys/riscos/!Boot"
+  image=/usr/systems/riscos
+  mkdir -p "$boot/Sprites"
+  # RISC OS 5's file-type sprites: the Wimp's own sprite file, out of the ROM's resources, converted to PNG files named
+  # as the personality's sprites (riscos_file_xxx) for each type the Filer can ask for, and kept apart from OSSys's.
+  rm -rf "$work/Sprites"
+  node "$here/tools/sprites.ts" extract "$work/System/Modules/Messages,ffa" "$work/Sprites/Wimp,ff9"
+  "$native" --sprites "$work/Sprites/Wimp,ff9" "$work/Sprites/png"
+  node "$here/tools/sprites.ts" select "$work/Sprites/png" "$boot/Sprites" "$here/personality.json"
+  {
+    echo "# RISC OS's part of the desktop's start-up, run by the Filer for the group riscos before the user's own !Boot: plain"
+    echo "# 'filer' lines, nothing started. Made by the personality's recipe: a block of lines for each application beside it."
+    echo "# The file types RISC OS 5's Wimp has pictures of (the sprites are RISC OS Open's, Apache-2.0: LICENCE here)."
+    echo 'filer sprites $APP/Sprites'
+    echo "# The ROM's !Draw and !Paint open Draw files and sprite files."
+    echo "filer type aff /usr/bin/riscos -open Resources:Apps.!Draw"
+    echo "filer type ff9 /usr/bin/riscos -open Resources:Apps.!Paint"
+  } > "$boot/!Boot"
+  # The applications beside it, each with its !Boot read (outside the machine) for its sprites and the types it opens.
+  if [ -d "$here/riscos" ]; then
+    for app in "$here"/riscos/'!'*/; do
+      [ -d "$app" ] || continue
+      name=$(basename "$app")
+      cp -r "$app" "$sys/riscos/$name"
+      "$native" --boot "$sys/riscos/$name" "$work/Sprites/$name.lines" --into "$boot/Apps/$name"
+      { echo "# $name"; sed -e "s|\$APP|$image/riscos/$name|g" -e "s|$sys|$image|g" "$work/Sprites/$name.lines"; } >> "$boot/!Boot"
+    done
+  fi
+  {
+    echo "The pictures in Sprites/ are RISC OS 5's: the file-type sprites of the Wimp's Sprites file (RISC OS Open's"
+    echo "Sources/Desktop/Wimp/Resources/UK/Sovereign/Sprites,ff9 in the IOMD source tree 5.31: the same bytes as the file in the"
+    echo "IOMD ROM image 5.30's resources, which is where the build takes it from), converted to PNG files by OSSys's riscos"
+    echo "(riscos --sprites) and named riscos_file_<type>. RISC OS Open publishes the Wimp under the Apache License, Version 2.0"
+    echo "(../../system/Licences/Apache-2.0; https://www.riscosopen.org/content/documents/licences)."
+    echo "SHA-256 of the sprite file: $(sha256sum "$work/Sprites/Wimp,ff9" | cut -c1-64)"
+  } > "$boot/LICENCE"
+  echo "port: riscos: RISC OS's part of the desktop -> $boot ($(ls "$boot/Sprites" | wc -l) file-type sprites)"
 fi
 
 if [ "${1:-}" = --native ]; then

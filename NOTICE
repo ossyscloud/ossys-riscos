@@ -29,6 +29,17 @@ The RISC OS add-on
     only the archive's name, size and SHA-256.
 
 
+RISC OS 5's file-type sprites
+    The PNG files in the image's /usr/systems/riscos/riscos/!Boot/Sprites are
+    RISC OS 5's file-type sprites, converted by the recipe (tools/sprites.ts,
+    riscos --sprites) from the Wimp's Sprites file (RISC OS Open's
+    Sources/Desktop/Wimp/Resources/UK/Sovereign/Sprites,ff9, IOMD source
+    tree 5.31; the same bytes are in the IOMD ROM image 5.30's resources, which
+    is where the build takes them), under the Apache License 2.0. They are
+    built into the image, never kept in this repository; the image carries a
+    LICENCE beside them and the licence text in system/Licences/Apache-2.0.
+
+
 OSSys's licence
 
 BSD 3-Clause License
