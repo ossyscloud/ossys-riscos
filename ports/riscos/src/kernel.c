@@ -785,8 +785,9 @@ static err_t area_handler(int i, uint32_t reason, uint32_t *change, uint32_t siz
 static err_t os_change_dynamic_area(void) {
   int32_t delta = (int32_t)cpu.r[1];
   for (int i = 0; i < nareas; i++) if (areas[i].number == (int)cpu.r[0]) {
-    uint32_t change = (uint32_t)(delta < 0 ? -delta : delta);
-    change = (change + 4096u - 1) & ~(4096u - 1);
+    /* Rounded towards plus infinity in whole pages, as RISC OS does: a growth up, a shrink down (a shrink of less
+     * than a page is none). The FontManager shrinks its cache by what it no longer needs, and keeps the rest. */
+    uint32_t change = delta >= 0 ? ((uint32_t)delta + 4096u - 1) & ~(4096u - 1) : (uint32_t)-delta & ~(4096u - 1);
     if (delta >= 0) {
       if ((uint64_t)areas[i].size + change > areas[i].max) return mkerr(0x1E5, "Can't extend dynamic area");
       if (!change) { cpu.r[1] = 0; return 0; }
@@ -795,6 +796,7 @@ static err_t os_change_dynamic_area(void) {
       area_handler(i, 1, &change, areas[i].size);
     } else {
       if (change > areas[i].size) change = areas[i].size;
+      if (!change) { cpu.r[1] = 0; return 0; }
       err_t e = area_handler(i, 2, &change, areas[i].size); if (e) return e;
       areas[i].size -= change;
       area_handler(i, 3, &change, areas[i].size);
@@ -804,6 +806,31 @@ static err_t os_change_dynamic_area(void) {
   }
   if (cpu.r[0] == 1) { cpu.r[1] = (uint32_t)(delta < 0 ? -delta : delta); return 0; }   /* the RMA: it has room */
   return mkerr(0x1E5, "Can't change that dynamic area");
+}
+
+/* The memory map as OS_ReadMemMapInfo describes it: 4 KiB pages, MEMMAP_PAGES of them. There is no physical memory
+ * behind the logical, so the page that holds a logical address in the first MEMMAP_PAGES pages is that address's own
+ * page number, and a page never moves. OS_FindMemMapEntries finds pages so; OS_SetMemMapEntries sets a page's
+ * protection level where it already is, which is noted and answered back but not enforced, and refuses to move one. */
+#define MEMMAP_PAGES 16384u
+static uint8_t page_ppl[MEMMAP_PAGES];
+
+static err_t os_find_mem_map_entries(void) {
+  for (uint32_t a = cpu.r[0]; mem_rd32(a) != 0xFFFFFFFFu; a += 12) {
+    uint32_t la = mem_rd32(a + 4), pn = la >> 12;
+    if (pn < MEMMAP_PAGES && mem_ptr(la)) { mem_wr32(a, pn); mem_wr32(a + 8, page_ppl[pn]); }
+    else { mem_wr32(a, 0xFFFFFFFFu); mem_wr32(a + 8, 3); }
+    if (!mem_ptr(a + 12)) break;
+  }
+  return 0;
+}
+
+static err_t os_set_mem_map_entries(void) {
+  uint32_t a;
+  for (a = cpu.r[0]; mem_ptr(a) && mem_rd32(a) < MEMMAP_PAGES; a += 12)       /* the list ends at a page number past the last */
+    if (mem_rd32(a + 4) != mem_rd32(a) << 12 || !mem_ptr(mem_rd32(a + 4))) return mkerr(0x1E6, "Pages cannot be moved here");
+  for (a = cpu.r[0]; mem_ptr(a) && mem_rd32(a) < MEMMAP_PAGES; a += 12) page_ppl[mem_rd32(a)] = (uint8_t)(mem_rd32(a + 8) & 3);
+  return 0;
 }
 
 static err_t os_read_dynamic_area(void) {
@@ -1092,7 +1119,9 @@ static err_t swi_os(uint32_t n) {
     case 0x4D: cpu.r[0] = 0; cpu.r[1] = 0; return 0;         /* DelinkApplication: nothing linked */
     case 0x4E: return 0;
     case 0x4F: case 0x7F: return swi_heap_sort(n);
-    case 0x51: cpu.r[0] = 4096; cpu.r[1] = 16384; return 0;
+    case 0x51: cpu.r[0] = 4096; cpu.r[1] = MEMMAP_PAGES; return 0;
+    case 0x53: return os_set_mem_map_entries();
+    case 0x60: return os_find_mem_map_entries();
     case 0x54: if (ncallbacks < 32) { callbacks[ncallbacks].addr = cpu.r[0]; callbacks[ncallbacks].r12 = cpu.r[1]; ncallbacks++; } return 0;
     case 0x5F: for (int i = 0; i < ncallbacks; i++) if (callbacks[i].addr == cpu.r[0] && callbacks[i].r12 == cpu.r[1]) { memmove(callbacks + i, callbacks + i + 1, sizeof callbacks[0] * (size_t)(ncallbacks - i - 1)); ncallbacks--; break; } return 0;
     case 0x55: { if (cpu.r[0] >= ENV_COUNT) return mkerr(0x1E5, "Bad environment number");

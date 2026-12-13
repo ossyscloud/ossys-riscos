@@ -333,7 +333,7 @@ static err_t c_rmensure(const char *t) {
   /* What this kernel does itself, in place of RISC OS's modules of these names. */
   static const struct { const char *name; double version; } builtin[] = {
     { "UtilityModule", 5.30 }, { "CallASWI", 0.08 }, { "FileSwitch", 2.87 }, { "ResourceFS", 0.30 }, { "FPEmulator", 4.40 },
-    { "WindowManager", 5.85 }, { "SoundDMA", 1.72 }, { 0, 0 } };
+    { "WindowManager", 5.85 }, { "SoundDMA", 1.72 }, { "ADFS", 3.56 }, { 0, 0 } };
   for (int i = 0; builtin[i].name; i++)
     if (!strcasecmp(n, builtin[i].name)) { if (builtin[i].version + 1e-9 >= atof(v)) return 0; return *r ? os_cli(r) : mkerr(0x101, "Module %s is too old", n); }
   err_t e = module_ensure(n);
@@ -520,6 +520,9 @@ static err_t c_wimptask(const char *t) {
 }
 /* *Filer_OpenDir: a viewer of OSSys's Filer, on a directory or inside an archive (serve.c). */
 static err_t c_filer_opendir(const char *t) { char n[1024]; split(t, n, sizeof n); return serve_open_dir(n); }
+/* *ADFS: old programs select "the disc" so. The personality's files are the one disc there is, already the current
+ * filing system, and RISC OS 5's ADFS (which looks for a disc controller and finds none) is never started. */
+static err_t c_disc_fs(const char *t) { (void)t; return 0; }
 static err_t c_desktop(const char *t) { (void)t; return mkerr(0x1E5, "The desktop is OSSys's own: RISC OS applications in windows come in a later stage"); }
 
 static const struct { const char *name; Cmd fn; } commands[] = {
@@ -535,7 +538,7 @@ static const struct { const char *name; Cmd fn; } commands[] = {
   { "SpoolOn", c_ignore }, { "IconSprites", c_iconsprites }, { "Pointer", c_ignore }, { "Desktop", c_desktop },
   { "Unplug", c_ignore }, { "RMReInit", c_ignore }, { "RMTidy", c_ignore }, { "Filer_Run", c_run },
   { "WimpTask", c_wimptask }, { "Audio", c_audio }, { "Speaker", c_speaker }, { "Stereo", c_stereo }, { "SoundGain", c_ignore },
-  { "Filer_OpenDir", c_filer_opendir }, { "Filer_CloseDir", c_ignore },
+  { "Filer_OpenDir", c_filer_opendir }, { "Filer_CloseDir", c_ignore }, { "ADFS", c_disc_fs },
   { 0, 0 },
 };
 
@@ -573,10 +576,12 @@ err_t os_cli(const char *line) {
   for (int i = 0; commands[i].name; i++) if (!strcasecmp(commands[i].name, word)) return commands[i].fn(tail);
   err_t e;
   if (module_find_command(word, &e, tail)) return e;
-  /* A command's name run into a number, as "FX200,1": the letters are the command, the rest its first argument. */
+  /* A command's name run into what follows, as "FX200,1" or "RUN<App$Dir>.Main": the letters are the command when
+   * what comes after them is not a letter (nor the full stop of an abbreviation, nor the underscore names have), the
+   * rest its first argument. */
   size_t nl = 0;
   while (isalpha((unsigned char)word[nl])) nl++;
-  if (nl && isdigit((unsigned char)word[nl])) {
+  if (nl && word[nl] && word[nl] != '.' && word[nl] != '_') {
     char rest[1100]; snprintf(rest, sizeof rest, "%s%s%s", word + nl, *tail ? " " : "", tail);
     word[nl] = 0;
     for (int i = 0; commands[i].name; i++) if (!strcasecmp(commands[i].name, word)) return commands[i].fn(rest);

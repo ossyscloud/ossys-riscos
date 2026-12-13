@@ -7,6 +7,7 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include <unistd.h>
 
 enum { VT_STRING = 0, VT_NUMBER = 1, VT_MACRO = 2, VT_EXPANDED = 3, VT_LITERAL = 4, VT_CODE = 16 };
 
@@ -443,4 +444,30 @@ void vars_init(void) {
   /* Where fonts are found, as RISC OS has it from its start with the ROM's fonts alone: applications' run files
    * ask for it ("!Fonts not found" without) before anything has started the FontManager, which would set it. */
   vars_set("Font$Path", "Resources:$.Fonts.", VT_LITERAL);
+}
+
+/* RISC OS's variables are the whole machine's; here each task, a process, has its own. A task started by another
+ * (Wimp_StartTask) is handed the starter's, as they are then, through a host file the new process reads and removes:
+ * "<App$Dir>.Engines.!Helper" and the helper's own use of the starter's variables work as on RISC OS. Code variables
+ * stay behind (their code is the starter's). */
+int vars_save(const char *path) {
+  FILE *f = fopen(path, "wb");
+  if (!f) return -1;
+  for (Var *v = vars; v; v = v->next)
+    if (v->type != VT_CODE) { fprintf(f, "%d %d %s\n", v->type, v->len, v->name); fwrite(v->value, 1, (size_t)v->len, f); fputc('\n', f); }
+  return fclose(f);
+}
+
+void vars_load(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return;
+  unlink(path);
+  int type, len; char name[256];
+  while (fscanf(f, "%d %d %255[^\n]", &type, &len, name) == 3 && fgetc(f) == '\n' && len >= 0 && len < (1 << 20)) {
+    char *val = malloc((size_t)len + 1);
+    if (!val || fread(val, 1, (size_t)len, f) != (size_t)len || fgetc(f) != '\n') { free(val); break; }
+    set_raw(name, type, val, len);
+    free(val);
+  }
+  fclose(f);
 }

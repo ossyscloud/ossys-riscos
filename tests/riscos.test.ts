@@ -359,6 +359,29 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(readFileSync(join(dir, "sd", "to", "in", "f,ffd"), "utf8")).toBe("x");
   }, 60_000);
 
+  // What older applications ask (an organiser, a database, a BASIC program of the 1990s): the state of an icon the
+  // window does not have (-1), pages found and protected where they are, a shrink of a dynamic area by less than its
+  // pages, *ADFS, *RMEnsure ADFS and a command's name run into a variable.
+  it("answers an icon a window lacks, the memory map, a dynamic area's shrink, *ADFS and RUN<var>", () => {
+    mkdirSync(join(dir, "old"), { recursive: true });
+    writeFileSync(join(dir, "old", "p,fff"), [
+      'SYS "Wimp_Initialise",200,&4B534154,"T"', "DIM w% 100,b% 40:FOR i%=0 TO 96 STEP 4:w%!i%=0:NEXT",
+      "w%!8=200:w%!12=200:w%!20=-1:w%!44=-200:w%!48=200", 'SYS "Wimp_CreateWindow",,w% TO h%',
+      '!b%=h%:b%!4=-1:SYS "Wimp_GetIconState",,b%:PRINT "icon &";~b%!24;" ";b%!28', 'SYS "Wimp_CloseDown"',
+      "DIM t% 40:t%!0=0:t%!4=&9000:t%!12=0:t%!16=&7FFF0000:t%!24=-1", 'SYS "OS_FindMemMapEntries",t%',
+      'PRINT "pages ";t%!0;" ";t%!8;" ";t%!12;" ";t%!20', "t%!8=1:t%!12=-1", 'SYS "OS_SetMemMapEntries",t%',
+      't%!0=0:t%!8=0:SYS "OS_FindMemMapEntries",t%:PRINT "protected ";t%!8',
+      't%!4=&A000:SYS "XOS_SetMemMapEntries",t% TO e%;f%:PRINT "moved ";f% AND 1',
+      'SYS "OS_DynamicArea",0,-1,&3000,-1,&80,&10000,0,0,"Old" TO ,a%',
+      'SYS "OS_ChangeDynamicArea",a%,-&1800:SYS "OS_ChangeDynamicArea",a%,-&800:SYS "OS_ReadDynamicArea",a% TO ,s%',
+      'PRINT "area &";~s%', 'SYS "OS_DynamicArea",1,a%',
+      'OSCLI "ADFS"', 'OSCLI "RMEnsure ADFS 3.00 Error no ADFS"', 'OSCLI "Set Old$Dir $.old"', 'OSCLI "ECHO<Old$Dir>"', "",
+    ].join("\n"));
+    const r = runNative(dir, ["BASIC", "-quit", "$.old.p"], { RISCOS_WIMP: "record", RISCOS_WIMP_LOG: join(dir, "old", "log") });
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("icon &800000 13\npages 9 0 -1 3\nprotected 1\nmoved 1\narea &2000\n$.old\n");
+  }, 60_000);
+
   // OS_SpriteOp 17, which the ROM's !Paint calls on every sprite file it loads: RISC OS 5's SpriteExtend answers it
   // (as ARM code, from the sources), and gives an error, "Unrecognised sprite data", for a bad one: a count that is wrong, a free
   // pointer past the end, a first sprite not at a word, a sprite that runs on past the used part.

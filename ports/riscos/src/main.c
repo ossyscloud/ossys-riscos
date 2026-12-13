@@ -161,6 +161,8 @@ int main(int argc, char **argv) {
     modules_no_lazy = 0;
     cli_predesk();
   } else if (verbose) fprintf(stderr, "[riscos] no RISC OS modules found: set RISCOS_MODULES\n");
+  const char *given = getenv("RISCOS_VARS");          /* a starting task's variables (Wimp_StartTask) */
+  if (given && *given) { vars_load(given); unsetenv("RISCOS_VARS"); }
   struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
   int status = kernel_main(*command ? command : 0);
   if (open_app) unlink(obey);

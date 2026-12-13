@@ -202,6 +202,8 @@ err_t swi_heap_sort(uint32_t n);
 void vars_init(void);
 void vars_show(const char *pat, void (*out)(const char *));
 void vars_unset(const char *name);
+int vars_save(const char *path);      /* the variables for a task this one starts, and that task reading them (and removing the file) */
+void vars_load(const char *path);
 err_t substitute_args(const char *args, const char *tmpl, char *out, int size);
 err_t substitute_obey(const char *args, const char *tmpl, char *out, int size);   /* the same, and %% as % */
 void printf_vdu(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

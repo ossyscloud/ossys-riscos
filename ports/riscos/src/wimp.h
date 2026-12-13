@@ -33,6 +33,7 @@ typedef struct {
   int as_menu;                       /* opened by Wimp_CreateMenu or CreateSubMenu: closes with the menu tree */
   int held;                          /* moved by the desktop: redrawn once the task has had the Open_Window_Request
                                         (1), and a poll since (2), as RISC OS's order is: open, then redraw */
+  int32_t desk[4];                   /* the visible area the desktop last gave it (moved or sized by the user there) */
 } Win;
 
 extern Win wins[MAXWIN];
@@ -203,7 +204,8 @@ void tasks_publish(void);             /* this task's open windows, for others' p
 int tasks_find_window(int slot, int nth, uint32_t *handle, Box *visible);  /* another task's open windows */
 int tasks_list(uint32_t *handles, char names[][32], int max);
 uint32_t tasks_window_at(int32_t x, int32_t y);  /* another task's open window under a point, or 0 */
-uint32_t tasks_start(const char *command);  /* Wimp_StartTask: another riscos process */
+uint32_t tasks_start(const char *command, int *started);  /* Wimp_StartTask: another riscos process; its task handle once it has polled */
+void tasks_first_poll(uint32_t handle);
 int tasks_offer_open(const char *host);      /* riscos -open: a running task opens the file (DataOpen, or its run action); 1 if one did */
 void tasks_run_asked(void);                  /* in Wimp_Poll: a run action another process asked of this one */
 

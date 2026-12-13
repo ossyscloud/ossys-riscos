@@ -37,6 +37,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -393,8 +394,11 @@ int tasks_list(uint32_t *handles, char names[][32], int max) {
   return out;
 }
 
-/* Wimp_StartTask: another riscos process, a task of its own (one process a task), with the same modules and root. */
-uint32_t tasks_start(const char *command) {
+/* Wimp_StartTask: another riscos process, a task of its own (one process a task), with the same modules and root.
+ * As on RISC OS, the starter waits until the new task has polled (its handle is the answer) or has ended (0): a task
+ * in the channel names a file the new one writes its handle into at its first Wimp_Poll (tasks_first_poll). */
+uint32_t tasks_start(const char *command, int *started) {
+  *started = 0;
   char cmd[1024]; snprintf(cmd, sizeof cmd, "%s", command);
   char *argv[64]; int argc = 0;
   const char *self = access("/proc/self/exe", X_OK) == 0 ? "/proc/self/exe" : "/usr/bin/riscos";
@@ -403,9 +407,43 @@ uint32_t tasks_start(const char *command) {
   argv[argc++] = (char *)"-root"; argv[argc++] = fs_root;
   for (char *t = strtok(cmd, " "); t && argc < 62; t = strtok(0, " ")) argv[argc++] = t;
   argv[argc] = 0;
+  /* The new task has this one's variables, as they are now. */
+  static unsigned seq;
+  char vf[96], ve[110]; snprintf(vf, sizeof vf, "/tmp/riscos-vars-%d-%u", (int)getpid(), seq++);
+  snprintf(ve, sizeof ve, "RISCOS_VARS=%s", vf);
+  int ne = 0; while (environ[ne]) ne++;
+  char **env = malloc(sizeof *env * (size_t)(ne + 4));
+  if (!env) return 0;
+  char nf[96], nv[120]; snprintf(nf, sizeof nf, "/tmp/riscos-started-%d-%u", (int)getpid(), seq - 1);
+  snprintf(nv, sizeof nv, "RISCOS_START_NOTE=%s", nf);
+  /* A log in a file: the new task's beside it, as <log>.<n>, rather than over it. */
+  char lv[700] = ""; const char *log = getenv("RISCOS_WIMP_LOG");
+  if (log && *log && strcmp(log, "-")) snprintf(lv, sizeof lv, "RISCOS_WIMP_LOG=%s.%u", log, seq - 1);
+  int k = 0;
+  for (int e = 0; e < ne; e++)
+    if (strncmp(environ[e], "RISCOS_VARS=", 12) && strncmp(environ[e], "RISCOS_START_NOTE=", 18) && (!lv[0] || strncmp(environ[e], "RISCOS_WIMP_LOG=", 16))) env[k++] = environ[e];
+  if (lv[0]) env[k++] = lv;
+  if (!vars_save(vf)) env[k++] = ve;
+  if (slot != 0xF) { unlink(nf); env[k++] = nv; }
+  env[k] = 0;
   pid_t pid;
-  if (posix_spawn(&pid, self, 0, 0, argv, environ) != 0) return 0;
-  return (uint32_t)pid;
+  int r = posix_spawn(&pid, self, 0, 0, argv, env);
+  free(env);
+  if (r != 0) { unlink(vf); return 0; }
+  *started = 1;
+  if (slot == 0xF) return 0;
+  /* (At most 20 s: a program that never becomes a task and goes on running is left to run.) */
+  for (int t = 0; t < 2000; t++) {
+    FILE *f = fopen(nf, "r");
+    if (f) {
+      unsigned h = 0; int ok = fscanf(f, "%x", &h) == 1;
+      fclose(f); unlink(nf);
+      if (ok) return h;
+    }
+    int st; if (waitpid(pid, &st, WNOHANG) == pid) { unlink(nf); return 0; }
+    usleep(10000);
+  }
+  return 0;
 }
 
 /* ------------------------------------------------------------------------------------------------ opening a file */
@@ -507,4 +545,14 @@ int tasks_offer_open(const char *host) {
   close(l); unlink(a.sun_path);
   for (int k = 0; k <= MAXSLOT; k++) if (outfd[k] >= 0) { close(outfd[k]); outfd[k] = -1; }
   return taken;
+}
+
+/* The first Wimp_Poll of a task another started: its handle, for the starter's Wimp_StartTask. */
+void tasks_first_poll(uint32_t handle) {
+  const char *n = getenv("RISCOS_START_NOTE");
+  if (!n || !*n) return;
+  char t[140]; snprintf(t, sizeof t, "%s.new", n);
+  FILE *f = fopen(t, "w");
+  if (f) { fprintf(f, "%x\n", handle); if (!fclose(f)) rename(t, n); }
+  unsetenv("RISCOS_START_NOTE");
 }

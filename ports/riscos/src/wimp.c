@@ -360,7 +360,10 @@ static void open_window(int i, uint8_t nb[28]) {
   vw = rdw(nb, 8) - rdw(nb, 0); vh = rdw(nb, 12) - rdw(nb, 4);
   /* On the screen, as the Wimp keeps a window unless its flags let it go off (bit 6): templates made on a bigger
      screen (WinEd's Monitor and Icon picker) ask for places beyond this one. Room is left for the title bar. */
-  if (!(win_flags(w) & 0x40)) {
+  /* (Not where the desktop has put it, or the task asks for that place again: OSSys lets a window be moved or sized
+     partly beyond its room, and one pushed back while the user drags its size icon down grows upwards instead.) */
+  int desk_placed = w->open && rdw(nb, 0) == w->desk[0] && rdw(nb, 4) == w->desk[1] && rdw(nb, 8) == w->desk[2] && rdw(nb, 12) == w->desk[3];
+  if (!(win_flags(w) & 0x40) && !desk_placed) {
     int32_t sw = 2 * wimp_scr_w, sh = 2 * wimp_scr_h - ((win_flags(w) & 0x04000000u) ? 44 : 0);
     int32_t x0 = rdw(nb, 0), y1 = rdw(nb, 12);
     if (x0 + vw > sw) x0 = sw - vw;
@@ -406,6 +409,7 @@ static void open_window(int i, uint8_t nb[28]) {
 void wimp_reopen(int i, const int32_t g[7]) {
   if (i < 0 || !wins[i].used || !wins[i].open) return;
   uint8_t nb[28]; for (int k = 0; k < 7; k++) wrw(nb, 4 * k, (uint32_t)g[k]);
+  for (int k = 0; k < 4; k++) wins[i].desk[k] = g[k];
   wlog("  (the desktop moved &%X to %d,%d,%d,%d scroll %d,%d)", wins[i].handle, g[0], g[1], g[2], g[3], g[4], g[5]);
   open_window(i, nb);
   wins[i].held = 1;
@@ -885,7 +889,10 @@ static err_t poll(int idle) {
     mem_write(blk, b, 256);
     if (reason == 2) { int i = wimp_by_handle((uint32_t)rdw(b, 0)); if (i >= 0 && wins[i].held) wins[i].held = 2; }
     if (reason == 17 || reason == 18) { tasks_delivered(b, reason); script_delivered((uint32_t)rdw(b, 16)); }
-    if (reason == 17 || reason == 18 || reason == 19) wlog("Wimp_%s -> %s action &%X", idle ? "PollIdle" : "Poll", reason_name(reason), rdw(b, 16));
+    if (reason == 17 || reason == 18 || reason == 19) {
+      wlog("Wimp_%s -> %s action &%X", idle ? "PollIdle" : "Poll", reason_name(reason), rdw(b, 16));
+      if (verbose) wlog("  (from &%X, my_ref &%X, your_ref &%X; &%X &%X &%X &%X &%X &%X)", rdw(b, 4), rdw(b, 8), rdw(b, 12), rdw(b, 20), rdw(b, 24), rdw(b, 28), rdw(b, 32), rdw(b, 36), rdw(b, 40));
+    }
     else if (reason == 6) wlog("Wimp_%s -> Mouse_Click %d,%d buttons %d window &%X icon %d", idle ? "PollIdle" : "Poll", rdw(b, 0), rdw(b, 4), rdw(b, 8), rdw(b, 12), rdw(b, 16));
     else if (reason == 8) wlog("Wimp_%s -> Key_Pressed &%X", idle ? "PollIdle" : "Poll", rdw(b, 24));
     else if (reason == 9) { char s[128]; int o = 0; for (int k = 0; k < 16 && rdw(b, 4 * k) >= 0; k++) o += snprintf(s + o, sizeof s - (size_t)o, " %d", rdw(b, 4 * k)); s[o] = 0; wlog("Wimp_%s -> Menu_Selection%s", idle ? "PollIdle" : "Poll", s); }
@@ -935,7 +942,8 @@ err_t wimp_iconsprites(const char *file) {
   ensure_pool();
   char f22[1100]; snprintf(f22, sizeof f22, "%s22", file);
   char host[2048];
-  const char *which = !fs_resolve(f22, host, sizeof host, 0, 1) ? f22 : file;
+  uint32_t type = 0;   /* (the higher-resolution file, if it is a file: a directory of that name is passed over) */
+  const char *which = !fs_resolve(f22, host, sizeof host, &type, 1) && type != 0x1000 ? f22 : file;
   err_t e = merge_sprites(pool, which);
   wlog("*IconSprites %s%s%s", which, e ? ": " : "", e ? errmsg(e) : "");
   return e;
@@ -1132,7 +1140,9 @@ err_t swi_wimp(uint32_t n) {
       wins[i].held = 0;
       return 0;
     }
-    case 7: case 33: polled_since_start = 1; return poll(k == 33);   /* Poll, PollIdle */
+    case 7: case 33:                                              /* Poll, PollIdle */
+      if (!polled_since_start) tasks_first_poll(task_handle);
+      polled_since_start = 1; return poll(k == 33);
     case 8: {                                                     /* RedrawWindow */
       uint32_t h = mem_rd32(cpu.r[1]); int i = wimp_by_handle(h); if (i < 0) return bad_window(h);
       wlog("Wimp_RedrawWindow &%X", h);
@@ -1191,7 +1201,14 @@ err_t swi_wimp(uint32_t n) {
       int slot = tasks_slot() == 0xF ? (int)ic : (int)ic - tasks_slot() * MAXBAR;
       if (i >= 0 && ic < (uint32_t)wins[i].nicons) mem_write(cpu.r[1] + 8, wins[i].icons[ic], 32);
       else if (((int32_t)h == -1 || (int32_t)h == -2) && slot >= 0 && slot < nbaricons) mem_write(cpu.r[1] + 8, baricons[slot] + 4, 32);
-      else return bad_window(h);
+      else if (i >= 0) {
+        /* An icon the window does not have (-1 among them) is no error: the Wimp answers a deleted icon with a null
+         * name in its first data word, the rest being what its registers held, the caller's R6 to R9, R3 and R4. */
+        uint8_t b[32];
+        for (int r = 0; r < 4; r++) wrw(b, 4 * r, cpu.r[6 + r]);
+        wrw(b, 16, 0x800000); wrw(b, 20, 13); wrw(b, 24, cpu.r[3]); wrw(b, 28, cpu.r[4]);
+        mem_write(cpu.r[1] + 8, b, 32);
+      } else return bad_window(h);
       wlog("Wimp_GetIconState &%X %d", h, ic);
       return 0;
     }
@@ -1319,9 +1336,9 @@ err_t swi_wimp(uint32_t n) {
         err_t e = cli_vectored(s1); cpu.r[0] = 0;
         return module_was_loaded ? 0 : e;
       }
-      uint32_t t = tasks_start(s1);
-      wlog("Wimp_StartTask \"%s\"%s", s1, t ? "" : " (not started)");
-      cpu.r[0] = 0;
+      int started; uint32_t t = tasks_start(s1, &started);
+      wlog("Wimp_StartTask \"%s\"%s -> &%X", s1, started ? "" : " (not started)", t);
+      cpu.r[0] = t;
       return 0;
     }
     case 31: {                                                    /* ReportError */
@@ -1548,7 +1565,7 @@ err_t swi_taskmanager(uint32_t n) {
       return 0;
     }
     case 2: wimp_message(17, 8, 0, 0, 0); return 0;               /* Shutdown: Message_PreQuit to us */
-    case 3: { char s[256]; mem_str(s, sizeof s, cpu.r[0], 0); cpu.r[0] = tasks_start(s); return 0; }
+    case 3: { char s[256]; int started; mem_str(s, sizeof s, cpu.r[0], 0); cpu.r[0] = tasks_start(s, &started); return 0; }
     default: return mkerr(0x1E6, "TaskManager SWI &%X not known", n);
   }
 }
