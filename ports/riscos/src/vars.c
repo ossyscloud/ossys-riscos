@@ -439,4 +439,7 @@ void vars_init(void) {
   size_t vl = strlen(v); snprintf(v + vl, sizeof v - vl, "."); vars_set("Choices$Path", v, VT_LITERAL);
   snprintf(v, sizeof v, "Unix:%s", sc); vars_set("Wimp$ScrapDir", v, VT_LITERAL);
   snprintf(v, sizeof v, "Unix:%s.ScrapFile", sc); vars_set("Wimp$Scrap", v, VT_LITERAL);
+  /* Where fonts are found, as RISC OS has it from its start with the ROM's fonts alone: applications' run files
+   * ask for it ("!Fonts not found" without) before anything has started the FontManager, which would set it. */
+  vars_set("Font$Path", "Resources:$.Fonts.", VT_LITERAL);
 }
