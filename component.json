@@ -12,11 +12,19 @@
   "bundles": [],
   "iconsets": [],
   "image-groups": {
-    "usr/systems/riscos": { "group": "riscos", "from": "systems/riscos", "mode": "0750", "public": ["system/Licences/"] }
+    "usr/systems/riscos": {
+      "group": "riscos",
+      "from": "systems/riscos",
+      "mode": "0750",
+      "public": [
+        "system/Licences/"
+      ]
+    }
   },
   "tests": [
     "tests/addon.test.ts",
     "tests/riscos.spec.ts",
     "tests/riscos.test.ts"
-  ]
+  ],
+  "tested-with": "bf21b13fe56d442256dc2f8d0f6dfe0a0fbbdd17"
 }
