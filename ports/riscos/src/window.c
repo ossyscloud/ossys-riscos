@@ -155,7 +155,7 @@ void win_present(const uint32_t *rgbx, int stride, int x, int y, int w, int h) {
   last_present = ossys_surface_present(surface, rgbx, stride, &r, 1);
 }
 
-void win_wait_frame(int ms) { if (win && last_present > 0) ossys_surface_wait(surface, last_present, ms); }
+int win_wait_frame(int ms) { return win && last_present > 0 ? ossys_surface_wait(surface, last_present, ms) : 1; }
 
 void win_set_title(const char *title) { if (win) ossys_desktop_window_set_title(win, title); }
 
@@ -222,7 +222,7 @@ int win_open(int w, int h, const char *title) { (void)w; (void)h; (void)title; r
 int win_is_open(void) { return 0; }
 void win_resize(int w, int h) { (void)w; (void)h; }
 void win_present(const uint32_t *rgbx, int stride, int x, int y, int w, int h) { (void)rgbx; (void)stride; (void)x; (void)y; (void)w; (void)h; }
-void win_wait_frame(int ms) { (void)ms; }
+int win_wait_frame(int ms) { (void)ms; return 1; }
 void win_set_title(const char *title) { (void)title; }
 void win_close(void) {}
 void win_poll(int timeout_ms) { (void)timeout_ms; (void)key_put; (void)ring_put; }

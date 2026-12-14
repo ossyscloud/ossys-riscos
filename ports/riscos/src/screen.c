@@ -848,6 +848,7 @@ void vdu_cursor(int *x, int *y) { *x = v.px[0]; *y = v.py[0]; }
 void vdu_origin(int *x, int *y) { *x = v.ox; *y = v.oy; }
 void vdu_last_two(int *x0, int *y0, int *x1, int *y1) { *x0 = v.px[1]; *y0 = v.py[1]; *x1 = v.px[0]; *y1 = v.py[0]; }
 void vdu_gwindow(int *x0, int *y0, int *x1, int *y1) { *x0 = v.gx0; *y0 = v.gy0; *x1 = v.gx1; *y1 = v.gy1; }
+void vdu_set_gwindow(int x0, int y0, int x1, int y1, int ox, int oy) { v.gx0 = x0; v.gy0 = y0; v.gx1 = x1; v.gy1 = y1; v.ox = ox; v.oy = oy; }
 uint32_t vdu_fg(void) { return v.gfpix; }
 
 /* ------------------------------------------------------------------------------------------------ VDU codes */
@@ -1231,7 +1232,13 @@ err_t screen_osbyte(uint32_t a, uint32_t x, uint32_t y, int *handled) {
     case 19:
       screen_present(1);
       if (sound_live) sound_pump(1);
-      if (win_is_open()) win_wait_frame(40);
+      /* (In pieces while sound is made, so that a fill is not held up by the frame.) */
+      for (int left = 40; win_is_open() && left > 0; ) {
+        int w = sound_live && sound_wait_ms() < left ? sound_wait_ms() : left;
+        if (win_wait_frame(w)) break;
+        left -= w;
+        if (sound_live) sound_pump(1);
+      }
       return 0;
     case 112: case 113: {                    /* the VDU drivers' bank, the bank shown: 0 is 1; one past the area is ignored */
       if (!screen_on) screen_activate();       /* (the screen there first, in its mode, as RISC OS's always is) */

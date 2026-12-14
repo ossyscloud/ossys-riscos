@@ -72,6 +72,7 @@ void vdu_cursor(int *x, int *y);                      /* the graphics cursor, OS
 void vdu_origin(int *x, int *y);
 void vdu_last_two(int *x0, int *y0, int *x1, int *y1); /* the two points before the newest... the newest two */
 void vdu_gwindow(int *x0, int *y0, int *x1, int *y1);  /* the graphics window, pixels */
+void vdu_set_gwindow(int x0, int y0, int x1, int y1, int ox, int oy);  /* it and the origin set again as read */
 uint32_t vdu_fg(void);                                 /* the graphics foreground's pixel value */
 void screen_entry(void);
 err_t save_block_typed(const char *name, uint32_t type, uint32_t start, uint32_t end);
@@ -93,7 +94,7 @@ int win_open(int w, int h, const char *title);         /* 0, or -1 when there is
 int win_is_open(void);
 void win_resize(int w, int h);
 void win_present(const uint32_t *rgbx, int stride, int x, int y, int w, int h);
-void win_wait_frame(int ms);
+int win_wait_frame(int ms);
 void win_poll(int timeout_ms);                          /* takes input events into the buffers below */
 void win_set_title(const char *title);
 void win_close(void);

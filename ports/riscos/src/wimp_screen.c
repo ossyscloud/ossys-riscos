@@ -566,15 +566,15 @@ void screen_inject_one(int kind, int32_t x, int32_t y, int buttons) {
   pending[npending++] = (WinInput){ kind, x, y, buttons, 0 };
 }
 
-static int scr_poll(int timeout_cs, BeEvent *e) {
+static int scr_poll(int timeout_ms, BeEvent *e) {
   for (int round = 0; round < 2; round++) {
     if (nout) { *e = out[0]; memmove(out, out + 1, sizeof out[0] * (size_t)--nout); return 1; }
     WinInput in;
     if (npending) { in = pending[0]; memmove(pending, pending + 1, sizeof pending[0] * (size_t)--npending); handle(&in); continue; }
     if (win_input(&in)) { handle(&in); continue; }
     if (round) break;
-    if (win_is_open()) win_poll(timeout_cs * 10);
-    else tasks_receive(timeout_cs * 10);
+    if (win_is_open()) win_poll(timeout_ms);
+    else tasks_receive(timeout_ms);
     if (win_input(&in)) handle(&in);
     round = -1;
     if (!nout) return 0;

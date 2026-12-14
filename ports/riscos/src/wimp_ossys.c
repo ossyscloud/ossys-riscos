@@ -526,28 +526,34 @@ static void menu_choice(int index, const char *text, int keep) {
 
 /* ------------------------------------------------------------------------------------------------ the icon bar */
 
-static struct { ossys_handle h; uint32_t id; char sprite[40]; } bar[MAXBAR];
+static struct { ossys_handle h; uint32_t id; char sprite[40]; uint32_t area, sum; } bar[MAXBAR];
 static ossys_handle modules;
 
-/* A sprite of the Wimp's pools as RGBA: plotted into a corner of the framebuffer over a colour no icon has. */
-static uint8_t *sprite_rgba(const char *name, int *w, int *h) {
-  uint32_t ow_, oh_; if (sprite_size(name, &ow_, &oh_)) return 0;
+/* A sprite of the Wimp's pools (area 0) or a task's area as RGBA: plotted into a corner of the framebuffer over a
+ * colour no icon has. */
+static uint8_t *sprite_rgba(const char *name, uint32_t area, int *w, int *h) {
+  uint32_t ow_, oh_; if (sprite_size_in(name, area, &ow_, &oh_)) return 0;
   int pw = (int)ow_ >> 1, ph = (int)oh_ >> 1;
   if (pw < 1 || ph < 1 || pw > 256 || ph > 256) return 0;
   ensure_screen();
-  fb_owner = -1;
+  /* (What the corner held is put back after, so a window's picture there stays.) */
+  uint32_t *fb = (uint32_t *)(void *)mem_ptr(SCREEN_BASE);
+  uint32_t *saved = malloc((size_t)pw * (size_t)ph * 4);
+  uint8_t *rgba = malloc((size_t)pw * (size_t)ph * 4);
+  if (!saved || !rgba) { free(saved); free(rgba); return 0; }
+  for (int y = 0; y < ph; y++) memcpy(saved + (size_t)y * (size_t)pw, fb + (size_t)y * (size_t)W(), (size_t)pw * 4);
   Box keep = clip; clip = (Box){ 0, (H() - ph) * 2, pw * 2, H() * 2 };
   const uint32_t key = 0xFE01FD00u;                               /* &BBGGRR00 */
   draw_fill(clip, key);
-  uint32_t *fb = (uint32_t *)(void *)mem_ptr(SCREEN_BASE), kp = fb[0] & 0xFFFFFFu;
-  uint32_t a, b; draw_sprite(name, 0, (H() - ph) * 2, 0, &a, &b);
+  uint32_t kp = fb[0] & 0xFFFFFFu;
+  uint32_t a, b; draw_sprite_in(name, area, 0, (H() - ph) * 2, &a, &b);
   clip = keep;
-  uint8_t *rgba = malloc((size_t)pw * (size_t)ph * 4);
   for (int y = 0; y < ph; y++) for (int x = 0; x < pw; x++) {
     uint32_t p = fb[(size_t)y * (size_t)W() + (size_t)x] & 0xFFFFFFu; uint8_t *d = rgba + ((size_t)y * (size_t)pw + (size_t)x) * 4;
     d[0] = (uint8_t)p; d[1] = (uint8_t)(p >> 8); d[2] = (uint8_t)(p >> 16); d[3] = p == kp ? 0 : 255;
   }
-  vdu_wrch(26);
+  for (int y = 0; y < ph; y++) memcpy(fb + (size_t)y * (size_t)W(), saved + (size_t)y * (size_t)pw, (size_t)pw * 4);
+  free(saved);
   *w = pw; *h = ph;
   return rgba;
 }
@@ -561,6 +567,39 @@ static void sprite_of(const uint8_t *ic, char *name, int size) {
   mem_str(name, size, (uint32_t)rdw(ic, 20), 0);
 }
 
+/* The area an icon's sprite is in, when it is a task's own: an indirected sprite-only icon names its area (1 is the
+ * Wimp's pools). */
+static uint32_t sprite_area_of(const uint8_t *ic) {
+  uint32_t f = (uint32_t)rdw(ic, 16), a = (uint32_t)rdw(ic, 24);
+  return (f & 0x103) == 0x102 && a > 1 ? a : 0;
+}
+
+/* An icon-bar sprite into the desktop's pool as pool_name: a file in a directory of its own, loaded with *iconsprites.
+ * Not again while its pixels stay as they were (sum). 0 if it went. */
+static int pool_sprite(int slot, const char *sp, uint32_t area, const char *pool_name) {
+  int w, h; uint8_t *rgba = sprite_rgba(sp, area, &w, &h);
+  if (!rgba) return -1;
+  uint32_t sum = 2166136261u;
+  for (size_t i = 0; i < (size_t)w * (size_t)h * 4; i++) sum = (sum ^ rgba[i]) * 16777619u;
+  if (bar[slot].sum == sum && bar[slot].sprite[0]) { free(rgba); return 0; }
+  int r = -1;
+  char dir[64], file[128];
+  snprintf(dir, sizeof dir, "/tmp/riscos-sprites-%d", (int)getpid());
+  mkdir(dir, 0700);
+  snprintf(file, sizeof file, "%s/%s.png", dir, pool_name);
+  if (!png_write(file, rgba, w, h)) {
+    if (!modules) ossys_lookup(OSSYS_KERNEL_MODULES, &modules);
+    int null = open("/dev/null", O_RDWR), nh = null < 0 ? -1 : ossys_fd_handle(null);
+    char line[128]; snprintf(line, sizeof line, "iconsprites %s", dir);
+    int32_t code = 0; ossys_kernel_error_t kerr;
+    if (modules && ossys_kernel_modules_run_command(modules, line, nh < 0 ? 0 : (ossys_handle)nh, &code, &kerr) == 0 && !code) { r = 0; bar[slot].sum = sum; }
+    if (null >= 0) close(null);
+    unlink(file); rmdir(dir);
+  }
+  free(rgba);
+  return r;
+}
+
 static void be_iconbar(int slot, int op) {
   if (slot < 0 || slot >= MAXBAR) return;
   if (op == 2) { if (bar[slot].h) { ossys_desktop_icon_remove(bar[slot].h); ossys_drop(bar[slot].h); } memset(&bar[slot], 0, sizeof bar[slot]); return; }
@@ -568,35 +607,30 @@ static void be_iconbar(int slot, int op) {
   char text[96] = ""; if ((uint32_t)rdw(ic, 16) & 1) icon_text_of(ic, text, 64);
   if (!text[0]) snprintf(text, 64, "%s", task_name);
   to_utf8(text, sizeof text);
-  if (op == 1 && bar[slot].h) { ossys_desktop_icon_set_name(bar[slot].h, text); return; }
-  if (bar[slot].h) return;
-  /* Its sprite, converted, into the desktop's pool: a file in a directory of its own, loaded with *iconsprites. */
   char sp[40]; sprite_of(ic, sp, sizeof sp);
+  if (op == 1 && bar[slot].h) {
+    ossys_desktop_icon_set_name(bar[slot].h, text);
+    /* A sprite in the task's own area that the task draws in (a clock), shown again as it now is. */
+    if (sp[0] && bar[slot].area && bar[slot].area == sprite_area_of(ic)) pool_sprite(slot, sp, bar[slot].area, bar[slot].sprite);
+    return;
+  }
+  if (bar[slot].h) return;
+  /* Its sprite, converted, into the desktop's pool (a task's own sprite under the task's name too, as two tasks may
+   * each have one of a name). */
   char pool_name[48] = "application";
-  int w, h; uint8_t *rgba = sp[0] ? sprite_rgba(sp, &w, &h) : 0;
-  if (rgba) {
-    char dir[64], file[128];
-    snprintf(dir, sizeof dir, "/tmp/riscos-sprites-%d", (int)getpid());
-    mkdir(dir, 0700);
-    snprintf(pool_name, sizeof pool_name, "riscos_%s", sp);
-    for (char *c = pool_name; *c; c++) if (*c >= 'A' && *c <= 'Z') *c = (char)(*c + 32);
-    snprintf(file, sizeof file, "%s/%s.png", dir, pool_name);
-    if (!png_write(file, rgba, w, h)) {
-      if (!modules) ossys_lookup(OSSYS_KERNEL_MODULES, &modules);
-      int null = open("/dev/null", O_RDWR), nh = null < 0 ? -1 : ossys_fd_handle(null);
-      char line[128]; snprintf(line, sizeof line, "iconsprites %s", dir);
-      int32_t code = 0; ossys_kernel_error_t kerr;
-      if (!modules || ossys_kernel_modules_run_command(modules, line, nh < 0 ? 0 : (ossys_handle)nh, &code, &kerr) != 0 || code) snprintf(pool_name, sizeof pool_name, "application");
-      if (null >= 0) close(null);
-      unlink(file); rmdir(dir);
-    }
-    free(rgba);
+  uint32_t area = sp[0] ? sprite_area_of(ic) : 0;
+  if (sp[0]) {
+    if (area) snprintf(pool_name, sizeof pool_name, "riscos_%.12s_%s", task_name, sp);
+    else snprintf(pool_name, sizeof pool_name, "riscos_%s", sp);
+    for (char *c = pool_name; *c; c++) { if (*c >= 'A' && *c <= 'Z') *c = (char)(*c + 32); if (*c == ' ' || *c == '.' || *c == '/') *c = '_'; }
+    bar[slot].sum = 0; bar[slot].sprite[0] = 0;
+    if (pool_sprite(slot, sp, area, pool_name)) { snprintf(pool_name, sizeof pool_name, "application"); area = 0; }
   }
   ossys_desktop_error_t err;
   int32_t side = rdw(baricons[slot], 0);
   if (ossys_desktop_wimp_create_icon(desk, text, pool_name, side == -2 ? OSSYS_DESKTOP_BAR_SIDE_LEFT : OSSYS_DESKTOP_BAR_SIDE_RIGHT, &bar[slot].h, &err) != 0) { bar[slot].h = 0; return; }
   ossys_desktop_icon_id(bar[slot].h, &bar[slot].id);
-  snprintf(bar[slot].sprite, sizeof bar[slot].sprite, "%s", pool_name);
+  snprintf(bar[slot].sprite, sizeof bar[slot].sprite, "%s", pool_name); bar[slot].area = area;
   wlog("  (OSSys icon %u for the icon-bar icon %d: \"%s\", sprite %s)", bar[slot].id, slot, text, pool_name);
 }
 
@@ -981,7 +1015,7 @@ static uint32_t be_report(uint32_t error, uint32_t flags, const char *title, uin
   char head[128];
   if (flags & 0x10) snprintf(head, sizeof head, "%s", title && *title ? title : task_name);
   else snprintf(head, sizeof head, "%s from %s", (flags & 0x100) && ((flags >> 9) & 7) == 1 ? "Message" : "Error", title && *title ? title : task_name);
-  if (!head[0]) snprintf(head, sizeof head, "Error");   /* (a task not yet started with the Wimp has no name) */
+  if (!(title && *title) && !task_name[0]) snprintf(head, sizeof head, "Error");   /* (a task not yet started with the Wimp has no name) */
   const char *names[8]; uint32_t codes[8]; int n = 0;
   if (flags & 1) { names[n] = "OK"; codes[n++] = 1; }
   if (flags & 2) { names[n] = "Cancel"; codes[n++] = 2; }
@@ -1250,13 +1284,13 @@ static void pump(void) {
 /* The keyboard gone from the task for a moment (a twentieth of a second) with none of its windows taking it: Lose_Caret. */
 static void lose_check(void) { if (lose_pending && monotonic_cs() - lose_at >= 5 && !nout) lose_now(); }
 
-static int be_poll(int timeout_cs, BeEvent *e) {
+static int be_poll(int timeout_ms, BeEvent *e) {
   lose_check();
-  if ((lose_pending || raised_win >= 0) && timeout_cs > 5) timeout_cs = 5;
+  if ((lose_pending || raised_win >= 0) && timeout_ms > 50) timeout_ms = 50;
   if (!nout) {
     ossys_desktop_input_event_list_t list; ossys_desktop_error_t err;
     ossys_release();
-    if (ossys_desktop_wimp_poll_input(desk, timeout_cs * 10, 64, &list, &err) == 0 && list.len) {
+    if (ossys_desktop_wimp_poll_input(desk, timeout_ms, 64, &list, &err) == 0 && list.len) {
       caret_hide();                                               /* (what the events do may move what is drawn) */
       for (uint32_t k = 0; k < list.len; k++) take(&list.items[k]);
     }

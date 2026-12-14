@@ -29,6 +29,18 @@ int own26(void) {
   return !(v && !strcasecmp(v, "Off"));
 }
 int oneshot;                         /* started with a command: exit when it ends */
+int started_by_wimp;                 /* started by another task's Wimp_StartTask */
+
+/* The error that ends a command run alone: on the task's output, or, for a task another started with Wimp_StartTask
+ * (an applet's !Install run by its application, an application's !Run), in an error box, as RISC OS's Wimp reports
+ * an error that ends such a task. */
+static void oneshot_error(err_t e) {
+  if (started_by_wimp) {
+    cpu.r[0] = e; cpu.r[1] = 1; cpu.r[2] = 0;
+    if (!swi_call(0x600DFu)) return;                            /* XWimp_ReportError */
+  }
+  fprintf(stderr, "%s\n", errmsg(e));
+}
 static uint8_t start_time[5];
 static uint8_t osbyte_vars[256];
 
@@ -273,7 +285,7 @@ static void trap(uint32_t n) {
       uint32_t num = mem_rd32(buf + 4);
       if (verbose) fprintf(stderr, "[riscos] error &%X at &%08X\n", num, mem_rd32(buf));
       obey_abandon(0);
-      if (oneshot) { fflush(stdout); fprintf(stderr, "%s\n", msg); to_supervisor(1); }
+      if (oneshot) { fflush(stdout); oneshot_error(buf + 4); to_supervisor(1); }
       for (const char *p = msg; *p; p++) vdu_wrch((uint8_t)*p);
       vdu_wrch(10); vdu_wrch(13);
       to_supervisor(1);
@@ -1372,7 +1384,7 @@ int kernel_main(const char *command) {
     arm_set_mode(&cpu, MODE_SVC); reset_stacks();
     err_t e = obey_continue();
     vdu_flush();
-    if (oneshot) { if (e) { fprintf(stderr, "%s\n", errmsg(e)); return 1; } return 0; }
+    if (oneshot) { if (e) { oneshot_error(e); return 1; } return 0; }
     if (e) { const char *m = errmsg(e); for (const char *p = m; *p; p++) vdu_wrch((uint8_t)*p); vdu_wrch(10); vdu_wrch(13); }
     cli_supervisor();
     return 0;
@@ -1391,7 +1403,7 @@ int kernel_main(const char *command) {
     snprintf(env_cmdline, sizeof env_cmdline, "%s", command);
     err_t e = cli_vectored(command);
     vdu_flush();
-    if (e) { fprintf(stderr, "%s\n", errmsg(e)); return 1; }
+    if (e) { oneshot_error(e); return 1; }
     return 0;
   }
   task_is26 = 0;

@@ -243,6 +243,34 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     native();
   }, 120_000);
 
+  // A window of no background that its task fills (an organiser's): the icons drawn over what the task drew, as RISC
+  // OS's Wimp draws them, the task's graphics window not left at an icon's, and Wimp_ReadPixTrans of the Wimp's area 1.
+  it("draws a window's icons over its task's drawing, and keeps the task's graphics window", () => {
+    writeFileSync(join(dir, "ic,fff"), [
+      "DIM w% 200,b% 300,f% 16,t% 16:FOR i%=0 TO 124 STEP 4:w%!i%=0:NEXT",
+      'SYS "XWimp_ReadPixTrans",&100,1,"directory",,,,f%,t% TO ;fl%:PRINT "pixtrans ";fl% AND 1',
+      'SYS "Wimp_Initialise",310,&4B534154,"T"',
+      "w%!0=200:w%!4=200:w%!8=1000:w%!12=800:w%!24=-1:w%!28=&FF000002:w%!32=&FF070207:w%!36=&000C0103",
+      'w%!44=-1000:w%!48=1200:w%!56=&19:w%!64=1:$(w%+72)="T":w%!84=1',
+      'w%!88=20:w%!92=-120:w%!96=120:w%!100=-20:w%!104=&17000002:$(w%+108)="directory"',
+      'SYS "Wimp_CreateWindow",,w% TO h%:!b%=h%:SYS "Wimp_GetWindowState",,b%:SYS "Wimp_OpenWindow",,b%',
+      'REPEAT:SYS "Wimp_Poll",0,b% TO r%:IF r%=1 THEN PROCr', "UNTIL r%=0", 'SYS "Wimp_CloseDown":END',
+      'DEF PROCr:SYS "Wimp_RedrawWindow",,b% TO m%:WHILE m%:SYS "ColourTrans_SetGCOL",&0000FF00,,,0,0',
+      'RECTANGLE FILL 200,200,800,600:SYS "Wimp_GetRectangle",,b% TO m%:ENDWHILE:ENDPROC', "",
+    ].join("\n"));
+    writeFileSync(join(dir, "ic.script"), "null\nnull\nnull\n");
+    const r = runNative(dir, ["BASIC", "-quit", "$.ic"], { RISCOS_WIMP: "screen", RISCOS_SCREEN_NOWAIT: "1",
+      RISCOS_WIMP_SCRIPT: join(dir, "ic.script"), RISCOS_SCREENSAVE: "$.icscreen" });
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("pixtrans 0\n");
+    const px = readFileSync(join(dir, "icscreen,ff9"));
+    const red = (x: number, y: number) => { const o = 56 + ((767 - (y >> 1)) * 1024 + (x >> 1)) * 4; return px[o] === 255 && px[o + 1] === 0 && px[o + 2] === 0; };
+    expect(red(600, 500)).toBe(true);                                 // the task's fill, in the window
+    expect(red(980, 220)).toBe(true);                                 // and to its far corner, not clipped to the icon
+    let icon = 0;
+    for (let y = 682; y < 780; y += 4) for (let x = 222; x < 320; x += 4) if (!red(x, y)) icon++;
+    expect(icon).toBeGreaterThan(20);                                 // the icon's sprite, over the fill
+  }, 60_000);
+
   // What a 26-bit emulator such as Aemulor asks of the OS: a processor vector claimed and a data abort taken into it
   // (the fault address in CP15), the HAL through OS_Hardware, the processor's features, the application space limit.
   it("takes a data abort into a claimed processor vector, and answers OS_Hardware, OS_PlatformFeatures and OS_DynamicArea 26", () => {

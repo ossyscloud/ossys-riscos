@@ -154,7 +154,7 @@ static int read_byte_wait(int timeout_cs) {
       if (k >= 0) { from_window = 1; return k; }
       screen_present(1);
       if (sound_live) sound_pump(1);
-      win_poll(20);
+      win_poll(sound_live ? sound_wait_ms() : 20);
       k = key_take();
       if (k >= 0) { from_window = 1; return k; }
       if (escape_pending) return -2;
@@ -168,11 +168,11 @@ static int read_byte_wait(int timeout_cs) {
   for (;;) {
     if (escape_pending) return -2;
     struct pollfd p = { 0, POLLIN, 0 };
-    /* (While sound is made, every 20 ms at most: the sound system is filled at each.) */
+    /* (While sound is made, no longer than until the next fill is due.) */
     if (sound_live) sound_pump(1);
     int ms = timeout_cs == INT_MAX ? 200 : (int)((end - now_s()) * 1000);
     if (ms < 0) ms = 0;
-    if (sound_live && ms > 20) ms = 20;
+    if (sound_live && ms > sound_wait_ms()) ms = sound_wait_ms();
     int r = poll(&p, 1, ms);
     if (r < 0) { if (errno == EINTR) continue; return -3; }
     if (r == 0) { if (timeout_cs == INT_MAX || now_s() < end) continue; return -1; }

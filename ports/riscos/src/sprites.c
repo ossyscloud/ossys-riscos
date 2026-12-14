@@ -371,7 +371,10 @@ static int sprext_reason(uint32_t op) { return op == 17 || (op >= 35 && op <= 38
 
 err_t swi_spriteop(void) {
   uint32_t r0 = cpu.r[0], op = r0 & 255, how = r0 & 0x300;
-  if (sprext_reason(op)) {
+  /* (A sprite of a palette plotted into more than 256 colours through a table of bytes, such as Wimp_ReadPixTrans
+   * gives, is plotted here: the table has no room for such colours, and the sprite's own palette says them.) */
+  int bytes_into_truecolour = (op == 52 || op == 56) && tgt.log2bpp > 3 && cpu.r[7] && !(cpu.r[5] & 0x20);
+  if (sprext_reason(op) && !bytes_into_truecolour) {
     if (sprext_ready() && call_vector(0x1F)) return (cpu.cpsr & PSR_V) ? cpu.r[0] : 0;
     cpu.r[0] = r0;
   }

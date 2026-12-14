@@ -146,6 +146,7 @@ err_t swi_sound0(uint32_t n);                                       /* sound.c: 
 err_t sound_command(const char *name, const char *tail);
 extern int sound_live;                    /* sound is being made: sound_pump is to be called at safe points */
 void sound_pump(int at_wait);             /* the sound interrupt, if due: from the poll (at_wait 0) or a wait of ours (1) */
+int sound_wait_ms(void);                  /* how long a wait may sleep before the next fill is due (1 to 20 ms) */
 void sound_touch(void);                   /* a sound SWI: the sound system wakes if it has gone quiet */
 void sound_finish(void);                  /* the program's end: what sounds plays out */
 int wimp_task_active(void);                                        /* wimp.c */

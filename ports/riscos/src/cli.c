@@ -568,6 +568,25 @@ static err_t c_wimptask(const char *t) {
   memcpy(cpu.r, regs, sizeof regs);
   return e;
 }
+/* *Filer_Boot: what the Filer does with an application it sees: its !Boot run, else its !Sprites loaded; nothing for an
+ * application that is not there (as the Filer, which only boots what it finds). */
+static int object_type(const char *name) {
+  uint32_t nb = KBUF_BASE + 0x1F00, regs[16]; memcpy(regs, cpu.r, sizeof regs);
+  mem_write(nb, name, (uint32_t)strlen(name) + 1);
+  cpu.r[0] = 23; cpu.r[1] = nb;
+  int type = swi_files(0x08) ? 0 : (int)cpu.r[0];
+  memcpy(cpu.r, regs, sizeof regs);
+  return type;
+}
+static err_t c_filer_boot(const char *t) {
+  char n[1024], p[1100]; split(t, n, sizeof n);
+  if (!*n) return mkerr(0xDC, "Syntax: *Filer_Boot <application>");
+  snprintf(p, sizeof p, "%s.!Boot", n);
+  if (object_type(p) == 1) return run_named(p);
+  snprintf(p, sizeof p, "%s.!Sprites", n);
+  if (object_type(p) == 1) return c_iconsprites(p);
+  return 0;
+}
 /* *Filer_OpenDir: a viewer of OSSys's Filer, on a directory or inside an archive (serve.c). */
 static err_t c_filer_opendir(const char *t) { char n[1024]; split(t, n, sizeof n); return serve_open_dir(n); }
 /* *ADFS: old programs select "the disc" so. The personality's files are the one disc there is, already the current
@@ -588,7 +607,7 @@ static const struct { const char *name; Cmd fn; } commands[] = {
   { "SpoolOn", c_ignore }, { "IconSprites", c_iconsprites }, { "Pointer", c_ignore }, { "Desktop", c_desktop },
   { "Unplug", c_ignore }, { "RMReInit", c_ignore }, { "RMTidy", c_ignore }, { "Filer_Run", c_run },
   { "WimpTask", c_wimptask }, { "Audio", c_audio }, { "Speaker", c_speaker }, { "Stereo", c_stereo }, { "SoundGain", c_ignore },
-  { "Filer_OpenDir", c_filer_opendir }, { "Filer_CloseDir", c_ignore }, { "ADFS", c_disc_fs },
+  { "Filer_OpenDir", c_filer_opendir }, { "Filer_CloseDir", c_ignore }, { "Filer_Boot", c_filer_boot }, { "ADFS", c_disc_fs },
   { 0, 0 },
 };
 

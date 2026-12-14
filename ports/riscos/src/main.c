@@ -39,26 +39,18 @@ static const char *turned_off(void) {
 
 static int is_dir(const char *p) { struct stat st; return !stat(p, &st) && S_ISDIR(st.st_mode); }
 
-/* -open: an Obey file in /tmp of the application's !Boot (its <Obey$Dir> written as the application's name, since the
- * file runs from elsewhere), then *Run of each file named after it by its host path. */
+/* -open: an Obey file in /tmp that runs the application's !Boot (so its Obey$Dir is the application's, which ResFind
+ * and the like read), then *Run of each file named after it by its host path. */
 static char obey[64];
 static int open_with(const char *app, char **files, int n, char *command, size_t size) {
-  char ro[2100], boot[2100], line[1024];
+  char ro[2100], boot[2100];
   snprintf(boot, sizeof boot, "%s/!Boot,feb", app);
   snprintf(obey, sizeof obey, "/tmp/riscos-open-%d,feb", (int)getpid());
   FILE *out = fopen(obey, "w"); if (!out) return -1;
-  /* A ROM application ("Resources:$.Apps.!Draw"): its !Boot is in ResourceFS, and is run by name, as its own !Run does. */
+  /* (A ROM application, "Resources:$.Apps.!Draw", has its !Boot in ResourceFS, named so as its own !Run does.) */
   int rom = !strncasecmp(app, "Resources:", 10);
   if (rom) fprintf(out, "Run %s.!Boot\n", app);
-  else fs_ro_name(app, ro, sizeof ro);
-  FILE *in = rom ? 0 : fopen(boot, "r");
-  while (in && fgets(line, sizeof line, in)) {
-    for (char *p = line; *p; p++) {
-      if (!strncasecmp(p, "<Obey$Dir>", 10)) { fputs(ro, out); p += 9; }
-      else fputc(*p, out);
-    }
-  }
-  if (in) fclose(in);
+  else if (!access(boot, R_OK)) { fs_ro_name(app, ro, sizeof ro); fprintf(out, "Run %s.!Boot\n", ro); }
   for (int k = 0; k < n; k++) { fs_ro_name(files[k], ro, sizeof ro); fprintf(out, "\nRun %s\n", ro); }
   if (fclose(out)) return -1;
   fs_ro_name(obey, ro, sizeof ro);
@@ -131,11 +123,23 @@ int main(int argc, char **argv) {
   }
   if (run_file) {
     /* (The kernel and the POSIX personality give the file's whole path; a relative one is the current directory's.) */
-    char host[2100], ro[2100];
+    static char host[2100]; char ro[2100];
     if (run_file[0] == '/' || !getcwd(cwd, sizeof cwd)) snprintf(host, sizeof host, "%s", run_file);
     else snprintf(host, sizeof host, "%s/%s", cwd, run_file);
     fs_ro_name(host, ro, sizeof ro);
     l = (size_t)snprintf(command, sizeof command, "Run %s", ro);
+    /* An application's !Run, alone: its !Boot first, as the Filer of RISC OS had run it when it first saw the
+     * application (its variables set, its sprites in the Wimp's pool, which its icon on the icon bar is drawn from). */
+    static char whole[2100];
+    char *leaf = strrchr(host, '/'), boot[2200];
+    if (i >= argc && leaf && !strcasecmp(leaf + 1, "!Run,feb")) {
+      snprintf(whole, sizeof whole, "%s", host);
+      *leaf = 0;
+      snprintf(boot, sizeof boot, "%s/!Boot,feb", host);
+      char *files[1] = { whole };
+      if (!access(boot, R_OK) && !open_with(host, files, 1, command, sizeof command)) { open_app = host; l = strlen(command); }
+      else *leaf = '/';
+    }
   }
   if (quit) l += (size_t)snprintf(command, sizeof command, "BASIC -quit");
   for (; i < argc && l < sizeof command - 2; i++) {
@@ -162,7 +166,7 @@ int main(int argc, char **argv) {
     cli_predesk();
   } else if (verbose) fprintf(stderr, "[riscos] no RISC OS modules found: set RISCOS_MODULES\n");
   const char *given = getenv("RISCOS_VARS");          /* a starting task's variables (Wimp_StartTask) */
-  if (given && *given) { vars_load(given); unsetenv("RISCOS_VARS"); }
+  if (given && *given) { extern int started_by_wimp; started_by_wimp = 1; vars_load(given); unsetenv("RISCOS_VARS"); }
   struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
   int status = kernel_main(*command ? command : 0);
   sound_finish();

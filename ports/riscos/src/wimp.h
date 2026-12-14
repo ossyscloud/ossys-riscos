@@ -86,7 +86,7 @@ typedef struct { int32_t x, y; int buttons; uint32_t window; int32_t icon; } Poi
  *   fetch      before drawing into a window: the framebuffer under its visible area holds its picture
  *   present    what was drawn into a box of a window is to be shown (the surface's present)
  *   flush      at Wimp_Poll: show what is waiting
- *   poll       input in (raw pointer and keys, furniture's requests: moved, resized, scrolled (1, 2), closed;
+ *   poll       input in, waiting up to timeout_ms (raw pointer and keys, furniture's requests: moved, resized, scrolled (1, 2), closed;
  *              menu choices and warnings (3); icon-bar clicks with Ctrl as adjust (9)); 0 when none
  *   menu       a RISC OS menu tree shown at a place (3), or closed (tree 0)
  *   submenu    the answer to a menu warning: a submenu or a window, shown where the warning was (3, 4)
@@ -106,7 +106,7 @@ typedef struct {
   void (*fetch)(int w);
   void (*present)(int w, const Box *b);
   void (*flush)(void);
-  int (*poll)(int timeout_cs, BeEvent *e);
+  int (*poll)(int timeout_ms, BeEvent *e);
   void (*menu)(uint32_t tree, int32_t x, int32_t y);
   void (*submenu)(uint32_t sub, int32_t x, int32_t y);
   void (*iconbar)(int icon, int op);
@@ -165,8 +165,11 @@ void draw_fill(Box b, uint32_t rgb);                 /* rgb as &BBGGRR00 */
 void draw_frame(Box b, uint32_t rgb, int width);
 void draw_slab(Box b, int in, uint32_t face);        /* a 3D border, raised or sunk */
 void draw_text(int32_t x, int32_t y, const char *s, int n, uint32_t rgb);  /* the system font, 16 by 32, x, y its bottom left */
+void draw_text_sprite(int32_t x, int32_t y, const char *s, int n, uint32_t rgb);  /* the same into the sprite output goes to */
 int draw_sprite(const char *name, int32_t x, int32_t y, int half, uint32_t *w, uint32_t *h);  /* from the pools; 0 if found */
 int sprite_size(const char *name, uint32_t *w, uint32_t *h);   /* OS units; 0 if found */
+int sprite_size_in(const char *name, uint32_t area, uint32_t *w, uint32_t *h);   /* in an area of the task's (0: the pools) */
+int draw_sprite_in(const char *name, uint32_t area, int32_t x, int32_t y, uint32_t *w, uint32_t *h);
 void draw_icon(const Win *win, int k, const uint8_t *ic, int32_t ox, int32_t oy);  /* at work area origin ox, oy */
 void draw_copy(Box src, int32_t dx, int32_t dy);   /* moves pixels within the framebuffer */
 void draw_damage(Box b);                          /* what was drawn directly is to be shown */

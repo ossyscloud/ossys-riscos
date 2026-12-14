@@ -288,9 +288,11 @@ static void draw_icons_in(int i, Box r) {
   }
 }
 
-/* Hands out the next rectangle: the graphics window set to it, the background filled and the icons drawn (a redraw,
- * not an update). 0 when there are no more. */
+/* Hands out the next rectangle: the graphics window set to it and the background filled (a redraw, not an update).
+ * The icons of the rectangle before are drawn first, over what the task drew there, as RISC OS's Wimp draws them.
+ * 0 when there are no more. */
 static int redraw_next(uint32_t blk) {
+  if (rhave && rfill && rwin >= 0) draw_icons_in(rwin, rcur);
   if (rhave && be->present) be->present(rwin, &rcur);
   rhave = 0;
   if (rwin < 0 || rpos >= rn) { vdu_wrch(26); rwin = -1; return 0; }
@@ -301,7 +303,6 @@ static int redraw_next(uint32_t blk) {
   vdu_word(24, 4, g);
   uint8_t bg = w->def[35];
   if (rfill && bg != 255) { set_wimp_colour(128u | bg); vdu_wrch(16); }
-  if (rfill) draw_icons_in(rwin, r);
   if (blk) {
     mem_write(blk + 4, w->def, 24);
     mem_wr32(blk + 28, (uint32_t)r.x0); mem_wr32(blk + 32, (uint32_t)r.y0); mem_wr32(blk + 36, (uint32_t)r.x1); mem_wr32(blk + 40, (uint32_t)r.y1);
@@ -869,8 +870,9 @@ static err_t poll(int idle) {
       else {
         caret_show();
         if (be->flush) be->flush();
-        int wait = want_null ? (left > 2 ? 2 : left) : 2;
-        if (sound_live) sound_pump(1);
+        /* (20 ms at a time; less while sound is made, so that the next fill is not late.) */
+        int wait = want_null ? (left > 2 ? 20 : left * 10) : 20;
+        if (sound_live) { sound_pump(1); if (wait > sound_wait_ms()) wait = sound_wait_ms(); }
         BeEvent ev; memset(&ev, 0, sizeof ev);
         int got = be->poll ? be->poll(wait, &ev) : 0;
         caret_hide();
@@ -958,6 +960,8 @@ err_t wimp_iconsprites(const char *file) {
 static uint32_t whole_task(uint32_t h) {
   return h && !(h >> 16) && h == (task_handle & 0xFFFF) && wimp_by_handle(h) < 0 ? task_handle : h;
 }
+
+static uint32_t textop_fg;                                         /* Wimp_TextOp 0's text colour */
 
 static err_t send_message(void) {
   uint32_t reason = cpu.r[0], b = cpu.r[1], to = cpu.r[2];
@@ -1417,7 +1421,16 @@ err_t swi_wimp(uint32_t n) {
       cpu.r[0] = app_end - APP_BASE; cpu.r[1] = 640 * 1024; cpu.r[2] = 16u << 20;
       return 0;
     }
-    case 45: wlog("Wimp_ReadPixTrans"); return wimp_read_pix_trans();
+    case 45: {
+      wlog("Wimp_ReadPixTrans");
+      /* A sprite by name in area 1 is the Wimp's: the pool, then the ROM's. */
+      if ((cpu.r[0] & 0x300) != 0x100 || cpu.r[1] != 1) return wimp_read_pix_trans();
+      ensure_pool();
+      cpu.r[1] = pool; err_t e = wimp_read_pix_trans();
+      if (e && rompool) { cpu.r[1] = rompool; e = wimp_read_pix_trans(); }
+      cpu.r[1] = 1;
+      return e;
+    }
     case 46: wlog("Wimp_ClaimFreeMemory (refused)"); cpu.r[1] = 0; cpu.r[2] = 0; return 0;
     case 47: wlog("Wimp_CommandWindow %d", (int32_t)cpu.r[0]); return 0;
     case 48: {
@@ -1499,12 +1512,15 @@ err_t swi_wimp(uint32_t n) {
       if (r == 2) {                                               /* paint: the system font at R4, R5 (the baseline) */
         char t[256]; mem_str(t, sizeof t, cpu.r[1], 0);
         wlog("Wimp_TextOp 2 \"%s\" at %d,%d", t, (int32_t)cpu.r[4], (int32_t)cpu.r[5]);
+        /* Into a sprite, when output is switched to one (a task drawing its icon so), in the colour TextOp 0 set. */
+        if (!tgt.is_screen) { draw_text_sprite((int32_t)cpu.r[4], (int32_t)cpu.r[5] - 8, t, (int)strlen(t), textop_fg); return 0; }
         int32_t g0, g1, g2, g3; vdu_gwindow(&g0, &g1, &g2, &g3);
         ensure_screen();
         clip = (Box){ g0 << cur_mode.xeig, g1 << cur_mode.yeig, (g2 + 1) << cur_mode.xeig, (g3 + 1) << cur_mode.yeig };
         draw_text((int32_t)cpu.r[4], (int32_t)cpu.r[5] - 8, t, (int)strlen(t), wimp_palette[7]);
         return 0;
       }
+      if (r == 0) textop_fg = cpu.r[1] == 0xFFFFFFFFu ? 0 : cpu.r[1] & 0xFFFFFF00u;   /* the colours: R1 the text's (&BBGGRR00) */
       wlog("Wimp_TextOp %u", r);
       return 0;
     }

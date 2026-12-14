@@ -204,7 +204,7 @@ int script_step(void) {
 static int rec_start(void) { return 0; }
 static void rec_pointer(PointerInfo *p) { *p = ptr; }
 static void rec_drag(int type, const Box *box, const Box *bounds) { (void)type; (void)box; (void)bounds; }
-static int rec_poll(int timeout_cs, BeEvent *e) { (void)timeout_cs; (void)e; return 0; }
+static int rec_poll(int timeout_ms, BeEvent *e) { (void)timeout_ms; (void)e; return 0; }
 
 const WimpBackend wimp_record_backend = {
   .name = "record", .shared_screen = 0, .start = rec_start, .poll = rec_poll, .pointer = rec_pointer, .drag = rec_drag,

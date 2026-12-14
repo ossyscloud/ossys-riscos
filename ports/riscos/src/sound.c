@@ -14,9 +14,11 @@
  * register and the flags of the interrupted program put back after, never re-entered.
  *
  * Time is kept by what has been written: the samples written less those the clock says have been played is what is
- * buffered; when that has fallen to 35 ms, buffers are filled until about 60 ms is buffered and written at once. When
- * the program could not be interrupted for longer than that, the stream runs dry (silence) and the count starts again
- * from nothing: there is no catching up and no queue building. The Audio module's own count of what it holds corrects
+ * buffered; when that has fallen to the lead (15 ms at first), buffers are filled until 15 ms more is buffered and
+ * written at once. What is buffered is what a new sound waits behind before it is heard, so it is kept short. When the
+ * program could not be interrupted for longer than that, the stream runs dry (silence) and the count starts again from
+ * nothing: there is no catching up and no queue building. A run dry by a little (the program's safe points too far
+ * apart for the lead) lengthens the lead by 5 ms, up to 35 ms. The Audio module's own count of what it holds corrects
  * the clock twice a second.
  *
  * A program that makes no sound pays nothing: the pump is live only once a channel handler or a linear handler is
@@ -64,6 +66,10 @@ static uint64_t now_us(void) {
 static uint32_t out_hz;                        /* the stream's rate; 0 when closed */
 static uint64_t t0, written, next_due, resync_at;
 static uint32_t silent_bufs;
+#define LEAD_MIN 15000u                        /* microseconds buffered when a fill is due: at first, and at most */
+#define LEAD_MAX 35000u
+#define STEP_US 15000u                         /* and how much a fill adds */
+static uint32_t lead_us = LEAD_MIN;
 static struct { uint64_t fills, fill_us, writes, restarts, start; } st;
 
 static FILE *wav;
@@ -231,12 +237,21 @@ void sound_pump(int at_wait) {
     resync_at = now + 500000;
   }
   int64_t held = (int64_t)written - played;
-  if (held < 0) { if (written) st.restarts++; t0 = now; written = 0; held = 0; }   /* ran dry: start again from silence */
-  /* Topped up to 60 ms (at least two and a half buffers) once it has fallen by 25 ms (at least a buffer): a write to
-   * the Audio module, a call into its worker, some 40 times a second. */
-  int64_t len = buflen, high = (int64_t)(60000 * per_us), step = (int64_t)(25000 * per_us);
-  if (high < len * 5 / 2) high = len * 5 / 2;
+  if (held < 0) {                                            /* ran dry: start again from silence */
+    if (written) {
+      st.restarts++;
+      /* By less than 30 ms: the safe points came too far apart for the lead, so it is made longer. (A long SWI, a
+       * file loaded, is not helped by any lead, and leaves it.) */
+      if (-held < (int64_t)(30000 * per_us) && lead_us < LEAD_MAX) lead_us += 5000;
+    }
+    t0 = now; written = 0; held = 0;
+  }
+  /* Topped up by 15 ms (at least a buffer; at least two and a half buffers held) once it has fallen to the lead: a
+   * write to the Audio module, a call into its worker, some 50 times a second at RISC OS's default buffer. */
+  int64_t len = buflen, step = (int64_t)(STEP_US * per_us), high = (int64_t)((lead_us + STEP_US) * per_us);
   if (step < len) step = len;
+  if (high < len * 5 / 2) high = len * 5 / 2;
+  if (high < step) high = step;
   if (held > high - step) { next_due = now + (uint64_t)((double)(held - high + step) / per_us); return; }
   int64_t room = (high - held + len - 1) / len;
   if (room > 8) room = 8;
@@ -262,7 +277,19 @@ void sound_pump(int at_wait) {
   if (wav) { fwrite(frames, 4, total, wav); wav_frames += total; }
   written += took;
   if (took < total) { int64_t h = sink_buffered(); if (h >= 0) { t0 = now_us(); written = (uint64_t)h; } }
+  /* (The next fill is due when what was written has played down to the lead again: the waits wake for it.) */
+  uint64_t n2 = now_us();
+  int64_t over = (int64_t)written - (int64_t)((double)(n2 - t0) * per_us) - (high - step);
+  next_due = over > 0 ? n2 + (uint64_t)((double)over / per_us) : n2;
   if (quiet) { sound_live = 0; silent_bufs = 0; out_close(0); }
+}
+
+/* How long a wait of ours may sleep before the next fill is due: 1 to 20 ms. */
+int sound_wait_ms(void) {
+  uint64_t now = now_us();
+  if (!sound_live || next_due <= now) return 1;
+  uint64_t ms = (next_due - now + 999) / 1000;
+  return ms > 20 ? 20 : (int)ms;
 }
 
 /* A sound SWI or a handler installed: the pump runs again. */

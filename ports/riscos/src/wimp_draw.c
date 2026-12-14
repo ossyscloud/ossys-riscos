@@ -72,13 +72,10 @@ void draw_slab(Box b, int in, uint32_t face) {
 }
 
 /* The system font as the Wimp uses it: eight pixels by sixteen (each row twice), 16 by 32 OS units at eigen 1. */
-void draw_text(int32_t x, int32_t y, const char *s, int n, uint32_t rgb) {
-  if (!screen_on) return;
-  Target t = scr();
+static void text_glyphs(Target *tp, int cx0, int cy0, int cx1, int cy1, int32_t x, int32_t y, const char *s, int n, uint32_t rgb) {
+  Target t = *tp;
   uint32_t p = rgb_to_pixel(&t, rgb);
   int sx = 16 >> t.xeig, sy = 32 >> t.yeig; if (sx < 1) sx = 1; if (sy < 1) sy = 1;
-  int cx0, cy0, cx1, cy1;
-  if (!to_pixels(&t, (Box){ -0x7FFFFFF, -0x7FFFFFF, 0x7FFFFFF, 0x7FFFFFF }, &cx0, &cy0, &cx1, &cy1)) return;
   int top = t.h - 1 - ((y + 32 - 1) >> t.yeig);
   for (int i = 0; i < n; i++) {
     const uint8_t *g = screen_glyph((uint8_t)s[i]);
@@ -92,8 +89,22 @@ void draw_text(int32_t x, int32_t y, const char *s, int n, uint32_t rgb) {
       }
     }
   }
+}
+
+void draw_text(int32_t x, int32_t y, const char *s, int n, uint32_t rgb) {
+  if (!screen_on) return;
+  Target t = scr();
+  int cx0, cy0, cx1, cy1;
+  if (!to_pixels(&t, (Box){ -0x7FFFFFF, -0x7FFFFFF, 0x7FFFFFF, 0x7FFFFFF }, &cx0, &cy0, &cx1, &cy1)) return;
+  text_glyphs(&t, cx0, cy0, cx1, cy1, x, y, s, n, rgb);
   Box b = { x, y, x + 16 * n, y + 32 };
   draw_damage(box_and(b, clip));
+}
+
+/* The same into a sprite that output is switched to, inside its graphics window (pixels, y up). */
+void draw_text_sprite(int32_t x, int32_t y, const char *s, int n, uint32_t rgb) {
+  int g0, g1, g2, g3; vdu_gwindow(&g0, &g1, &g2, &g3);
+  text_glyphs(&tgt, g0, tgt.h - 1 - g3, g2, tgt.h - 1 - g1, x, y, s, n, rgb);
 }
 
 void draw_copy(Box src, int32_t dx, int32_t dy) {
@@ -152,9 +163,10 @@ static void size_of(uint32_t sprite, uint32_t *w, uint32_t *h) {
   *w = px << xe; *h = hrows << ye;
 }
 
-int sprite_size(const char *name, uint32_t *w, uint32_t *h) {
+int sprite_size(const char *name, uint32_t *w, uint32_t *h) { return sprite_size_in(name, 0, w, h); }
+int sprite_size_in(const char *name, uint32_t area, uint32_t *w, uint32_t *h) {
   uint32_t a, s;
-  if (sprite_find(name, 0, &a, &s)) return -1;
+  if (sprite_find(name, area, &a, &s)) return -1;
   size_of(s, w, h);
   return 0;
 }
@@ -176,13 +188,18 @@ static int plot_sprite_in(const char *name, uint32_t area, int32_t x, int32_t y,
       mem_wr32(trans + 4u * (uint32_t)i, rgb_to_pixel(&t, wimp_rgb(c)));
     }
   }
+  /* (The task's graphics window and origin are given back after: a redraw's rectangle, or the task's own around
+   * Wimp_PlotIcon, holds for what the task draws next.) */
+  int g[4], o[2]; vdu_gwindow(&g[0], &g[1], &g[2], &g[3]); vdu_origin(&o[0], &o[1]);
   draw_gwindow(clip);
   uint32_t r[16]; memcpy(r, cpu.r, sizeof r);
   sprite_plot_at(a, s, x, y, trans ? 8 | 0x20 : 8, trans, f, 0);
   memcpy(cpu.r, r, sizeof r);
+  vdu_set_gwindow(g[0], g[1], g[2], g[3], o[0], o[1]);
   return 0;
 }
 int draw_sprite(const char *name, int32_t x, int32_t y, int half, uint32_t *w, uint32_t *h) { return plot_sprite_in(name, 0, x, y, half, w, h); }
+int draw_sprite_in(const char *name, uint32_t area, int32_t x, int32_t y, uint32_t *w, uint32_t *h) { return plot_sprite_in(name, area, x, y, 0, w, h); }
 
 /* ------------------------------------------------------------------------------------------------ icons */
 
@@ -275,7 +292,28 @@ void draw_icon(const Win *win, int k, const uint8_t *ic, int32_t ox, int32_t oy)
     ty = (f & 16) ? (inner.y0 + inner.y1 - 32) / 2 : inner.y0 + 4;
   }
   if (have_sprite) { uint32_t w2, h2; plot_sprite_in(sname, sarea, sx & ~1, sy & ~1, (f & 0x800) != 0, &w2, &h2); }
-  if (n) draw_text(tx & ~1, ty & ~1, text, n, trgb);
+  if (n && !have_sprite && valid_command(v, 'L', arg, sizeof arg)) {
+    /* The L command: the text formatted over as many lines as it needs, broken at spaces, each line arg OS units below
+     * the last (40 when not given), the lines placed as one line would be (centred, right or left; the block centred
+     * upright when the icon is). */
+    int pitch = atoi(arg) > 0 ? atoi(arg) : 40, most = (inner.x1 - inner.x0 - 16) / 16, starts[64], lens[64], lines = 0;
+    if (most < 1) most = 1;
+    for (int p = 0; p < n && lines < 64;) {
+      while (p < n && text[p] == ' ') p++;
+      if (p >= n) break;
+      int e = p + most < n ? p + most : n;
+      if (e < n) { int s = e; while (s > p && text[s] != ' ') s--; if (s > p) e = s; }
+      starts[lines] = p; lens[lines] = e - p;
+      while (lens[lines] && text[p + lens[lines] - 1] == ' ') lens[lines]--;
+      lines++; p = e;
+    }
+    int32_t y = (f & 16) ? (inner.y0 + inner.y1 + (lines - 1) * pitch - 32) / 2 : inner.y1 - 4 - 32;
+    for (int i = 0; i < lines; i++, y -= pitch) {
+      int32_t w = 16 * lens[i], x = (f & 8) ? (inner.x0 + inner.x1 - w) / 2 : (f & 0x200) ? inner.x1 - w - 12 : inner.x0 + (rtype || (f & 4) ? 8 : 4);
+      draw_text(x & ~1, y & ~1, text + starts[i], lens[i], trgb);
+    }
+  }
+  else if (n) draw_text(tx & ~1, ty & ~1, text, n, trgb);
   if (sel && !(f & 0x20) && !rtype && (f & 1) && !have_sprite) {   /* selected, unfilled: inverted by EOR */
     Target t = scr(); int x0, y0, x1, y1;
     if (to_pixels(&t, inner, &x0, &y0, &x1, &y1) && t.log2bpp == 5)
