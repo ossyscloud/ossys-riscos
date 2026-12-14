@@ -299,20 +299,31 @@ void sound_touch(void) {
   if (!st.start) st.start = now_us();
 }
 
-/* At the end of the program: what is sounding plays out (up to ten seconds), as it would go on on RISC OS. */
+/* At the end of the program. What is written ahead plays out (the stream is drained), so a last beep is not cut off. A
+ * sound still sounding is let go on for 180 ms at most, then the stream is closed (the drain takes some 75 ms more, the
+ * stream's own latency): on RISC OS the note would carry on after the task, but here the stream is the process's own.
+ * With no stream (a WAV file kept for a test) the sound plays out, up to ten seconds. */
 void sound_finish(void) {
-  uint64_t end = now_us() + 10000000;
+  uint64_t begin = now_us();
   if (sound_live && !out_hz) out_open();
-  int drain = sound_live && (sink_real() || wav);
+  int real = sink_real();
+  int drain = sound_live && (real || wav);
+  uint64_t end = begin + (real ? 180000 : 10000000);
   /* (The program has ended: whatever state it left, the interrupt is taken from the user mode.) */
   if (drain) { arm_set_mode(&cpu, MODE_USR); cpu.cpsr &= ~PSR_I; }
   finishing = 1;
   while (drain && sound_live && now_us() < end) {
     sound_pump(1);
+    if (real && sound_live) {
+      /* A last 20 ms of silence has nothing more to say. */
+      if (silent_bufs && (uint64_t)silent_bufs * buflen >= out_hz / 50) break;
+    }
     uint64_t now = now_us();
     if (sound_live && next_due > now) { uint64_t d = next_due - now; struct timespec t = { 0, (long)(d > 20000 ? 20000 : d) * 1000 }; nanosleep(&t, 0); }
   }
+  uint64_t d0 = now_us();
   out_close(drain);
+  if (getenv("RISCOS_SOUND_STATS")) fprintf(stderr, "[riscos] sound exit: drain %d, played out for %llu us, stream drained in %llu us\n", drain, (unsigned long long)(d0 - begin), (unsigned long long)(now_us() - d0));
   if (wav) { wav_header(out_hz ? out_hz : (rate1024 + 512) / 1024); fclose(wav); wav = 0; }
   if (getenv("RISCOS_SOUND_STATS") && st.start) {
     double wall = (double)(now_us() - st.start) / 1e6;
