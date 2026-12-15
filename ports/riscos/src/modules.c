@@ -3,6 +3,7 @@
  * a SWI in its chunk, one of its commands, RMEnsure, OS_Module's lookups.
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #include "kernel.h"
+#include "shadow.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -134,7 +135,7 @@ static uint8_t *unsqueeze(const uint8_t *d, uint32_t len, uint32_t *out_len) {
 }
 
 static uint8_t *read_host(const char *path, uint32_t *len) {
-  int fd = open(path, O_RDONLY); if (fd < 0) return 0;
+  int fd = sh_open(path, O_RDONLY, 0); if (fd < 0) return 0;
   struct stat st; if (fstat(fd, &st)) { close(fd); return 0; }
   uint8_t *d = malloc((size_t)st.st_size + 1);
   ssize_t n = read(fd, d, (size_t)st.st_size); close(fd);

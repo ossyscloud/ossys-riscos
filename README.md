@@ -151,6 +151,38 @@ are. `System$Path` keeps the system's modules first, so a module both have is
 the system's; the personality's own scrap and choices directories are never
 taken from the resources, so nothing writes into the image.
 
+The applications' own `!Boot` files are run the same way, each once, in the
+order of their paths, each after the last (from where the resources left the
+variables), as RISC OS's Filer runs one when it first sees the application:
+what they set is kept with the image's paths, so a later program has it as on
+a RISC OS machine whose directories have all been opened. A variable new to
+them goes in `!Boot/AppVariables`, which the personality reads at the first
+variable not found and takes from when a variable is first asked for (by its
+name, a wildcard or `*Show`; one the program sets or unsets first is the
+program's), so the list every lookup walks does not grow; a filter of the
+names it holds, in `!Boot/Variables`, keeps a variable it cannot hold from
+reading it at all (`riscos --lazy-filter`). One they changed
+that was set before (`Run$Path`, a resource's) goes in `!Boot/Variables`.
+Where two applications set a variable differently the last by path wins and
+the build lists them. What these `!Boot` files write is thrown away.
+
+The system's tree, `/usr/systems/riscos`, is read-only in the image. What a
+program creates, writes or renames in it is kept instead in a shadow in the
+user's own storage, `/home/!Boot/Choices/emulators/RISCOS/Changes/<the path
+below the tree>`, and reads, listings and file information of those names see
+the shadow first (`src/shadow.c`, under the personality's file calls): a file
+is copied up whole when first opened for writing, unless it is being emptied.
+Deleting or renaming one of the image's own files is refused, as before; one
+of the shadow's may be deleted, and the image's file, if there was one, shows
+again. What is shadowed is a set in memory, read from the shadow at the first
+call that names a path in the tree; a path outside the tree never consults
+it. A program started later reads the set afresh; one running at the same
+time sees another's changes within a second (each change touches the shadow
+directory's time, looked at once a second at most while the tree is in use).
+With `/home` in memory the changes last the session. `RISCOS_SHADOW_TREE`
+names another tree (the build, the tests) and `RISCOS_APPVARS` another file of
+variables.
+
 ## Tests
 
 Its own tests are in `tests/`: Vitest files (`*.test.ts`, the whole stack in

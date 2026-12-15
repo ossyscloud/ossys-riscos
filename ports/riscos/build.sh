@@ -191,9 +191,69 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
         printf '0 BootResources$Dir Unix:%s\n0 BootResources$Path Unix:%s.\n' "$image/riscos/Resources" "$image/riscos/Resources" >> "$boot/Variables"
         awk -F '\t' '!seen[$1]++' "$run/loaded" | FROM="$run/Resources" TO="$image/riscos/Resources" SYSFROM="$sys/system" SYSTO="$image/system" awk "$swap" > "$boot/Modules"
         [ -s "$boot/Modules" ] || rm -f "$boot/Modules"
-        rm -rf "$run"
+        res_run="$run"
         echo "port: riscos: $booted resource applications booted: $(wc -l < "$boot/Variables") variables, $( [ -f "$boot/Modules" ] && wc -l < "$boot/Modules" || echo 0) modules for every start"
       fi
+      # What each application's own !Boot sets, as RISC OS has it once the Filer has seen the application: every one
+      # with a !Boot is run here in turn, in the order of their paths, each after the last (so the last to set a variable
+      # wins, as with file types), from where the resources left the variables. What they write in the tree goes in a
+      # shadow thrown away with the rest (RISCOS_SHADOW_TREE). The variables new to them go in !Boot/AppVariables, which
+      # the personality takes from when a variable is first asked for (vars_lazy); one they changed that was set before
+      # (Run$Path, a resource's) goes in !Boot/Variables, taken at every start. A variable two applications set
+      # differently is listed. Values naming the throwaway choices or scrap directories are left out.
+      # (The tree is reached through a link of a name with no dot in it, as the image's own has none: RISC OS names of
+      # the build's paths, Unix:<directory>.<leaf>, then become the image's by changing the link's path alone.)
+      av=$(mktemp -d /tmp/riscos-appvars-XXXXXX) avsys=$(mktemp -d /tmp/riscos-appsys-XXXXXX)
+      ln -s "$sys" "$avsys/s"
+      mkdir -p "$av/home"
+      avenv=(RISCOS_CHOICES="$av/choices" RISCOS_SCRAP="$av/scrap" RISCOS_MODULES="$avsys/s/system/System/Modules" RISCOS_ROOT="$av/home" RISCOS_SHADOW_TREE="$avsys/s" RISCOS_APPVARS=)
+      if [ -n "${res_run:-}" ]; then cp "$res_run/vars" "$av/vars"; else env "${avenv[@]}" timeout 20 "$native" -vars "$av/vars" Echo >/dev/null 2>&1 || true; fi
+      LC_ALL=C sort "$av/vars" > "$av/start"
+      : > "$av/set"
+      app_boots=0 app_failed=0 started=$SECONDS
+      while IFS= read -r -d '' app; do
+        [ -f "$app/!Boot,feb" ] && [ -n "$(find "$app" -mindepth 1 -maxdepth 1 -iname '!run,feb' -print -quit)" ] || continue
+        rel="${app#"$sys/riscos/"}"
+        LC_ALL=C sort "$av/vars" > "$av/before"
+        env "${avenv[@]}" timeout 10 "$native" -vars "$av/vars" -run "$avsys/s/riscos/$rel/!Boot,feb" >/dev/null 2>&1 || app_failed=$((app_failed + 1))
+        LC_ALL=C sort "$av/vars" | LC_ALL=C comm -13 "$av/before" - | sed "s|^|$rel\t|" >> "$av/set"
+        app_boots=$((app_boots + 1))
+      done < <(find "$sys/riscos" -mindepth 1 -path "$sys/riscos/!Boot" -prune -o -path "$sys/riscos/Resources" -prune -o -type d -name '!*' -prune -print0 | LC_ALL=C sort -z)
+      AV="$av" RES="${res_run:-/nonexistent/}" SYS="$avsys/s" IMG="$image" BUILD="$ports" awk -F '\t' '
+        function swap(s, a, b,   i, o) { o = ""; while ((i = index(s, a)) > 0) { o = o substr(s, 1, i - 1) b; s = substr(s, i + length(a)) } return o s }
+        BEGIN { while ((getline l < (ENVIRON["AV"] "/start")) > 0) { split(l, w, " "); before[tolower(w[2])] = 1 } }
+        {
+          line = $2; split(line, w, " "); name = w[2]
+          if (tolower(name) ~ /^(obey\$dir|wimp\$scrap|wimp\$scrapdir|choices\$write|choices\$path|sys\$returncode|sys\$rclimit)$/) next
+          line = swap(swap(line, ENVIRON["RES"] "/Resources", ENVIRON["IMG"] "/riscos/Resources"), ENVIRON["SYS"], ENVIRON["IMG"])
+          if (index(line, "/tmp/riscos-") || index(line, ENVIRON["BUILD"]) || index(line, "/workspace./")) { dropped++; print $1 ": " line > (ENVIRON["AV"] "/dropped-lines"); next }
+          k = tolower(name); value = substr(line, length(w[1]) + length(name) + 3)
+          if (k in last && last[k] != value && !(k in clash)) clash[k] = by[k]
+          if (k in clash && index(" " clash[k] ", ", " " $1 ", ") == 0) clash[k] = clash[k] ", " $1
+          last[k] = value; by[k] = $1; out[k] = line; if (!(k in order)) { order[k] = ++n; keys[n] = k }
+        }
+        END {
+          for (i = 1; i <= n; i++) { k = keys[i]; print out[k] > (ENVIRON["AV"] "/" ((k in before) ? "eager" : "lazy")) }
+          for (k in clash) print out[k] " (" clash[k] ")" > (ENVIRON["AV"] "/clashes")
+          printf "%d\n", dropped > (ENVIRON["AV"] "/dropped")
+        }' "$av/set"
+      [ -f "$av/eager" ] && cat "$av/eager" >> "$boot/Variables"
+      rm -f "$boot/AppVariables"
+      if [ -f "$av/lazy" ]; then
+        cp "$av/lazy" "$boot/AppVariables"
+        # (Which names it holds, in the file read at every start: a variable not found that it cannot hold reads nothing.)
+        "$native" --lazy-filter "$boot/AppVariables" >> "$boot/Variables"
+      fi
+      echo "port: riscos: $app_boots applications' !Boot run ($app_failed ended with an error or not in time, $((SECONDS - started)) s): $( [ -f "$av/lazy" ] && wc -l < "$av/lazy" || echo 0) variables when first asked for, $( [ -f "$av/eager" ] && wc -l < "$av/eager" || echo 0) changed at every start, $(cat "$av/dropped") left out"
+      if [ -s "$av/clashes" ]; then
+        echo "port: riscos: variables applications set differently (the value kept, then the applications in order: the last wins):"
+        LC_ALL=C sort "$av/clashes" | sed 's/^/  /'
+      fi
+      if [ -s "$av/dropped-lines" ]; then
+        echo "port: riscos: variables left out, naming the build's own directories:"
+        sed 's/^/  /' "$av/dropped-lines"
+      fi
+      rm -rf "$av" "$avsys" "${res_run:-}"
       # (The last line for a type wins: the ROM's !Draw and !Paint keep theirs over any application's here.)
       { echo "# The ROM's !Draw and !Paint keep Draw files and sprite files."
         echo "filer type aff /usr/bin/riscos -open Resources:Apps.!Draw"

@@ -5,6 +5,8 @@
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #include "kernel.h"
 #include "imagefs.h"
+#include "shadow.h"
+#include "addon.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -40,12 +42,16 @@ static void make_parents(const char *host) {
   for (int i = 0; i < 2; i++) if (*auto_dir[i] && under(host, auto_dir[i])) any = 1;
   if (!any) return;
   char d[2048]; snprintf(d, sizeof d, "%s", host);
-  for (char *s = d + 1; *s; s++) if (*s == '/') { *s = 0; mkdir(d, 0777); *s = '/'; }
+  for (char *s = d + 1; *s; s++) if (*s == '/') { *s = 0; sh_mkdir(d, 0777); *s = '/'; }
 }
 
 void fs_set_areas(const char *choices, const char *scrap) {
   snprintf(auto_dir[0], sizeof auto_dir[0], "%s", choices ? choices : "");
   snprintf(auto_dir[1], sizeof auto_dir[1], "%s", scrap ? scrap : "");
+  /* The system's tree is read-only: what a program changes in it is kept beside the choices (shadow.c).
+   * RISCOS_SHADOW_TREE names another tree (the image's build, the tests), and set empty, none. */
+  const char *tree = getenv("RISCOS_SHADOW_TREE");
+  shadow_init(tree ? tree : RISCOS_SYSTEM_DIR, choices);
 }
 
 #define FS_HOST 0x99                 /* the filing system number we report (HostFS's) */
@@ -90,7 +96,7 @@ static uint32_t type_of_name(const char *leaf, int *suffixed) {
 
 int fs_type_of_host(const char *host, uint32_t *type) {
   struct stat st;
-  if (stat(host, &st)) return 0;
+  if (sh_stat(host, &st)) return 0;
   const char *leaf = strrchr(host, '/'); leaf = leaf ? leaf + 1 : host;
   if (S_ISDIR(st.st_mode)) { *type = TYPE_DIR; return 2; }
   *type = type_of_name(leaf, 0);
@@ -176,15 +182,15 @@ static int find_leaf(const char *dir, const char *roleaf, char *found, int size)
   char path[2048]; struct stat st;
   snprintf(path, sizeof path, "%s/%s", dir, want);
   int has_wild = strchr(roleaf, '*') || strchr(roleaf, '#');
-  if (!has_wild && !lstat(path, &st)) { snprintf(found, (size_t)size, "%s", want); return 1; }
-  DIR *d = opendir(dir); if (!d) return 0;
+  if (!has_wild && !sh_lstat(path, &st)) { snprintf(found, (size_t)size, "%s", want); return 1; }
+  ShDir *d = sh_opendir(dir); if (!d) return 0;
   struct dirent *e; int ok = 0;
-  while ((e = readdir(d))) {
+  while ((e = sh_readdir(d))) {
     if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
     char r[512]; ro_leaf(e->d_name, r, sizeof r);
     if (has_wild ? wild(roleaf, r) : (!strcasecmp(r, roleaf) || !strcasecmp(e->d_name, want))) { snprintf(found, (size_t)size, "%s", e->d_name); ok = 1; break; }
   }
-  closedir(d);
+  sh_closedir(d);
   return ok;
 }
 
@@ -223,7 +229,7 @@ typedef struct { int res, img; char host[2048]; char respath[512]; uint32_t entr
 /* The image filing system a host file is an image for, + 1; 0 if none (or no file). */
 static int image_of(const char *host) {
   struct stat st;
-  if (stat(host, &st) || !S_ISREG(st.st_mode)) return 0;
+  if (sh_stat(host, &st) || !S_ISREG(st.st_mode)) return 0;
   const char *leaf = strrchr(host, '/');
   return imagefs_for_type(type_of_name(leaf ? leaf + 1 : host, 0)) + 1;
 }
@@ -409,7 +415,7 @@ static err_t resolve(const char *name, Obj *o, int must_exist, int depth) {
       char full[2048]; snprintf(full, sizeof full, "%s%s", el, rest);
       Obj t;
       err_t e = resolve(*full ? full : "@", &t, 1, depth + 1);
-      if (!e && (t.res ? t.entry != 0 : access(t.host, F_OK) == 0)) { *o = t; return 0; }
+      if (!e && (t.res ? t.entry != 0 : sh_access(t.host, F_OK) == 0)) { *o = t; return 0; }
       last = e;
       el = comma ? comma + 1 : 0;
     }
@@ -421,11 +427,11 @@ static err_t resolve(const char *name, Obj *o, int must_exist, int depth) {
   if (name[0] == '$' && (name[1] == '.' || !name[1])) return resolve_in(fs_root, name[1] ? name + 2 : "", o, must_exist);
   if (csd_img && name[0] != '/') return resolve_in_image(csd_img, csd_img_host, csd_img_inner, name, o, must_exist);
   err_t e = resolve_in(fs_csd, name, o, must_exist);
-  if (e || (must_exist && access(o->host, F_OK))) {
+  if (e || (must_exist && sh_access(o->host, F_OK))) {
     /* Not a RISC OS name that exists: a host path under the root, as typed at a Unix prompt. */
     char h[2048];
     if (name[0] == '/') snprintf(h, sizeof h, "%s", name); else snprintf(h, sizeof h, "%s/%s", fs_csd, name);
-    if (!access(h, F_OK) && !strncmp(h, fs_root, strlen(fs_root))) { o->res = 0; snprintf(o->host, sizeof o->host, "%s", h); return 0; }
+    if (!sh_access(h, F_OK) && !strncmp(h, fs_root, strlen(fs_root))) { o->res = 0; snprintf(o->host, sizeof o->host, "%s", h); return 0; }
   }
   return e;
 }
@@ -485,7 +491,7 @@ static void catinfo(const Obj *o, Cat *c) {
     return;
   }
   struct stat st;
-  if (stat(o->host, &st)) return;
+  if (sh_stat(o->host, &st)) return;
   const char *leaf = strrchr(o->host, '/'); leaf = leaf ? leaf + 1 : o->host;
   if (S_ISDIR(st.st_mode)) {
     c->kind = 2; c->type = TYPE_DIR; c->attr = attrs(&st) & ~2u;
@@ -523,7 +529,7 @@ static err_t hclose(Handle *h) {
     free(h->img_host); free(h->img_inner);
   }
   if (h->mem) {
-    int fd = h->memdirty ? open(h->name, O_WRONLY | O_TRUNC) : -1;
+    int fd = h->memdirty ? sh_open(h->name, O_WRONLY | O_TRUNC, 0) : -1;
     if (fd >= 0) {
       for (uint32_t at = 0; at < h->memlen;) { ssize_t w = write(fd, h->mem + at, h->memlen - at); if (w <= 0) { if (!e) e = mkerr(0xC6, "The archive '%s' could not be written back", h->name); break; } at += (uint32_t)w; }
       close(fd);
@@ -566,7 +572,7 @@ static int new_slot(void) { for (int i = 255; i >= 1; i--) if (!handles[i].used)
 
 err_t fs_open_host(const char *host, uint32_t *handle) {
   int slot = new_slot(); if (!slot) return mkerr(0xC0, "Too many open files");
-  int fd = open(host, O_RDONLY); if (fd < 0) return mkerr(0xD6, "File '%s' not found", host);
+  int fd = sh_open(host, O_RDONLY, 0); if (fd < 0) return mkerr(0xD6, "File '%s' not found", host);
   Handle *h = &handles[slot]; memset(h, 0, sizeof *h);
   h->used = 1; h->held = 1; h->fd = fd; snprintf(h->name, sizeof h->name, "%s", host);
   *handle = (uint32_t)slot;
@@ -576,7 +582,7 @@ err_t fs_open_host(const char *host, uint32_t *handle) {
 err_t fs_handle_writable(uint32_t handle) {
   Handle *h = hget(handle); if (!h || h->res) return hclosed();
   if (h->write) return 0;
-  int fd = open(h->name, O_RDWR);
+  int fd = sh_open(h->name, O_RDWR, 0);
   if (fd < 0) return errno == EACCES || errno == EROFS || errno == EPERM ? mkerr(0xC1, "The archive '%s' cannot be written", h->name) : mkerr(0xC1, "Can't write '%s': %s", h->name, strerror(errno));
   uint8_t b;
   if (pread(fd, &b, 1, 0) >= 0) { close(h->fd); h->fd = fd; h->write = 1; return 0; }
@@ -658,7 +664,7 @@ static err_t os_find(void) {
     cpu.r[0] = (uint32_t)slot; return 0;
   }
   struct stat st;
-  if (!stat(o.host, &st) && S_ISDIR(st.st_mode)) {
+  if (!sh_stat(o.host, &st) && S_ISDIR(st.st_mode)) {
     if (op & 4) return mkerr(0xB5, "'%s' is a directory", name);
     cpu.r[0] = 0; return 0;
   }
@@ -666,7 +672,7 @@ static err_t os_find(void) {
   char path[2048]; snprintf(path, sizeof path, "%s", o.host);
   /* A new file is plain: its type is its extension's, or data. */
   if (out) make_parents(path);
-  int fd = open(path, flags, 0666);
+  int fd = sh_open(path, flags, 0666);
   if (fd < 0) {
     if (errno == ENOENT && !(op & 8) && !out) { cpu.r[0] = 0; return 0; }
     if (errno == ENOENT) return mkerr(0xD6, "File '%s' not found", name);
@@ -835,16 +841,16 @@ static err_t os_gbpb(void) {
         en += next;
       }
     } else {
-      DIR *d = opendir(o.host);
+      ShDir *d = sh_opendir(o.host);
       if (!d) return mkerr(0xD6, "Directory '%s' not found", dname);
       struct dirent *de;
-      while ((de = readdir(d))) {
+      while ((de = sh_readdir(d))) {
         if (de->d_name[0] == '.' && (!de->d_name[1] || (de->d_name[1] == '.' && !de->d_name[2]))) continue;
         char ro[512]; ro_leaf(de->d_name, ro, sizeof ro);
         if (!wild(pat, ro)) continue;
         names = realloc(names, sizeof *names * (size_t)(nn + 1)); names[nn++] = strdup(de->d_name);
       }
-      closedir(d);
+      sh_closedir(d);
       for (int i = 1; i < nn; i++) for (int j = i; j > 0 && strcasecmp(names[j - 1], names[j]) > 0; j--) { char *t = names[j]; names[j] = names[j - 1]; names[j - 1] = t; }
     }
     uint32_t count = 0, at = buf, i = off;
@@ -889,23 +895,23 @@ static err_t os_gbpb(void) {
 
 /* A directory copied whole, host to host: names keep their type suffixes, so types go with them. */
 static err_t copy_tree(const char *from, const char *to) {
-  if (mkdir(to, 0777) && errno != EEXIST) return mkerr(0xC1, "Can't create '%s': %s", to, strerror(errno));
-  DIR *d = opendir(from); if (!d) return mkerr(0xD6, "Can't read '%s'", from);
+  if (sh_mkdir(to, 0777) && errno != EEXIST) return mkerr(0xC1, "Can't create '%s': %s", to, strerror(errno));
+  ShDir *d = sh_opendir(from); if (!d) return mkerr(0xD6, "Can't read '%s'", from);
   struct dirent *de; err_t e = 0;
-  while (!e && (de = readdir(d))) {
+  while (!e && (de = sh_readdir(d))) {
     if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
     char s[2048], t[2048]; struct stat st;
     snprintf(s, sizeof s, "%s/%s", from, de->d_name); snprintf(t, sizeof t, "%s/%s", to, de->d_name);
-    if (stat(s, &st)) continue;
+    if (sh_stat(s, &st)) continue;
     if (S_ISDIR(st.st_mode)) { e = copy_tree(s, t); continue; }
-    int in = open(s, O_RDONLY), out = in < 0 ? -1 : open(t, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    int in = sh_open(s, O_RDONLY, 0), out = in < 0 ? -1 : sh_open(t, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     char buf[65536]; ssize_t n = 0;
     while (out >= 0 && (n = read(in, buf, sizeof buf)) > 0) if (write(out, buf, (size_t)n) != n) { n = -1; break; }
     if (in < 0 || out < 0 || n < 0) e = mkerr(0xC1, "Can't copy '%s'", s);
     if (in >= 0) close(in);
     if (out >= 0) close(out);
   }
-  closedir(d);
+  sh_closedir(d);
   return e;
 }
 
@@ -925,7 +931,7 @@ err_t fs_load(const char *roname, uint32_t addr, uint32_t *size, uint32_t *type)
     return 0;
   }
   if (o.res) { uint8_t *tmp = malloc(c.len ? c.len : 1); mem_read(tmp, res_data(o.entry), c.len); mem_write(addr, tmp, c.len); free(tmp); return 0; }
-  int fd = open(o.host, O_RDONLY); if (fd < 0) return mkerr(0xD6, "File '%s' not found", roname);
+  int fd = sh_open(o.host, O_RDONLY, 0); if (fd < 0) return mkerr(0xD6, "File '%s' not found", roname);
   uint8_t *tmp = malloc(c.len ? c.len : 1);
   ssize_t n = read(fd, tmp, c.len);
   close(fd);
@@ -961,7 +967,7 @@ err_t fs_read_all(const char *roname, uint8_t **data, uint32_t *len) {
   uint8_t *d = malloc(c.len ? c.len : 1);
   if (o.res) mem_read(d, res_data(o.entry), c.len);
   else {
-    int fd = open(o.host, O_RDONLY); if (fd < 0) { free(d); return mkerr(0xD6, "File '%s' not found", roname); }
+    int fd = sh_open(o.host, O_RDONLY, 0); if (fd < 0) { free(d); return mkerr(0xD6, "File '%s' not found", roname); }
     ssize_t n = read(fd, d, c.len); close(fd);
     if (n != (ssize_t)c.len) { free(d); return mkerr(0xD6, "File '%s' can't be read", roname); }
   }
@@ -985,11 +991,11 @@ static err_t save_block_as(const char *name, uint32_t type, uint32_t start, uint
     return imagefs_save(o.img - 1, o.host, o.inner, load, exec, start, end > start ? end : start, create_only);
   }
   struct stat st;
-  if (!stat(o.host, &st) && S_ISDIR(st.st_mode)) return mkerr(0xB5, "'%s' is a directory", name);
+  if (!sh_stat(o.host, &st) && S_ISDIR(st.st_mode)) return mkerr(0xB5, "'%s' is a directory", name);
   char path[2048]; typed_name(o.host, type, path, sizeof path);
-  if (strcmp(path, o.host) && !access(o.host, F_OK)) unlink(o.host);   /* the same file under its old type */
+  if (strcmp(path, o.host) && !sh_access(o.host, F_OK)) sh_unlink(o.host);   /* the same file under its old type */
   make_parents(path);
-  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+  int fd = sh_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
   if (fd < 0) return errno == EACCES ? mkerr(0xBD, "Access violation") : mkerr(0xC1, "Can't save '%s': %s", name, strerror(errno));
   uint32_t n = end > start ? end - start : 0;
   if (create_only) { if (ftruncate(fd, n)) {} }
@@ -1025,7 +1031,7 @@ static err_t set_type(const char *name, uint32_t type) {
   if (o.res) return mkerr(0xC1, "ResourceFS is read-only");
   if (in_img(&o)) { cpu.r[2] = type; return set_cat_in_image(&o, name, 18); }
   char path[2048]; typed_name(o.host, type, path, sizeof path);
-  if (strcmp(path, o.host) && rename(o.host, path)) return mkerr(0xC1, "Can't set the type of '%s'", name);
+  if (strcmp(path, o.host) && sh_rename(o.host, path)) return mkerr(0xC1, "Can't set the type of '%s'", name);
   return 0;
 }
 
@@ -1055,7 +1061,7 @@ static err_t os_file(void) {
       if (o.res) return mkerr(0xC1, "ResourceFS is read-only");
       if (in_img(&o)) { uint32_t load, exec; stamp_now(0xFFD, &load, &exec); return imagefs_mkdir(o.img - 1, o.host, o.inner, load, exec); }
       make_parents(o.host);
-      if (mkdir(o.host, 0777) && errno != EEXIST) return mkerr(0xC1, "Can't create '%s': %s", name, strerror(errno));
+      if (sh_mkdir(o.host, 0777) && errno != EEXIST) return mkerr(0xC1, "Can't create '%s': %s", name, strerror(errno));
       return 0;
     }
     case 6: {
@@ -1064,7 +1070,7 @@ static err_t os_file(void) {
       if (!c.kind) return 0;
       if (o.res) return mkerr(0xC1, "ResourceFS is read-only");
       if (in_img(&o)) return imagefs_delete(o.img - 1, o.host, o.inner);
-      if ((c.kind == 2 ? rmdir(o.host) : unlink(o.host))) return mkerr(errno == ENOTEMPTY ? 0xB4 : 0xBD, errno == ENOTEMPTY ? "Directory not empty" : "Access violation");
+      if ((c.kind == 2 ? sh_rmdir(o.host) : sh_unlink(o.host))) return mkerr(errno == ENOTEMPTY ? 0xB4 : 0xBD, errno == ENOTEMPTY ? "Directory not empty" : "Access violation");
       return 0;
     }
     case 5: case 13: case 15: case 17: case 20: case 21: case 22: case 23: {
@@ -1127,7 +1133,7 @@ err_t fs_canonical(const char *name, char *out, int size) { return canonical(nam
 err_t fs_place(const char *name, int *fs, char *host, int hsize, char *inner, int isize) {
   Obj o; err_t e = resolve(name, &o, 1, 0); if (e) return e;
   struct stat st;
-  if (o.res || (!o.img && (stat(o.host, &st) || !S_ISDIR(st.st_mode)))) return mkerr(0xD6, "Directory '%s' not found", name);
+  if (o.res || (!o.img && (sh_stat(o.host, &st) || !S_ISDIR(st.st_mode)))) return mkerr(0xD6, "Directory '%s' not found", name);
   snprintf(host, (size_t)hsize, "%s", o.host);
   snprintf(inner, (size_t)isize, "%s", o.img ? o.inner : "");
   *fs = o.img - 1;
@@ -1153,19 +1159,19 @@ static uint32_t type_from_string(const char *s, int *ok) {
 
 /* Counts the objects under a directory (itself included, as makegen expects: it takes one off) and their bytes. */
 static void count_tree(const char *host, int recurse, uint32_t *files, uint32_t *bytes) {
-  struct stat st; if (stat(host, &st)) return;
+  struct stat st; if (sh_stat(host, &st)) return;
   (*files)++;
   if (!S_ISDIR(st.st_mode)) { *bytes += (uint32_t)st.st_size; return; }
-  DIR *d = opendir(host); if (!d) return;
+  ShDir *d = sh_opendir(host); if (!d) return;
   struct dirent *e;
-  while ((e = readdir(d))) {
+  while ((e = sh_readdir(d))) {
     if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue;
     char p[2048]; snprintf(p, sizeof p, "%s/%s", host, e->d_name);
-    struct stat s2; if (stat(p, &s2)) continue;
+    struct stat s2; if (sh_stat(p, &s2)) continue;
     if (S_ISDIR(s2.st_mode) && !recurse) { (*files)++; continue; }
     count_tree(p, recurse, files, bytes);
   }
-  closedir(d);
+  sh_closedir(d);
 }
 
 static err_t os_fscontrol(void) {
@@ -1183,7 +1189,7 @@ static err_t os_fscontrol(void) {
         csd_img = o.img; snprintf(csd_img_host, sizeof csd_img_host, "%s", o.host); snprintf(csd_img_inner, sizeof csd_img_inner, "%s", o.inner);
         return 0;
       }
-      struct stat st; if (o.res || stat(o.host, &st) || !S_ISDIR(st.st_mode)) return mkerr(0xD6, "Directory '%s' not found", name);
+      struct stat st; if (o.res || sh_stat(o.host, &st) || !S_ISDIR(st.st_mode)) return mkerr(0xD6, "Directory '%s' not found", name);
       if (!csd_img) snprintf(fs_psd, sizeof fs_psd, "%s", fs_csd);
       snprintf(fs_csd, sizeof fs_csd, "%s", o.host); csd_img = 0;
       return 0;
@@ -1225,7 +1231,7 @@ static err_t os_fscontrol(void) {
       /* Keep the type: carry the suffix to the new name. */
       char dest[2048]; uint32_t t; fs_type_of_host(a.host, &t);
       if (t == TYPE_DIR) snprintf(dest, sizeof dest, "%s", b.host); else typed_name(b.host, t, dest, sizeof dest);
-      if (rename(a.host, dest)) return mkerr(0xB0, "Bad rename");
+      if (sh_rename(a.host, dest)) return mkerr(0xB0, "Bad rename");
       return 0;
     }
     case 26: {                                     /* copy: a file to a file, or (recursing, R3 bit 0) a directory */
@@ -1249,7 +1255,7 @@ static err_t os_fscontrol(void) {
       Obj o; err_t e = resolve(name, &o, 1, 0); if (e) return e;
       if (o.res) return mkerr(0xC1, "ResourceFS is read-only");
       if (in_img(&o)) return imagefs_delete(o.img - 1, o.host, o.inner);
-      if (unlink(o.host) && rmdir(o.host)) return mkerr(0xBD, "Can't wipe '%s'", name);
+      if (sh_unlink(o.host) && sh_rmdir(o.host)) return mkerr(0xBD, "Can't wipe '%s'", name);
       return 0;
     }
     case 33: {
@@ -1317,10 +1323,10 @@ void fs_catalogue(const char *dir, void (*line)(const char *)) {
     free(list);
     return;
   }
-  DIR *d = opendir(o.host); if (!d) { line("Not a directory"); return; }
+  ShDir *d = sh_opendir(o.host); if (!d) { line("Not a directory"); return; }
   struct dirent *e; char **names = 0; int nn = 0;
-  while ((e = readdir(d))) { if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue; names = realloc(names, sizeof *names * (size_t)(nn + 1)); names[nn++] = strdup(e->d_name); }
-  closedir(d);
+  while ((e = sh_readdir(d))) { if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue; names = realloc(names, sizeof *names * (size_t)(nn + 1)); names[nn++] = strdup(e->d_name); }
+  sh_closedir(d);
   for (int i = 1; i < nn; i++) for (int j = i; j > 0 && strcasecmp(names[j - 1], names[j]) > 0; j--) { char *t = names[j]; names[j] = names[j - 1]; names[j - 1] = t; }
   for (int i = 0; i < nn; i++) {
     char ro[512], path[2048], out[700]; ro_leaf(names[i], ro, sizeof ro);

@@ -8,6 +8,8 @@
  *   riscos -open /x/!App /y/f   a file opened by the application that runs its type: the application's !Boot, then
  *                               *Run on the file (the Filer's run action for a type a RISC OS application's !Boot claims)
  *   riscos --boot, --sprites    what the Filer reads of an application, without the machine (icons.c)
+ *   riscos --lazy-filter <file> the #lazy line for !Boot/Variables: which names a file of variables taken when first
+ *                               asked for may hold (vars.c)
  * Options before the command: -26 or -32 (force the mode of a program that does not say), -v (trace),
  * -modules <dir>, -root <dir> (what $ is: /home by default). Without modules the add-on is fetched (addon.c).
  * For the build: -vars <file> (variables read from the file, if it is there, before the command, and written back to
@@ -62,6 +64,7 @@ static int open_with(const char *app, char **files, int n, char *command, size_t
 
 int main(int argc, char **argv) {
   if (argc > 1 && (!strcmp(argv[1], "--boot") || !strcmp(argv[1], "--sprites"))) return icons_main(argc, argv);
+  if (argc == 3 && !strcmp(argv[1], "--lazy-filter")) return vars_lazy_filter(argv[2], stdout) ? 1 : 0;
 #ifdef __wasm__
   const char *off = turned_off();
   if (off) { fprintf(stderr, "riscos: %s\n", off); return 126; }
@@ -178,6 +181,10 @@ int main(int argc, char **argv) {
     const char *now = vars_get("System$Path", 0);
     if (*sys && now && strncmp(now, sys, strlen(sys))) { char both[2200]; snprintf(both, sizeof both, "%s,%s", sys, now); vars_set("System$Path", both, 4); }
     modules_index(RISCOS_SYSTEM_DIR "/riscos/!Boot/Modules");
+    /* And what the applications' own !Boot files set (each run when the image was built, as the Filer runs one when it
+     * first sees the application), taken when first asked for. RISCOS_APPVARS names another file (the tests). */
+    const char *av = getenv("RISCOS_APPVARS");
+    vars_lazy(av ? av : RISCOS_SYSTEM_DIR "/riscos/!Boot/AppVariables");
   }
   if (vars_file) vars_load_text(vars_file);
   const char *given = getenv("RISCOS_VARS");          /* a starting task's variables (Wimp_StartTask) */

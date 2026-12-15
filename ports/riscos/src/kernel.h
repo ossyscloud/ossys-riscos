@@ -225,6 +225,8 @@ int vars_save(const char *path);      /* the variables for a task this one start
 void vars_load(const char *path);
 int vars_save_text(const char *path); /* variables as text lines (riscos -vars, the resources' prepared variables) */
 void vars_load_text(const char *path);
+void vars_lazy(const char *path);
+int vars_lazy_filter(const char *path, FILE *out);   /* the #lazy line of a file of variables (the build) */                 /* variables taken from a file when first asked for */
 err_t substitute_args(const char *args, const char *tmpl, char *out, int size);
 err_t substitute_obey(const char *args, const char *tmpl, char *out, int size);   /* the same, and %% as % */
 void printf_vdu(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

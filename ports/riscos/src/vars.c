@@ -14,8 +14,71 @@ enum { VT_STRING = 0, VT_NUMBER = 1, VT_MACRO = 2, VT_EXPANDED = 3, VT_LITERAL =
 typedef struct Var { char *name; uint32_t gname; int type; char *value; int len; struct Var *next; } Var;
 static Var *vars;
 
+/* What the applications' own !Boot files set, kept when the image was built (vars_lazy): as RISC OS has them once the
+ * Filer has seen every application, without holding them all in the list every lookup walks. The file is read at the
+ * first variable not found, and each variable is taken into the list when it is first asked for (by its name, by a
+ * wildcard or by *Show); one unset or set before that is the program's, and the file's is never taken. */
+typedef struct { char *name; int type; char *value; char used; } Lazy;
+static Lazy *lazy; static int nlazy; static char *lazy_path; static int lazy_read;
+/* Which names the file may hold: two bits of 4096 for each, made when the image is built (vars_lazy_filter) and given
+ * in !Boot/Variables, read at every start anyway, so a name not among them never reads the file. */
+static uint8_t lazy_filter[512]; static int have_filter;
+static uint32_t name_hash(const char *s) { uint32_t h = 2166136261u; for (; *s; s++) h = (h ^ (uint8_t)tolower((unsigned char)*s)) * 16777619u; return h; }
+static int may_hold(const char *name) {
+  uint32_t h = name_hash(name), a = h & 4095, b = (h >> 12) & 4095;
+  return (lazy_filter[a >> 3] >> (a & 7) & 1) && (lazy_filter[b >> 3] >> (b & 7) & 1);
+}
+int vars_lazy_filter(const char *path, FILE *out) {
+  FILE *f = fopen(path, "r"); if (!f) return -1;
+  uint8_t bits[512]; memset(bits, 0, sizeof bits);
+  char line[1400];
+  while (fgets(line, sizeof line, f)) {
+    char *n = strchr(line, ' '); if (!n) continue;
+    n++; n[strcspn(n, " \n")] = 0;
+    uint32_t h = name_hash(n), a = h & 4095, b = (h >> 12) & 4095;
+    bits[a >> 3] |= (uint8_t)(1 << (a & 7)); bits[b >> 3] |= (uint8_t)(1 << (b & 7));
+  }
+  fclose(f);
+  fprintf(out, "#lazy ");
+  for (int i = 0; i < 512; i++) fprintf(out, "%02x", bits[i]);
+  fprintf(out, "\n");
+  return 0;
+}
+static void set_raw(const char *name, int type, const char *value, int len);
+static int lazy_cmp(const void *a, const void *b) { return strcasecmp(((const Lazy *)a)->name, ((const Lazy *)b)->name); }
+void vars_lazy(const char *path) { free(lazy_path); lazy_path = path && *path ? strdup(path) : 0; lazy_read = 0; }
+static Lazy *lazy_find(const char *name) {
+  if (!lazy_path) return 0;
+  if (!lazy_read && have_filter && *name && !may_hold(name)) return 0;
+  if (!lazy_read) {
+    lazy_read = 1;
+    FILE *f = fopen(lazy_path, "r");
+    char line[1400];
+    while (f && fgets(line, sizeof line, f)) {
+      line[strcspn(line, "\n")] = 0;
+      char *n = strchr(line, ' '); if (!n) continue;
+      *n++ = 0;
+      char *v = strchr(n, ' '); if (!v) continue;
+      *v++ = 0;
+      lazy = realloc(lazy, sizeof *lazy * (size_t)(nlazy + 1));
+      lazy[nlazy++] = (Lazy){ strdup(n), atoi(line), strdup(v), 0 };
+    }
+    if (f) fclose(f);
+    qsort(lazy, (size_t)nlazy, sizeof *lazy, lazy_cmp);
+  }
+  Lazy key = { (char *)name, 0, 0, 0 };
+  return nlazy ? bsearch(&key, lazy, (size_t)nlazy, sizeof *lazy, lazy_cmp) : 0;
+}
+static void lazy_take_one(Lazy *l) {
+  l->used = 1;
+  if (l->type == 1) { int32_t n = (int32_t)strtol(l->value, 0, 10); set_raw(l->name, 1, (char *)&n, 4); }
+  else set_raw(l->name, l->type == 2 ? 2 : 0, l->value, (int)strlen(l->value));
+}
+
 static Var *find(const char *name) {
   for (Var *v = vars; v; v = v->next) if (!strcasecmp(v->name, name)) return v;
+  Lazy *l = lazy_find(name);
+  if (l && !l->used) { lazy_take_one(l); for (Var *v = vars; v; v = v->next) if (!strcasecmp(v->name, name)) return v; }
   return 0;
 }
 
@@ -28,8 +91,18 @@ static int wild(const char *pat, const char *s) {
   return wild(pat + 1, s + 1);
 }
 
+/* The file's variables a name or a pattern (none: all) asks for, taken before the list is walked. */
+static void lazy_take(const char *pat) {
+  if (!lazy_path) return;
+  if (pat && *pat && !strpbrk(pat, "*#")) { find(pat); return; }
+  lazy_find("");                                            /* (read, whatever the filter says) */
+  for (int i = 0; i < nlazy; i++) if (!lazy[i].used && (!pat || !*pat || wild(pat, lazy[i].name))) lazy_take_one(&lazy[i]);
+}
+
 static void set_raw(const char *name, int type, const char *value, int len) {
-  Var *v = find(name);
+  Var *v = 0;
+  for (Var *w = vars; w; w = w->next) if (!strcasecmp(w->name, name)) { v = w; break; }
+  if (!v) { Lazy *l = lazy_find(name); if (l) l->used = 1; }
   if (!v) {
     v = calloc(1, sizeof *v); v->name = strdup(name);
     uint32_t n = (uint32_t)strlen(name) + 1;
@@ -44,6 +117,7 @@ static void set_raw(const char *name, int type, const char *value, int len) {
 }
 
 static void unset(const char *name) {
+  Lazy *l = lazy_find(name); if (l) l->used = 1;
   for (Var **p = &vars; *p; p = &(*p)->next) if (!strcasecmp((*p)->name, name)) {
     Var *v = *p; *p = v->next;
     if (v->gname) heap_free(SYSHEAP_BASE, v->gname);
@@ -255,8 +329,13 @@ static int expr(Ex *x, Val *v, int prec) {
       if (op[0] == 'R') memmove(v->s, v->s + l - n, n + 1); else v->s[n] = 0;
       continue;
     }
+    if (v->is_str != r.is_str) {
+      /* A number and a string: the string as a number, where it is one (If Var = "0", Var set by SetEval). */
+      Val *s = v->is_str ? v : &r; char *end; long n = strtol(s->s, &end, 10);
+      if (!*s->s || *end) { strcpy(x->err, "Type mismatch"); return 0; }
+      s->n = (int32_t)n; s->is_str = 0;
+    }
     if (v->is_str || r.is_str) {
-      if (!v->is_str || !r.is_str) { strcpy(x->err, "Type mismatch"); return 0; }
       int c = strcmp(v->s, r.s);
       if (!strcmp(op, "+")) { size_t l = strlen(v->s); snprintf(v->s + l, sizeof v->s - l, "%s", r.s); continue; }
       int res = !strcmp(op, "=") ? c == 0 : !strcmp(op, "<>") ? c != 0 : !strcmp(op, "<") ? c < 0 : !strcmp(op, ">") ? c > 0 : !strcmp(op, "<=") ? c <= 0 : !strcmp(op, ">=") ? c >= 0 : -2;
@@ -302,6 +381,7 @@ err_t swi_vars(uint32_t n) {
     case 0x23: {                                             /* OS_ReadVarVal */
       char name[256]; mem_str(name, sizeof name, cpu.r[0], 0);
       uint32_t ctx = cpu.r[3];
+      if (!ctx) lazy_take(name);
       Var *v = vars;
       if (ctx) { char cn[256]; mem_str(cn, sizeof cn, ctx, 1); for (; v; v = v->next) if (!strcasecmp(v->name, cn)) { v = v->next; break; } }
       for (; v; v = v->next) if (wild(name, v->name)) break;
@@ -326,6 +406,7 @@ err_t swi_vars(uint32_t n) {
       char name[256]; mem_str(name, sizeof name, cpu.r[0], 0);
       int32_t len = (int32_t)cpu.r[2]; uint32_t type = cpu.r[4];
       if (len < 0) {                                         /* delete (wildcards allowed) */
+        lazy_take(name);
         Var *v = vars; for (; v; v = v->next) if (wild(name, v->name)) break;
         if (!v) return mkerr(0x124, "System variable '%s' not found", name);
         cpu.r[3] = v->gname; unset(v->name); return 0;
@@ -395,6 +476,7 @@ err_t swi_vars(uint32_t n) {
 
 /* *Show: every variable matching, as RISC OS lists them. */
 void vars_show(const char *pat, void (*out)(const char *)) {
+  lazy_take(pat);
   for (Var *v = vars; v; v = v->next) {
     if (pat && *pat && !wild(pat, v->name)) continue;
     char line[1200], val[1024];
@@ -507,6 +589,10 @@ void vars_load_text(const char *path) {
   char line[1400];
   while (fgets(line, sizeof line, f)) {
     line[strcspn(line, "\n")] = 0;
+    if (!strncmp(line, "#lazy ", 6) && strlen(line) == 6 + 1024) {
+      for (int i = 0; i < 512; i++) { unsigned x; sscanf(line + 6 + 2 * i, "%2x", &x); lazy_filter[i] = (uint8_t)x; }
+      have_filter = 1; continue;
+    }
     char *name = strchr(line, ' '); if (!name) continue;
     *name++ = 0;
     char *val = strchr(name, ' '); if (!val) continue;

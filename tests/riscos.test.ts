@@ -467,12 +467,51 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stderr).toBe("");
     expect(r.stdout).toBe("U");
     // And a variable whose name starts with an operator's word (STR, LEN, NOT, VAL) read in an expression as itself,
-    // and RIGHT and LEFT.
+    // RIGHT and LEFT, a string compared with a number as a number, an Obey file's own Obey$Dir kept for its next line, and Obey with no file, which ends the file.
     writeFileSync(join(dir, "ev,feb"), 'SetEval StrX$Vsn 104\nIf StrX$Vsn < 103 Then Echo old Else Echo new\nIf LEN "abc" = 3 AND NOT 0 Then Echo ops\n' +
-      'Set X$P a.b.Zap.\nIf (X$P RIGHT 5)=".Zap." AND ("abc" LEFT 2)="ab" Then Echo ends\n');
+      'Set X$P a.b.Zap.\nIf (X$P RIGHT 5)=".Zap." AND ("abc" LEFT 2)="ab" Then Echo ends\nSetEval X$N 0\nIf X$N = "0" Then Echo as number\nSet Obey$Dir $.elsewhere\nEcho <Obey$Dir>\nIf 1 Then Obey\nEcho not reached\n');
     const e = runNative(dir, ["Obey", "$.ev"]);
     expect(e.stderr).toBe("");
-    expect(e.stdout).toBe("new\nops\nends\n");
+    expect(e.stdout).toBe("new\nops\nends\nas number\n$.elsewhere\n");
+  });
+
+  // The system's tree is read-only: what a program writes there is kept in a shadow beside the choices, and read back
+  // through the tree's names; the image's own files are unchanged, and one of them cannot be deleted.
+  it("keeps changes to the read-only tree in a shadow, seen through the tree", () => {
+    const sd = mkdtempSync(join(tmpdir(), "riscos-shadow-"));
+    mkdirSync(join(sd, "tree", "sub"), { recursive: true });
+    writeFileSync(join(sd, "tree", "a,fff"), "image\n");
+    writeFileSync(join(sd, "tree", "b,fff"), "image\n");
+    writeFileSync(join(sd, "p,fff"), [
+      '10 F%=OPENUP("$.tree.a"):PTR#F%=EXT#F%:BPUT#F%,"more":CLOSE#F%',
+      '20 SYS "OS_File",8,"$.tree.d":F%=OPENOUT("$.tree.d.x"):BPUT#F%,"x":CLOSE#F%',
+      '30 OSCLI "Rename $.tree.d.x $.tree.sub.y"',
+      '40 F%=OPENIN("$.tree.a"):WHILE NOT EOF#F%:PRINT GET$#F%;" ";:ENDWHILE:CLOSE#F%:PRINT',
+      '60 OSCLI "Cat $.tree":OSCLI "Cat $.tree.sub"',
+      '70 SYS "XOS_File",6,"$.tree.b" TO r%;f%:PRINT "kept: ";(f% AND 1)',
+      "",
+    ].join("\n"));
+    const r = runNative(sd, ["BASIC", "-quit", "$.p"], { RISCOS_SHADOW_TREE: join(sd, "tree"), RISCOS_CHOICES: join(sd, "choices") });
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/ +/g, " ")).toBe("image more \na Text\nb Text\nd Directory\nsub Directory\ny Data\nkept: 1\n");
+    expect(readFileSync(join(sd, "tree", "a,fff"), "utf8")).toBe("image\n");
+    expect(readdirSync(join(sd, "tree")).sort()).toEqual(["a,fff", "b,fff", "sub"]);
+    expect(readdirSync(join(sd, "choices", "Changes", "sub"))).toEqual(["y"]);
+  });
+
+  // An application's variables, as its !Boot set them when the image was built: taken when first asked for, by name, by
+  // *Show, or not at all once the program has unset one.
+  it("takes the applications' variables from their file when first asked for", () => {
+    writeFileSync(join(dir, "appvars"), "0 Ab$Path Unix:/x.\n2 Ab$Mac <Ab$Path>y\n0 Alias$Abcmd Echo ab %*0\n0 Ab$Gone 1\n");
+    writeFileSync(join(dir, "av,feb"), "Echo <Ab$Mac>\nAbcmd hello\nUnset Ab$Gone\nEcho [<Ab$Gone>]\nShow Ab$P*\n");
+    const r = runNative(dir, ["Obey", "$.av"], { RISCOS_APPVARS: join(dir, "appvars") });
+    expect(r.stderr).toBe("");
+    expect(r.stdout).toBe("Unix:/x.y\nab hello\n[]\nAb$Path : Unix:/x.\n");
+    // With the build's filter of the names it holds (in the variables read at every start), the same.
+    writeFileSync(join(dir, "avfilter"), spawnSync(native(), ["--lazy-filter", join(dir, "appvars")], { encoding: "utf8" }).stdout);
+    expect(readFileSync(join(dir, "avfilter"), "utf8")).toMatch(/^#lazy [0-9a-f]{1024}\n$/);
+    const f = runNative(dir, ["-vars", join(dir, "avfilter"), "Obey", "$.av"], { RISCOS_APPVARS: join(dir, "appvars") });
+    expect(f.stdout).toBe(r.stdout);
   });
 
   // What old games and applications of the 1990s ask: the numbered dynamic areas and a change that cannot all be made,
@@ -875,11 +914,12 @@ describe.skipIf(!ready)("riscos on the whole stack", () => {
     await put("home/mine", "x");
     await put("home/reach,fff", [
       'f%=OPENIN("$.mine"):PRINT "home ";(f%<>0):CLOSE#f%',
-      // (Its manifest is there, outside the reach; its modules are there to read, not to write.)
+      // (Its manifest is there, outside the reach, neither read nor written; its modules are there to read. What it
+      // writes in its own tree is kept in a shadow beside its choices.)
       'f%=OPENIN("Unix:/usr/lib/personalities/riscos.json"):PRINT "elsewhere ";f%',
       'f%=OPENIN("Unix:/usr/systems/riscos/system/System/Modules/Index"):PRINT "modules ";(f%<>0):CLOSE#f%',
       'ON ERROR PRINT "refused: ";REPORT$:END',
-      'f%=OPENOUT("Unix:/usr/systems/riscos/system/System/Modules/new"):PRINT "wrote ";f%',
+      'f%=OPENOUT("Unix:/usr/lib/personalities/new"):PRINT "wrote ";f%',
       "",
     ].join("\n"));
     const out = await s.run("/usr/bin/riscos -quit reach", 60_000);

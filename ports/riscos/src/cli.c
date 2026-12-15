@@ -2,6 +2,7 @@
  * Utility, Module, Obey, BASIC through Alias$@RunType_xxx); Obey files; the supervisor's * prompt.
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #include "kernel.h"
+#include "shadow.h"
 #include "addon.h"
 #include <ctype.h>
 #include <dirent.h>
@@ -214,7 +215,7 @@ static int own26_file(const char *host, uint32_t type) {
   if (type == 0xFFA) return module_file_is26(host);
   if (type != 0xFF8 || getenv("RISCOS_32BIT")) return 0;
   if (getenv("RISCOS_26BIT")) return 1;
-  int fd = open(host, O_RDONLY); if (fd < 0) return 0;
+  int fd = sh_open(host, O_RDONLY, 0); if (fd < 0) return 0;
   uint8_t h[0x34]; ssize_t n = read(fd, h, sizeof h); close(fd);
   if (n < (ssize_t)sizeof h) return 0;
   uint32_t swi = (uint32_t)h[16] | (uint32_t)h[17] << 8 | (uint32_t)h[18] << 16 | (uint32_t)h[19] << 24;
@@ -286,15 +287,20 @@ static err_t obey_run(int base) {
   while (obey_depth > base) {
     ObeyFrame *f = &obey_stack[obey_depth - 1];
     if (f->at >= f->len) { free(f->text); obey_depth--; continue; }
+    uint32_t start = f->at;
     char line[1024]; uint32_t n = 0;
     while (f->at < f->len && f->text[f->at] != '\n' && f->text[f->at] != '\r') { if (n < sizeof line - 1) line[n++] = (char)f->text[f->at]; f->at++; }
     line[n] = 0;
     while (f->at < f->len && (f->text[f->at] == '\n' || f->text[f->at] == '\r')) f->at++;
-    vars_set("Obey$Dir", f->dir, 4);
+    /* Obey$Dir: set when the file starts, and again when it goes on after another it ran, not before every line (a
+     * file may set it itself for its next lines: Set Obey$Dir <dir>, then Obey <Obey$Dir>.!Setup). */
+    static ObeyFrame *dir_of; static uint32_t dir_at;
+    if (dir_of != f || dir_at != start) vars_set("Obey$Dir", f->dir, 4);
     char cmd[2048];
     /* substitute_args appends the unused arguments; an Obey line takes only what it names. */
     if (!strchr(line, '%') || substitute_obey(f->args, line, cmd, sizeof cmd)) snprintf(cmd, sizeof cmd, "%s", line);
     if (f->verbose) printf_vdu("%s\n", cmd);
+    dir_of = f; dir_at = f->at;   /* (the next line of this file, if nothing else runs between, keeps Obey$Dir) */
     err_t e = cli_vectored(cmd);
     if (e) { obey_abandon(base); return e; }
   }
@@ -308,6 +314,8 @@ static err_t obey(const char *tail) {
   int verbose_obey = 0;
   if (!strcasecmp(name, "-v")) { verbose_obey = 1; rest = split(rest, name, sizeof name); }
   if (!strcasecmp(name, "-c")) rest = split(rest, name, sizeof name);
+  /* With no file, the Obey file it is in ends there (If "<App$Dir>">"" Then Obey: already booted). */
+  if (!*name) { if (obey_depth) obey_stack[obey_depth - 1].at = obey_stack[obey_depth - 1].len; return 0; }
   /* Named with variables (Obey <Obey$Dir>.!Boot): expanded, so that the new Obey$Dir is a directory's name */
   if (strchr(name, '<')) { char x[1024]; int l; err_t e = gstrans(name, x, sizeof x - 1, 0x80000000, &l); if (e) return e; x[l] = 0; snprintf(name, sizeof name, "%s", x); }
   if (obey_depth == (int)(sizeof obey_stack / sizeof obey_stack[0])) return mkerr(0x1E6, "Obey files nested too deeply");
