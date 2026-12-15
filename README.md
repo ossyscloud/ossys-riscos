@@ -125,7 +125,13 @@ a `!Boot` at the top of the directory is refused. Each application in it (a
 `!Name` directory with a `!Run,feb`, not looked inside) is read as above, under
 a time limit, its lines naming its path in the image and its sprites kept in
 `!Boot/Added`, which the image fetches as one bundle (`component.json`'s
-`bundles`); one that cannot be read is left without its sprites and types, with
+`bundles`). Its lines go in a `.filer-boot` in its directory, under
+`# <its name>`, which the Filer reads once when a viewer first shows that
+directory, so no `riscos --boot` is started in the browser for it; only the
+types it opens go in the `!Boot`, so the desktop's start loads none of its
+sprites. `component.json`'s `viewed` lets the directories holding them be
+pieces of the image of their own, so the start does not read their lists
+either; one that cannot be read is left without its sprites and types, with
 a line saying so, and the build goes on. Unset (or set empty in the
 environment), nothing is added.
 

@@ -116,8 +116,11 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
     done
   fi
   # The builder's own applications (OSSYS_RISCOS_APPS), copied beside the !Boot, and each application in them, at
-  # any depth (a !Name directory with a !Run,feb, not looked inside), read as those above: its sprites in
-  # !Boot/Added/<its path>, its lines with its real path. One that cannot be read in time is left without them.
+  # any depth (a !Name directory with a !Run,feb, not looked inside), read as those above, its sprites in
+  # !Boot/Added/<its path>. Its lines, with its real path, go in its directory's .filer-boot under "# <its name>",
+  # which the Filer reads when a viewer first shows the directory (in place of reading each application's !Boot in the
+  # browser); only the file types it opens go in the !Boot, so the desktop's start loads none of their sprites. One that
+  # cannot be read in time is left without them.
   if [ -n "$own_apps" ]; then
     if [ ! -d "$own_apps" ]; then
       echo "riscos: OSSYS_RISCOS_APPS ($own_apps) is not a directory: no applications of its added" >&2
@@ -133,11 +136,13 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
         into="$boot/Added/$(printf '%s' "$rel" | tr -c 'A-Za-z0-9!_+.,/-' '_')"
         mkdir -p "$into"
         if timeout 20 "$native" --boot "$app" "$work/Sprites/added.lines" --into "$into" >/dev/null 2>&1; then
-          { echo "# $rel"
-            APP="$image/riscos/$rel" FROM="$sys" TO="$image" awk '
-              function swap(s, a, b,   i, o) { o = ""; while ((i = index(s, a)) > 0) { o = o substr(s, 1, i - 1) b; s = substr(s, i + length(a)) } return o s }
-              { print swap(swap($0, "$APP", ENVIRON["APP"]), ENVIRON["FROM"], ENVIRON["TO"]) }' "$work/Sprites/added.lines"
-          } >> "$boot/!Boot"
+          APP="$image/riscos/$rel" FROM="$sys" TO="$image" awk '
+            function swap(s, a, b,   i, o) { o = ""; while ((i = index(s, a)) > 0) { o = o substr(s, 1, i - 1) b; s = substr(s, i + length(a)) } return o s }
+            { print swap(swap($0, "$APP", ENVIRON["APP"]), ENVIRON["FROM"], ENVIRON["TO"]) }' "$work/Sprites/added.lines" > "$work/Sprites/added.real"
+          { echo "# ${app##*/}"; cat "$work/Sprites/added.real"; } >> "${app%/*}/.filer-boot"
+          if grep -q '^filer type ' "$work/Sprites/added.real"; then
+            { echo "# $rel"; grep '^filer type ' "$work/Sprites/added.real"; } >> "$boot/!Boot"
+          fi
           read_apps=$((read_apps + 1))
         else
           echo "riscos: $rel: its !Boot could not be read in time: left without its sprites and file types" >&2

@@ -13,6 +13,9 @@
     "usr/systems/riscos/riscos/!Boot/Added"
   ],
   "iconsets": [],
+  "viewed": [
+    "usr/systems/riscos/riscos"
+  ],
   "image-groups": {
     "usr/systems/riscos": {
       "group": "riscos",
