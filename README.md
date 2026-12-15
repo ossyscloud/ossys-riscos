@@ -135,6 +135,22 @@ either; one that cannot be read is left without its sprites and types, with
 a line saying so, and the build goes on. Unset (or set empty in the
 environment), nothing is added.
 
+A `Resources` directory at the top of that tree holds resource applications,
+as RISC OS's `!Boot.Resources` does (`!System`, `!Fonts`, `!SharedLibs` and
+the like), and `Resources/PreDesk` files a boot's PreDesk stage would load.
+They are booted at the personality's start, without being run there: when the
+image is built, each resource's `!Boot` is run once by the build machine's
+`riscos` (`!System` first), on a copy that is thrown away, then `PreDesk`'s
+files (a module loaded, anything else run), each step with the variables the
+one before left (`riscos -vars <file>`, and `-loaded <file>` for the modules
+loaded from outside the system's). What changed goes in `!Boot/Variables`,
+with the image's paths, the modules in `!Boot/Modules`, and
+`BootResources$Path` names the directory; the personality reads both at every
+start, a module so listed being loaded when first used, as the system's own
+are. `System$Path` keeps the system's modules first, so a module both have is
+the system's; the personality's own scrap and choices directories are never
+taken from the resources, so nothing writes into the image.
+
 ## Tests
 
 Its own tests are in `tests/`: Vitest files (`*.test.ts`, the whole stack in

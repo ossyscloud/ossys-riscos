@@ -176,26 +176,31 @@ static void resident_modules(void) {
 
 /* The index the fetch tool writes: one module a line, tab-separated: title, file, SWI base, prefix,
  * SWI names (comma-separated), commands (comma-separated). Without one, every ",ffa" file is read. */
+/* One index's lines: a file's name relative to dir, or whole; with skip_known, a title already known is passed over. */
+static void read_index(FILE *f, const char *dir, int skip_known) {
+  char line[16384];
+  while (fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\n")] = 0;
+    char *fields[7] = { 0 }; int nf = 0;
+    for (char *p = line; nf < 7;) { fields[nf++] = p; char *t = strchr(p, '\t'); if (!t) break; *t = 0; p = t + 1; }
+    if (nf < 2 || line[0] == '#' || (skip_known && by_title(fields[0]))) continue;
+    Mod *m = add_mod(fields[0]);
+    if (fields[1][0] == '/') snprintf(m->file, sizeof m->file, "%s", fields[1]); else snprintf(m->file, sizeof m->file, "%s/%s", dir, fields[1]);
+    if (nf > 2) m->swibase = (uint32_t)strtoul(fields[2], 0, 16);
+    if (nf > 3) snprintf(m->prefix, sizeof m->prefix, "%s", fields[3]);
+    if (nf > 4 && *fields[4]) for (char *s = strtok(fields[4], ","); s; s = strtok(0, ",")) { m->swis = realloc(m->swis, sizeof(char *) * (size_t)(m->nswis + 1)); m->swis[m->nswis++] = strdup(s); }
+    if (nf > 6) m->romaddr = (uint32_t)strtoul(fields[6], 0, 16);
+    if (nf > 5 && *fields[5]) for (char *s = strtok(fields[5], ","); s; s = strtok(0, ",")) { m->cmds = realloc(m->cmds, sizeof(char *) * (size_t)(m->ncmds + 1)); m->cmds[m->ncmds++] = strdup(s); }
+  }
+}
+
 void modules_init(const char *dir) {
   snprintf(modules_dir, sizeof modules_dir, "%s", dir);
   resident_modules();
   char path[1200]; snprintf(path, sizeof path, "%s/Index", dir);
   FILE *f = fopen(path, "r");
   if (f) {
-    char line[16384];
-    while (fgets(line, sizeof line, f)) {
-      line[strcspn(line, "\n")] = 0;
-      char *fields[7] = { 0 }; int nf = 0;
-      for (char *p = line; nf < 7;) { fields[nf++] = p; char *t = strchr(p, '\t'); if (!t) break; *t = 0; p = t + 1; }
-      if (nf < 2 || line[0] == '#') continue;
-      Mod *m = add_mod(fields[0]);
-      snprintf(m->file, sizeof m->file, "%s/%s", dir, fields[1]);
-      if (nf > 2) m->swibase = (uint32_t)strtoul(fields[2], 0, 16);
-      if (nf > 3) snprintf(m->prefix, sizeof m->prefix, "%s", fields[3]);
-      if (nf > 4 && *fields[4]) for (char *s = strtok(fields[4], ","); s; s = strtok(0, ",")) { m->swis = realloc(m->swis, sizeof(char *) * (size_t)(m->nswis + 1)); m->swis[m->nswis++] = strdup(s); }
-      if (nf > 6) m->romaddr = (uint32_t)strtoul(fields[6], 0, 16);
-      if (nf > 5 && *fields[5]) for (char *s = strtok(fields[5], ","); s; s = strtok(0, ",")) { m->cmds = realloc(m->cmds, sizeof(char *) * (size_t)(m->ncmds + 1)); m->cmds[m->ncmds++] = strdup(s); }
-    }
+    read_index(f, dir, 0);
     fclose(f);
     return;
   }
@@ -210,6 +215,32 @@ void modules_init(const char *dir) {
     free(data);
   }
   closedir(d);
+}
+
+/* Modules known beyond the system's own (resources' modules the build found loaded, !Boot/Modules): an index of whole
+ * paths, each loaded when first used as the system's are; a title the system's modules have is theirs. */
+void modules_index(const char *path) {
+  FILE *f = fopen(path, "r");
+  if (!f) return;
+  read_index(f, "", 1);
+  fclose(f);
+}
+
+/* The modules loaded now from outside the system's directory, appended to an index of whole paths (riscos -vars). */
+int modules_save_loaded(const char *path) {
+  FILE *f = fopen(path, "a");
+  if (!f) return -1;
+  size_t dl = strlen(modules_dir);
+  for (int i = 0; i < nmods; i++) {
+    Mod *m = &mods[i];
+    if (!m->base || m->file[0] != '/' || (dl && !strncmp(m->file, modules_dir, dl) && m->file[dl] == '/')) continue;
+    fprintf(f, "%s\t%s\t%X\t%s\t", m->title, m->file, m->swibase, m->prefix);
+    for (int k = 0; k < m->nswis; k++) fprintf(f, "%s%s", k ? "," : "", m->swis[k]);
+    fputc('\t', f);
+    for (int k = 0; k < m->ncmds; k++) fprintf(f, "%s%s", k ? "," : "", m->cmds[k]);
+    fputc('\n', f);
+  }
+  return fclose(f);
 }
 
 /* Initialises a module that is in memory. */
@@ -362,6 +393,7 @@ err_t module_load_file(const char *host, const char *tail, uint32_t *base) {
   Mod *m = by_title(probe.title);
   if (m && m->base) { free(d); module_was_loaded = 1; return mkerr(0x101, "Module %s is already loaded", probe.title); }   /* (RISC OS replaces it) */
   if (!m) { m = add_mod(probe.title); m->swibase = probe.swibase; snprintf(m->prefix, sizeof m->prefix, "%s", probe.prefix); m->swis = probe.swis; m->nswis = probe.nswis; m->cmds = probe.cmds; m->ncmds = probe.ncmds; }
+  if (!m->file[0]) snprintf(m->file, sizeof m->file, "%s", host);
   /* One that does not say it is 32-bit (which RISC OS 5 refuses) runs in the 26-bit modes. */
   m->is26 = !m->romaddr && !says_32bit(d, len);
   err_t e = insert(m, d, len, tail);

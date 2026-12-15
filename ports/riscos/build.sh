@@ -150,6 +150,50 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
         fi
       done < <(find "$own_apps" -mindepth 1 -type d -name '!*' -prune -print0 | LC_ALL=C sort -z)
       [ ! -d "$boot/Added" ] || find "$boot/Added" -depth -type d -empty -delete
+      # Its Resources directory, if it has one, holds resource applications (!System, !Fonts, ...), as RISC OS's
+      # !Boot.Resources does: their !Boot files are run here, once, each in turn (!System first) by the build machine's
+      # riscos, on a copy (whatever they write is thrown away), then the files of Resources/PreDesk (modules loaded,
+      # anything else run), as RISC OS's boot sequence would. The variables that leaves set or changed go in
+      # !Boot/Variables, with the copy's path made the image's, and the modules it loaded from outside the system's in
+      # !Boot/Modules; the personality takes both at every start (main.c), so nothing of it is run in the browser.
+      # The personality's own choices and scrap directories, which are writable, are never taken from them.
+      if [ -d "$own_apps/Resources" ]; then
+        run=$(mktemp -d /tmp/riscos-resources-XXXXXX)
+        cp -R "$own_apps/Resources" "$run/"
+        res=(RISCOS_CHOICES="$run/choices" RISCOS_SCRAP="$run/scrap" RISCOS_MODULES="$sys/system/System/Modules" RISCOS_ROOT="$run/home")
+        mkdir -p "$run/home"
+        env "${res[@]}" timeout 20 "$native" -vars "$run/base" Echo >/dev/null 2>&1 || true
+        cp "$run/base" "$run/vars"
+        : > "$run/loaded"
+        booted=0
+        while IFS= read -r -d '' r; do
+          [ -f "$r/!Boot,feb" ] || continue
+          env "${res[@]}" timeout 20 "$native" -vars "$run/vars" -loaded "$run/loaded" -run "$r/!Boot,feb" >/dev/null 2>&1 \
+            || echo "riscos: Resources/${r##*/}: its !Boot ended with an error or did not end in time: what it had set by then is kept" >&2
+          booted=$((booted + 1))
+        done < <({ [ ! -d "$run/Resources/!System" ] || printf '%s\0' "$run/Resources/!System"; find "$run/Resources" -mindepth 1 -maxdepth 1 -type d -name '!*' ! -name '!System' -print0 | LC_ALL=C sort -z; })
+        if [ -d "$run/Resources/PreDesk" ]; then
+          for f in "$run/Resources/PreDesk"/*; do
+            [ -f "$f" ] || continue
+            leaf="${f##*/}"
+            case "$leaf" in *,ffa) echo "RMLoad Unix:$run/Resources/PreDesk.${leaf%,ffa}" ;; *) echo "Run Unix:$run/Resources/PreDesk.${leaf%,???}" ;; esac
+          done > "$run/predesk,feb"
+          env "${res[@]}" timeout 20 "$native" -vars "$run/vars" -loaded "$run/loaded" -run "$run/predesk,feb" >/dev/null 2>&1 \
+            || echo "riscos: Resources/PreDesk: not all of it could be loaded or run" >&2
+        fi
+        swap='function swap(s, a, b,   i, o) { o = ""; while ((i = index(s, a)) > 0) { o = o substr(s, 1, i - 1) b; s = substr(s, i + length(a)) } return o s }
+          { print swap(swap($0, ENVIRON["FROM"], ENVIRON["TO"]), ENVIRON["SYSFROM"], ENVIRON["SYSTO"]) }'
+        LC_ALL=C sort "$run/base" > "$run/base.sorted"
+        LC_ALL=C sort "$run/vars" | LC_ALL=C comm -13 "$run/base.sorted" - \
+          | grep -Eiv '^[0-9]+ (Obey\$Dir|Wimp\$Scrap|Wimp\$ScrapDir|Choices\$Write|Choices\$Path|Sys\$ReturnCode|Sys\$RCLimit) ' \
+          | FROM="$run/Resources" TO="$image/riscos/Resources" SYSFROM="$sys/system" SYSTO="$image/system" awk "$swap" > "$boot/Variables"
+        # (And where they are, as RISC OS's boot sets it for !Boot.Resources: some applications look there by name.)
+        printf '0 BootResources$Dir Unix:%s\n0 BootResources$Path Unix:%s.\n' "$image/riscos/Resources" "$image/riscos/Resources" >> "$boot/Variables"
+        awk -F '\t' '!seen[$1]++' "$run/loaded" | FROM="$run/Resources" TO="$image/riscos/Resources" SYSFROM="$sys/system" SYSTO="$image/system" awk "$swap" > "$boot/Modules"
+        [ -s "$boot/Modules" ] || rm -f "$boot/Modules"
+        rm -rf "$run"
+        echo "port: riscos: $booted resource applications booted: $(wc -l < "$boot/Variables") variables, $( [ -f "$boot/Modules" ] && wc -l < "$boot/Modules" || echo 0) modules for every start"
+      fi
       # (The last line for a type wins: the ROM's !Draw and !Paint keep theirs over any application's here.)
       { echo "# The ROM's !Draw and !Paint keep Draw files and sprite files."
         echo "filer type aff /usr/bin/riscos -open Resources:Apps.!Draw"

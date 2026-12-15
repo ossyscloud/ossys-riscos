@@ -473,3 +473,39 @@ void vars_load(const char *path) {
   }
   fclose(f);
 }
+
+/* Variables as text, a line each, "<type> <name> <value>" (code variables, and values holding a line's end, left
+ * out): what the build's run of the resources' boot files left (riscos -vars), and those set from it at a start. */
+int vars_save_text(const char *path) {
+  FILE *f = fopen(path, "w");
+  if (!f) return -1;
+  char val[1024];
+  for (Var *v = vars; v; v = v->next) {
+    if (v->type == VT_CODE) continue;
+    /* (A macro naming Obey$Dir, as *FontInstall <Obey$Dir>. leaves Font$Path, is kept as its value now: Obey$Dir is
+     * the Obey file's that set it, and is another's by the time the variables are read again.) */
+    int now = 0;
+    if (v->type == VT_MACRO) for (const char *p = v->value; *p && !now; p++) now = !strncasecmp(p, "<Obey$Dir>", 10);
+    value_of(v, val, sizeof val, now);
+    if (strchr(val, '\n') || strchr(val, '\r') || strchr(v->name, ' ')) continue;
+    fprintf(f, "%d %s %s\n", now ? VT_STRING : v->type, v->name, val);
+  }
+  return fclose(f);
+}
+
+void vars_load_text(const char *path) {
+  FILE *f = fopen(path, "r");
+  if (!f) return;
+  char line[1400];
+  while (fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\n")] = 0;
+    char *name = strchr(line, ' '); if (!name) continue;
+    *name++ = 0;
+    char *val = strchr(name, ' '); if (!val) continue;
+    *val++ = 0;
+    int type = atoi(line);
+    if (type == VT_NUMBER) vars_set(name, val, VT_NUMBER);
+    else set_raw(name, type == VT_MACRO ? VT_MACRO : VT_STRING, val, (int)strlen(val));
+  }
+  fclose(f);
+}

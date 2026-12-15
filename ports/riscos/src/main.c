@@ -10,6 +10,8 @@
  *   riscos --boot, --sprites    what the Filer reads of an application, without the machine (icons.c)
  * Options before the command: -26 or -32 (force the mode of a program that does not say), -v (trace),
  * -modules <dir>, -root <dir> (what $ is: /home by default). Without modules the add-on is fetched (addon.c).
+ * For the build: -vars <file> (variables read from the file, if it is there, before the command, and written back to
+ * it after) and -loaded <file> (the modules then loaded from outside the system's, appended to it as an index).
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #include "kernel.h"
 #include "screen.h"
@@ -64,7 +66,7 @@ int main(int argc, char **argv) {
   const char *off = turned_off();
   if (off) { fprintf(stderr, "riscos: %s\n", off); return 126; }
 #endif
-  const char *mods = getenv("RISCOS_MODULES"), *root = getenv("RISCOS_ROOT"), *open_app = 0, *run_file = 0;
+  const char *mods = getenv("RISCOS_MODULES"), *root = getenv("RISCOS_ROOT"), *open_app = 0, *run_file = 0, *vars_file = 0, *loaded_file = 0;
   if (mods && !*mods) mods = 0;
   if (getenv("RISCOS_TRACE")) verbose = atoi(getenv("RISCOS_TRACE")) ? atoi(getenv("RISCOS_TRACE")) : 1;
   int i = 1;
@@ -74,6 +76,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "-32")) setenv("RISCOS_32BIT", "1", 1);
     else if (!strcmp(argv[i], "-modules") && i + 1 < argc) mods = argv[++i];
     else if (!strcmp(argv[i], "-root") && i + 1 < argc) root = argv[++i];
+    else if (!strcmp(argv[i], "-vars") && i + 1 < argc) vars_file = argv[++i];
+    else if (!strcmp(argv[i], "-loaded") && i + 1 < argc) loaded_file = argv[++i];
     else if (!strcmp(argv[i], "-open") && i + 1 < argc) open_app = argv[++i];
     else if (!strcmp(argv[i], "-run") && i + 1 < argc) { run_file = argv[++i]; i++; break; }   /* what follows is the file's */
     else if (!strcmp(argv[i], "-quit")) continue;   /* BASIC's own option: keep it for the command */
@@ -165,10 +169,23 @@ int main(int argc, char **argv) {
     modules_no_lazy = 0;
     cli_predesk();
   } else if (verbose) fprintf(stderr, "[riscos] no RISC OS modules found: set RISCOS_MODULES\n");
+  /* What the resource applications' boot files set (System$Path, Font$Path, aliases, file types...), worked out when the
+   * image was built (riscos -vars), and the modules they loaded, known to be loaded when first used: as RISC OS's boot
+   * sequence had left them, without running those files at every start. Its System$Path follows the system's. */
+  if (mods) {
+    char sys[1100]; snprintf(sys, sizeof sys, "%s", vars_get("System$Path", 0) ? vars_get("System$Path", 0) : "");
+    vars_load_text(RISCOS_SYSTEM_DIR "/riscos/!Boot/Variables");
+    const char *now = vars_get("System$Path", 0);
+    if (*sys && now && strncmp(now, sys, strlen(sys))) { char both[2200]; snprintf(both, sizeof both, "%s,%s", sys, now); vars_set("System$Path", both, 4); }
+    modules_index(RISCOS_SYSTEM_DIR "/riscos/!Boot/Modules");
+  }
+  if (vars_file) vars_load_text(vars_file);
   const char *given = getenv("RISCOS_VARS");          /* a starting task's variables (Wimp_StartTask) */
   if (given && *given) { extern int started_by_wimp; started_by_wimp = 1; vars_load(given); unsetenv("RISCOS_VARS"); }
   struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
   int status = kernel_main(*command ? command : 0);
+  if (vars_file && vars_save_text(vars_file)) perror(vars_file);
+  if (loaded_file && modules_save_loaded(loaded_file)) perror(loaded_file);
   sound_finish();
   if (open_app) unlink(obey);
   screen_end();

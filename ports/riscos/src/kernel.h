@@ -176,6 +176,8 @@ extern char fs_csd[1024];           /* the currently selected directory, a host 
 
 /* Modules (modules.c). */
 void modules_init(const char *dir);
+void modules_index(const char *path);       /* more modules, by an index of whole paths */
+int modules_save_loaded(const char *path);  /* the modules loaded from outside the system's, appended as such an index */
 err_t module_load_file(const char *host, const char *tail, uint32_t *base);
 int module_find_command(const char *name, err_t *e, const char *tail);   /* runs a module's *command; 0 if none */
 err_t module_swi(uint32_t number, int *found);
@@ -221,6 +223,8 @@ void vars_show(const char *pat, void (*out)(const char *));
 void vars_unset(const char *name);
 int vars_save(const char *path);      /* the variables for a task this one starts, and that task reading them (and removing the file) */
 void vars_load(const char *path);
+int vars_save_text(const char *path); /* variables as text lines (riscos -vars, the resources' prepared variables) */
+void vars_load_text(const char *path);
 err_t substitute_args(const char *args, const char *tmpl, char *out, int size);
 err_t substitute_obey(const char *args, const char *tmpl, char *out, int size);   /* the same, and %% as % */
 void printf_vdu(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
