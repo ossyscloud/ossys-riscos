@@ -1,4 +1,6 @@
 #!/bin/sh
-# !Boot for RISCOS: its sprite, its own. The application is the group riscos's, as /usr/systems/riscos is (a
-# directory of the image for the group, which nobody else sees), so its picture comes with it, in every icon set.
+# !Boot for RISCOS: its sprite, its own, and its name on the icon bar, "RISC OS". The application is the group
+# riscos's, as /usr/systems/riscos is (a directory of the image for the group, which nobody else sees), so its
+# picture comes with it, in every icon set.
 filer sprites "$APP/!Sprites"
+filer barname "RISC OS"
