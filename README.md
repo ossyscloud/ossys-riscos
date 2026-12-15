@@ -116,6 +116,19 @@ types RISC OS 5's own !Draw and !Paint open. To add an application, put its
 `!Boot,feb` with `riscos --boot <app> <file> --into <dir>` and appends the
 lines for its sprites and the types it opens.
 
+A directory of RISC OS applications of the builder's own can be added the same
+way: `OSSYS_RISCOS_APPS=<dir>` (in the environment or the base's `.env`; it
+takes effect with `OSSYS_RISCOS_MODULES=1`), a directory laid out as
+`/usr/systems/riscos/riscos` should be (directories of applications, at any
+depth). The recipe copies it there beside the `!Boot`, which it never replaces:
+a `!Boot` at the top of the directory is refused. Each application in it (a
+`!Name` directory with a `!Run,feb`, not looked inside) is read as above, under
+a time limit, its lines naming its path in the image and its sprites kept in
+`!Boot/Added`, which the image fetches as one bundle (`component.json`'s
+`bundles`); one that cannot be read is left without its sprites and types, with
+a line saying so, and the build goes on. Unset (or set empty in the
+environment), nothing is added.
+
 ## Tests
 
 Its own tests are in `tests/`: Vitest files (`*.test.ts`, the whole stack in

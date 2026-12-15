@@ -24,6 +24,11 @@
 #                            `start`: RISC OS 5's file-type sprites as PNG files, built here with riscos --sprites, and
 #                            the run actions of the types the ROM's applications and the applications beside it open),
 #                            and those applications (ports/riscos/riscos/!Name, none yet), each one's !Boot read here.
+#   OSSYS_RISCOS_APPS=<dir>  (in the environment or the base's .env; only with OSSYS_RISCOS_MODULES=1) a directory of RISC
+#                            OS applications of the builder's own, laid out as /usr/systems/riscos/riscos should be
+#                            (directories of applications, at any depth): copied there beside the !Boot (a !Boot at its
+#                            top is refused), and each application in it read as those above, its lines naming its path
+#                            in the image. Unset, or set empty in the environment, nothing is added.
 #                            Staged in .cache/ports/systems/riscos, never in out/, which goes into the image whole;
 #                            without it, anything staged by an earlier run is taken out again.
 source "${OSSYS_ROOT:?the base checkout: pnpm ports sets it}/toolchains/ports/lib.sh"
@@ -34,6 +39,12 @@ mkdir -p "$work/bin"
 if [ -z "${OSSYS_RISCOS_ADDON_URL:-}" ] && [ -f "$repo/.env" ]; then
   OSSYS_RISCOS_ADDON_URL=$(sed -n 's/^OSSYS_RISCOS_ADDON_URL=//p' "$repo/.env" | tail -n 1)
 fi
+# A directory laid out as /usr/systems/riscos/riscos should be, of the builder's own applications (see the header).
+if [ -z "${OSSYS_RISCOS_APPS+set}" ] && [ -f "$repo/.env" ]; then
+  OSSYS_RISCOS_APPS=$(sed -n 's/^OSSYS_RISCOS_APPS=//p' "$repo/.env" | tail -n 1)
+fi
+own_apps="${OSSYS_RISCOS_APPS:-}"
+[ "$own_apps" = / ] || own_apps="${own_apps%/}"
 addon_sha=$(sed -n 's/.*"sha256": *"\([0-9a-f]\{64\}\)".*/\1/p' "$here/addon.lock" 2>/dev/null || true)
 addon_defs=(-DRISCOS_ADDON_URL="\"${OSSYS_RISCOS_ADDON_URL:-}\"" -DRISCOS_ADDON_SHA256="\"$addon_sha\"")
 srcs=("$here"/src/*.c)
@@ -103,6 +114,44 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
       "$native" --boot "$sys/riscos/$name" "$work/Sprites/$name.lines" --into "$boot/Apps/$name"
       { echo "# $name"; sed -e "s|\$APP|$image/riscos/$name|g" -e "s|$sys|$image|g" "$work/Sprites/$name.lines"; } >> "$boot/!Boot"
     done
+  fi
+  # The builder's own applications (OSSYS_RISCOS_APPS), copied beside the !Boot, and each application in them, at
+  # any depth (a !Name directory with a !Run,feb, not looked inside), read as those above: its sprites in
+  # !Boot/Added/<its path>, its lines with its real path. One that cannot be read in time is left without them.
+  if [ -n "$own_apps" ]; then
+    if [ ! -d "$own_apps" ]; then
+      echo "riscos: OSSYS_RISCOS_APPS ($own_apps) is not a directory: no applications of its added" >&2
+    elif [ -n "$(find "$own_apps" -mindepth 1 -maxdepth 1 \( -iname '!boot' -o -iname '!boot,*' \) -print -quit)" ]; then
+      echo "riscos: OSSYS_RISCOS_APPS ($own_apps) has a !Boot at its top: /usr/systems/riscos/riscos/!Boot is the recipe's own, so the directory is refused" >&2
+      exit 1
+    else
+      cp -R --preserve=timestamps "$own_apps/." "$sys/riscos/"
+      read_apps=0 unread=0 started=$SECONDS
+      while IFS= read -r -d '' app; do
+        [ -n "$(find "$app" -mindepth 1 -maxdepth 1 -iname '!run,feb' -print -quit)" ] || continue
+        rel="${app#"$own_apps/"}" app="$sys/riscos/${app#"$own_apps/"}"
+        into="$boot/Added/$(printf '%s' "$rel" | tr -c 'A-Za-z0-9!_+.,/-' '_')"
+        mkdir -p "$into"
+        if timeout 20 "$native" --boot "$app" "$work/Sprites/added.lines" --into "$into" >/dev/null 2>&1; then
+          { echo "# $rel"
+            APP="$image/riscos/$rel" FROM="$sys" TO="$image" awk '
+              function swap(s, a, b,   i, o) { o = ""; while ((i = index(s, a)) > 0) { o = o substr(s, 1, i - 1) b; s = substr(s, i + length(a)) } return o s }
+              { print swap(swap($0, "$APP", ENVIRON["APP"]), ENVIRON["FROM"], ENVIRON["TO"]) }' "$work/Sprites/added.lines"
+          } >> "$boot/!Boot"
+          read_apps=$((read_apps + 1))
+        else
+          echo "riscos: $rel: its !Boot could not be read in time: left without its sprites and file types" >&2
+          rm -rf "$into"; unread=$((unread + 1))
+        fi
+      done < <(find "$own_apps" -mindepth 1 -type d -name '!*' -prune -print0 | LC_ALL=C sort -z)
+      [ ! -d "$boot/Added" ] || find "$boot/Added" -depth -type d -empty -delete
+      # (The last line for a type wins: the ROM's !Draw and !Paint keep theirs over any application's here.)
+      { echo "# The ROM's !Draw and !Paint keep Draw files and sprite files."
+        echo "filer type aff /usr/bin/riscos -open Resources:Apps.!Draw"
+        echo "filer type ff9 /usr/bin/riscos -open Resources:Apps.!Paint"
+      } >> "$boot/!Boot"
+      echo "port: riscos: $read_apps applications from OSSYS_RISCOS_APPS read ($unread left without, $((SECONDS - started)) s)"
+    fi
   fi
   {
     echo "The pictures in Sprites/ are RISC OS 5's: the file-type sprites of the Wimp's Sprites file at 34 by 34 pixels (RISC OS"

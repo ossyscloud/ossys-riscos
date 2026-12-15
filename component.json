@@ -9,7 +9,9 @@
     "riscos"
   ],
   "apps": [],
-  "bundles": [],
+  "bundles": [
+    "usr/systems/riscos/riscos/!Boot/Added"
+  ],
   "iconsets": [],
   "image-groups": {
     "usr/systems/riscos": {
