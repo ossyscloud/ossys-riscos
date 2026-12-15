@@ -1091,7 +1091,7 @@ static err_t os_file(void) {
       put_cat(&c, 0); cpu.r[0] = c.kind;
       return 0;
     }
-    case 19: return mkerr(0xD6, "File '%s' not found", name);
+    case 19: { char *sp = strchr(name, ' '); if (sp) *sp = 0; return mkerr(0xD6, "File '%s' not found", name); }   /* (the name ends at a space, as resolve's does) */
     case 24: cpu.r[2] = 1024; return 0;
     default: return mkerr(0x1E6, "OS_File %u not supported", r);
   }

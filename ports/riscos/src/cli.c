@@ -113,7 +113,7 @@ err_t cli_run_file(const char *name, const char *tail) {
     case 0xFFC: {                                  /* Utility: a transient in the RMA, called with the tail */
       uint32_t size; e = fs_load(name, 0xFFFFFFFFu, &size, 0); if (e) return e;
       uint32_t b = heap_alloc(RMA_BASE, size + 1024); if (!b) return mkerr(0x184, "Not enough memory for the utility");
-      e = fs_load(host, b, 0, 0); if (e) { heap_free(RMA_BASE, b); return e; }
+      e = fs_load(name, b, 0, 0); if (e) { heap_free(RMA_BASE, b); return e; }   /* (by its RISC OS name, as its size was) */
       uint32_t t = heap_alloc(SYSHEAP_BASE, (uint32_t)strlen(tail) + 2); mem_write(t, tail, (uint32_t)strlen(tail)); mem_wr8(t + (uint32_t)strlen(tail), 13);
       uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs);
       cpu.r[0] = t; cpu.r[1] = t; cpu.r[12] = b + size;

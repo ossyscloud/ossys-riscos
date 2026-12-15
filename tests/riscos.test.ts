@@ -456,6 +456,25 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("icon &800000 13\npages 9 0 -1 3\nprotected 1\nmoved 1\narea &2000\n$.old\n");
   }, 60_000);
 
+  // A Utility file (&FFC) run by a name that is no host path, as an application's !Run runs one of its own outside $:
+  // loaded by the name it was found by. (STMFD sp!,{lr}; MOV r0,#'U'; SWI OS_WriteC; LDMFD sp!,{pc}.)
+  it("runs a Utility file named outside $, and evaluates a variable named like an operator, RIGHT and LEFT", () => {
+    const outside = mkdtempSync(join(tmpdir(), "riscos-util-"));
+    const code = Buffer.alloc(16);
+    [0xe92d4000, 0xe3a00055, 0xef000000, 0xe8bd8000].forEach((w, i) => code.writeUInt32LE(w, i * 4));
+    writeFileSync(join(outside, "u,ffc"), code);
+    const r = runNative(dir, ["Run", `Unix:${outside}.u`]);
+    expect(r.stderr).toBe("");
+    expect(r.stdout).toBe("U");
+    // And a variable whose name starts with an operator's word (STR, LEN, NOT, VAL) read in an expression as itself,
+    // and RIGHT and LEFT.
+    writeFileSync(join(dir, "ev,feb"), 'SetEval StrX$Vsn 104\nIf StrX$Vsn < 103 Then Echo old Else Echo new\nIf LEN "abc" = 3 AND NOT 0 Then Echo ops\n' +
+      'Set X$P a.b.Zap.\nIf (X$P RIGHT 5)=".Zap." AND ("abc" LEFT 2)="ab" Then Echo ends\n');
+    const e = runNative(dir, ["Obey", "$.ev"]);
+    expect(e.stderr).toBe("");
+    expect(e.stdout).toBe("new\nops\nends\n");
+  });
+
   // What old games and applications of the 1990s ask: the numbered dynamic areas and a change that cannot all be made,
   // a second screen bank, new areas and heap blocks in RISC OS's units, the country, no I/O controller, FileV, a file
   // name ended by a space, a wildcarded *Info, Obey named through Obey$Dir, Boot$OSVersion, SoundChannels there for a

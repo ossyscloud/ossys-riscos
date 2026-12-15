@@ -207,10 +207,12 @@ static int atom(Ex *x, Val *v) {
   }
   if (*p == '-') { x->p++; if (!atom(x, v) || v->is_str) { strcpy(x->err, "Type mismatch"); return 0; } v->n = -v->n; return 1; }
   if (*p == '+') { x->p++; return atom(x, v); }
-  if (!strncasecmp(p, "NOT", 3)) { x->p += 3; if (!atom(x, v) || v->is_str) { strcpy(x->err, "Type mismatch"); return 0; } v->n = ~v->n; return 1; }
-  if (!strncasecmp(p, "LEN", 3)) { x->p += 3; if (!atom(x, v) || !v->is_str) { strcpy(x->err, "Type mismatch"); return 0; } v->n = (int32_t)strlen(v->s); v->is_str = 0; return 1; }
-  if (!strncasecmp(p, "STR", 3)) { x->p += 3; if (!atom(x, v) || v->is_str) { strcpy(x->err, "Type mismatch"); return 0; } snprintf(v->s, sizeof v->s, "%d", v->n); v->is_str = 1; return 1; }
-  if (!strncasecmp(p, "VAL", 3)) { x->p += 3; if (!atom(x, v) || !v->is_str) { strcpy(x->err, "Type mismatch"); return 0; } v->n = (int32_t)strtol(v->s, 0, 10); v->is_str = 0; return 1; }
+  /* NOT, LEN, STR and VAL are operators only as words of their own: a variable's name may start with one (StrED$Vsn). */
+  size_t word = strcspn(p, " +-*/=<>()\"");
+  if (word == 3 && !strncasecmp(p, "NOT", 3)) { x->p += 3; if (!atom(x, v) || v->is_str) { strcpy(x->err, "Type mismatch"); return 0; } v->n = ~v->n; return 1; }
+  if (word == 3 && !strncasecmp(p, "LEN", 3)) { x->p += 3; if (!atom(x, v) || !v->is_str) { strcpy(x->err, "Type mismatch"); return 0; } v->n = (int32_t)strlen(v->s); v->is_str = 0; return 1; }
+  if (word == 3 && !strncasecmp(p, "STR", 3)) { x->p += 3; if (!atom(x, v) || v->is_str) { strcpy(x->err, "Type mismatch"); return 0; } snprintf(v->s, sizeof v->s, "%d", v->n); v->is_str = 1; return 1; }
+  if (word == 3 && !strncasecmp(p, "VAL", 3)) { x->p += 3; if (!atom(x, v) || !v->is_str) { strcpy(x->err, "Type mismatch"); return 0; } v->n = (int32_t)strtol(v->s, 0, 10); v->is_str = 0; return 1; }
   if (*p == '&' || isdigit((unsigned char)*p)) {
     char *end;
     if (*p == '&') v->n = (int32_t)strtoul(p + 1, &end, 16);
@@ -233,7 +235,7 @@ static int atom(Ex *x, Val *v) {
 
 static const struct { const char *op; int prec; } ops[] = {
   { "OR", 1 }, { "EOR", 1 }, { "AND", 2 }, { "<>", 3 }, { "<=", 3 }, { ">=", 3 }, { ">>>", 4 }, { "<<", 4 }, { ">>", 4 },
-  { "=", 3 }, { "<", 3 }, { ">", 3 }, { "+", 5 }, { "-", 5 }, { "*", 6 }, { "/", 6 }, { "MOD", 6 }, { 0, 0 },
+  { "=", 3 }, { "<", 3 }, { ">", 3 }, { "+", 5 }, { "-", 5 }, { "*", 6 }, { "/", 6 }, { "MOD", 6 }, { "RIGHT", 6 }, { "LEFT", 6 }, { 0, 0 },
 };
 
 static int expr(Ex *x, Val *v, int prec) {
@@ -247,6 +249,12 @@ static int expr(Ex *x, Val *v, int prec) {
     Val r; memset(&r, 0, sizeof r);
     if (!expr(x, &r, ops[k].prec)) return 0;
     const char *op = ops[k].op;
+    if (op[0] == 'R' || op[0] == 'L') {                     /* string RIGHT n, string LEFT n: its last or first n characters */
+      if (!v->is_str || r.is_str) { strcpy(x->err, "Type mismatch"); return 0; }
+      size_t l = strlen(v->s), n = r.n < 0 ? 0 : (size_t)r.n < l ? (size_t)r.n : l;
+      if (op[0] == 'R') memmove(v->s, v->s + l - n, n + 1); else v->s[n] = 0;
+      continue;
+    }
     if (v->is_str || r.is_str) {
       if (!v->is_str || !r.is_str) { strcpy(x->err, "Type mismatch"); return 0; }
       int c = strcmp(v->s, r.s);
