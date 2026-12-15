@@ -29,6 +29,8 @@
 #                            (directories of applications, at any depth): copied there beside the !Boot (a !Boot at its
 #                            top is refused), and each application in it read as those above, its lines naming its path
 #                            in the image. Unset, or set empty in the environment, nothing is added.
+#                            With them, the application /apps/Utilities/!RISCOS (apps/ of the component), which opens
+#                            riscos/ in the Filer, the group's too, staged in .cache/ports/systems/riscos-apps.
 #                            Staged in .cache/ports/systems/riscos, never in out/, which goes into the image whole;
 #                            without it, anything staged by an earlier run is taken out again.
 source "${OSSYS_ROOT:?the base checkout: pnpm ports sets it}/toolchains/ports/lib.sh"
@@ -67,7 +69,7 @@ fi
 # RISC OS's system files for the image's /usr/systems/riscos, the group riscos's, or none: the add-on, made again
 # from .cache/riscos (the same bytes as the one addon.lock names, from the same inputs) and unpacked there. (Where an
 # earlier recipe put the modules, out/usr/lib/riscos, they are taken out too: nothing of them may be anywhere else.)
-rm -rf "$out/usr/lib/riscos" "$ports/systems/riscos" "$work/addon-image"
+rm -rf "$out/usr/lib/riscos" "$ports/systems/riscos" "$ports/systems/riscos-apps" "$work/addon-image"
 if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
   [ -f "$work/System/Modules/Index" ] || { echo "riscos: OSSYS_RISCOS_MODULES=1, but no modules in $work/System: run node $here/tools/fetch.ts" >&2; exit 1; }
   node "$here/tools/addon.ts" --no-lock --cache="$work" --out="$work/addon-image" >/dev/null
@@ -76,6 +78,10 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
   tar -xf "$work"/addon-image/riscos-addon-*.tar -C "$sys/system" --no-same-owner
   rm -rf "$work/addon-image"
   echo "port: riscos: RISC OS's system files -> $sys/system (the image's /usr/systems/riscos/system, the group riscos's)"
+  # The application that opens OSSys's half below (the component's apps/Utilities/!RISCOS): the group's as the tree it
+  # opens is (component.json's image-groups), so it is in the image only with that tree, and only its members see it.
+  mkdir -p "$ports/systems/riscos-apps/Utilities"
+  cp -R "$here/../../apps/Utilities/!RISCOS" "$ports/systems/riscos-apps/Utilities/"
 
   # OSSys's half, /usr/systems/riscos/riscos: converted here by the build machine's riscos (never at start-up).
   native="$work/native/riscos"

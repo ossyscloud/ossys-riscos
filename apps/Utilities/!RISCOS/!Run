@@ -1,0 +1,5 @@
+#!/bin/sh
+# !Run for RISCOS: the Filer, run for /usr/systems/riscos/riscos, OSSys's half of RISC OS's system files and the
+# applications beside them (it asks the running Filer to show it, and ends). Of the plain form, so it is started
+# with no shell.
+exec /apps/!Filer/!RunImage /usr/systems/riscos/riscos

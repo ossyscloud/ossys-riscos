@@ -9,7 +9,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
-import { bootStack, FsOpenFlags, matches, out, parseManifest, refusal, root, type Manifest, type Stack } from "@ossys/test-kit";
+import { bootStack, FsOpenFlags, imageAs, img, matches, out, parseManifest, refusal, root, type FsDescriptor, type Manifest, type Stack } from "@ossys/test-kit";
 
 const cache = new URL(".cache/riscos/", root);
 const program = new URL("bin/riscos", cache);
@@ -86,6 +86,38 @@ describe("its manifest", () => {
     expect(["prog,ffb", "!Run,FEB", "x,ff8"].map((n) => riscos.recognise!.some((r) => matches(r, n, text)))).toEqual([true, true, true]);
     expect(["prog,fff", "prog", "ffb"].map((n) => riscos.recognise!.some((r) => matches(r, n, text)))).toEqual([false, false, false]);
     expect(refusal(riscos)).toBe("RISC OS programs are turned off (Configure ▸ System ▸ Personalities)");
+  });
+});
+
+// The application /apps/Utilities/!RISCOS, the group riscos's as /usr/systems/riscos is (component.json's image-groups):
+// the image as built, read as a member and as anyone else reads it, and the gate's access map beside it. Skipped in an
+// image without it (built without OSSYS_RISCOS_MODULES=1).
+const builtList = existsSync(new URL("manifest.json", img)) ? JSON.parse(readFileSync(new URL("manifest.json", img), "utf8")) as { pieces?: Record<string, { hash: string; group?: string }> } : {};
+const appPiece = builtList.pieces?.["apps/Utilities/!RISCOS"];
+describe.skipIf(!appPiece)("the application !RISCOS", () => {
+  it("is in /apps/Utilities for the group's members alone, who read and run it, and the gate gives its files to them alone", async () => {
+    const list = async (r: FsDescriptor, path: string) => {
+      const d = await r.openAtAsync(path, FsOpenFlags.read | FsOpenFlags.directory, 0);
+      return d.ok ? ((await d.value.readDirAsync()) as { value: { name: string }[] }).value.map((e) => e.name).sort() : d.error;
+    };
+    const read = async (r: FsDescriptor, path: string) => {
+      const o = await r.openAtAsync(path, FsOpenFlags.read, 0);
+      return o.ok ? ((await o.value.readAsync(1 << 16)) as { value: Uint8Array }).value : o.error;
+    };
+    const member = await imageAs(img, "riscos.5000"), other = await imageAs(img, "");
+    const mine = await list(member, "apps/Utilities") as string[];
+    expect(mine).toContain("!RISCOS");
+    expect(await list(other, "apps/Utilities")).toEqual(mine.filter((n) => n !== "!RISCOS"));
+    expect(await list(member, "apps/Utilities/!RISCOS")).toEqual(["!Boot", "!Run", "!Sprites"]);
+    expect(new TextDecoder().decode(await read(member, "apps/Utilities/!RISCOS/!Run") as Uint8Array)).toMatch(/\nexec \/apps\/!Filer\/!RunImage \/usr\/systems\/riscos\/riscos\n$/);
+    expect(await member.statAtAsync("apps/Utilities/!RISCOS/!Run")).toMatchObject({ ok: true, value: { mode: 0o755 } });
+    for (const path of ["apps/Utilities/!RISCOS", "apps/Utilities/!RISCOS/!Run"]) expect(await other.statAtAsync(path)).toEqual({ ok: false, error: "noent" });
+    expect(await read(other, "apps/Utilities/!RISCOS/!Boot")).toBe("noent");
+    // The gate's map: its piece of the list and each of its files are the group's alone.
+    const blobs = (JSON.parse(readFileSync(new URL("../img-access.json", img), "utf8")) as { blobs: Record<string, string[]> }).blobs;
+    const files = ["!Boot", "!Run", "!Sprites/!riscos.svg"];
+    const hashes = [appPiece!.hash, ...await Promise.all(files.map(async (f) => sha256(await read(member, `apps/Utilities/!RISCOS/${f}`) as Uint8Array)))];
+    expect(hashes.map((h) => blobs[h])).toEqual(hashes.map(() => ["riscos"]));
   });
 });
 

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { typeCommand } from "@ossys/test-kit/e2e";
+import { boot, item, openTerminal, sh, typeCommand, viewer as viewerOf } from "@ossys/test-kit/e2e";
 
 // The RISC OS personality (ports/riscos): RISC OS 5's BBC BASIC at the console, typed to as in a Terminal, and the
 // interpreter's speed on a BASIC loop (RISCOS_STATS prints the instructions run). Needs an image built with the
@@ -589,4 +589,18 @@ test("a save from the ROM's !Edit into OSSys's Edit and back, through a pipe wit
   // Both ways through the pipe: nothing was made in /tmp.
   await term.locator(".title").click();
   expect(await typeCommand(page, text, "grep -c \"through the transfer's pipe\" /tmp/r4d-edit.log; grep -c 'handed over through a pipe' /tmp/r4d-edit.log; ls /tmp/Scrap /tmp/Untitled.txt 2>&1 | grep -c 'No such'")).toMatch(/^1\n1\n2\n/);
+});
+
+// /apps/Utilities/!RISCOS, the group riscos's (the dev server's user is in every group the image declares): there in
+// Utilities with its own sprite, and run, it has the Filer show OSSys's half of /usr/systems/riscos. (That anyone else
+// does not see it at all is riscos.test.ts's, on the image as built.)
+test("!RISCOS is in Utilities for the group's members, and opens /usr/systems/riscos/riscos", async ({ page }) => {
+  await boot(page);
+  const term = await openTerminal(page);
+  test.skip(!/app-yes\s*$/.test(await sh(page, term, "test -d '/apps/Utilities/!RISCOS' && echo app-yes || echo app-no")), "!RISCOS is not in this image");
+  await sh(page, term, "filer open /apps/Utilities");
+  const app = item(viewerOf(page, "/apps/Utilities"), "!RISCOS");
+  await expect(app.locator("img.sprite")).toHaveAttribute("data-sprite-name", "!riscos", { timeout: 20_000 });
+  await app.dblclick();
+  await expect(item(viewerOf(page, "/usr/systems/riscos/riscos"), "!Boot")).toBeVisible({ timeout: 20_000 });
 });

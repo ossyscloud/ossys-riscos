@@ -8,7 +8,9 @@
   "ports": [
     "riscos"
   ],
-  "apps": [],
+  "apps": [
+    "Utilities/!RISCOS"
+  ],
   "bundles": [
     "usr/systems/riscos/riscos/!Boot/Added"
   ],
@@ -24,6 +26,11 @@
       "public": [
         "system/Licences/"
       ]
+    },
+    "apps/Utilities/!RISCOS": {
+      "group": "riscos",
+      "from": "systems/riscos-apps/Utilities/!RISCOS",
+      "mode": "0750"
     }
   },
   "tests": [

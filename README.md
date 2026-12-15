@@ -116,6 +116,16 @@ types RISC OS 5's own !Draw and !Paint open. To add an application, put its
 `!Boot,feb` with `riscos --boot <app> <file> --into <dir>` and appends the
 lines for its sprites and the types it opens.
 
+`/apps/Utilities/!RISCOS` (this component's `apps/Utilities/!RISCOS`) opens that
+directory in the Filer, as `!Apps` opens `/apps`: its `!Run` is the Filer run for
+`/usr/systems/riscos/riscos`, and its `!Boot` loads its own sprite, a disc drive's front
+drawn for it as an SVG. It is the group `riscos`'s too: a second entry of `image-groups`,
+staged by the recipe beside `/usr/systems/riscos` and only with it, in
+`.cache/ports/systems/riscos-apps`, so nobody else sees it in `/apps/Utilities` and the gate
+gives its files only to the members; without `OSSYS_RISCOS_MODULES=1` it is not in the
+image at all. (`component.json`'s `apps` names it; the image builder takes an application
+that is also a group's directory from where its recipe staged it.)
+
 A directory of RISC OS applications of the builder's own can be added the same
 way: `OSSYS_RISCOS_APPS=<dir>` (in the environment or the base's `.env`; it
 takes effect with `OSSYS_RISCOS_MODULES=1`), a directory laid out as
@@ -221,7 +231,8 @@ tests, the 26-bit shim, RISC OS 5's C modules and ROM applications natively,
 what a session's tasks share, BASIC, C programs and the screen on the whole stack), `tests/addon.test.ts`
 (the add-on built, fetched, checked and refused), `tests/riscos.spec.ts` (BBC
 BASIC at the console, RISC OS files and applications in the Filer, the ROM's
-!Edit, !Help and !Paint on the desktop). `ports/riscos/tools/bench.ts` times
+!Edit, !Help and !Paint on the desktop, `!RISCOS` in Utilities). `tests/riscos.test.ts` also reads the image as
+built as a member of `riscos` and as anyone else (`!RISCOS` there and readable, or absent), with the gate's access map. `ports/riscos/tools/bench.ts` times
 two builds of `riscos` against each other on BASIC workloads.
 
 ## Where it lives
