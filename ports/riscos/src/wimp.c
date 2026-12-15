@@ -828,6 +828,7 @@ static err_t poll(int idle) {
   int scan_pw = (mask & (1u << 22)) && !(mask & (1u << 13)), pw_first = scan_pw && (mask & (1u << 23));
   if (nfilters[0]) call_filters(0);
   tasks_check_acks();
+  shared_sync(0);                                           /* (what other tasks set and loaded, now and then) */
   for (int i = 0; i < nwins; i++) if (wins[i].held == 2) wins[i].held = 0;
   for (int guard = 0; guard < 100000; guard++) {
     uint32_t reason = 0xFFFFFFFFu; uint8_t b[256]; memset(b, 0, sizeof b);
@@ -891,7 +892,7 @@ static err_t poll(int idle) {
     }
     mem_write(blk, b, 256);
     if (reason == 2) { int i = wimp_by_handle((uint32_t)rdw(b, 0)); if (i >= 0 && wins[i].held) wins[i].held = 2; }
-    if (reason == 17 || reason == 18) { tasks_delivered(b, reason); script_delivered((uint32_t)rdw(b, 16)); }
+    if (reason == 17 || reason == 18) { tasks_delivered(b, reason); script_delivered((uint32_t)rdw(b, 16)); shared_sync(1); }
     if (reason == 17 || reason == 18 || reason == 19) {
       wlog("Wimp_%s -> %s action &%X", idle ? "PollIdle" : "Poll", reason_name(reason), rdw(b, 16));
       if (verbose) wlog("  (from &%X, my_ref &%X, your_ref &%X; &%X &%X &%X &%X &%X &%X)", rdw(b, 4), rdw(b, 8), rdw(b, 12), rdw(b, 20), rdw(b, 24), rdw(b, 28), rdw(b, 32), rdw(b, 36), rdw(b, 40));
@@ -1341,7 +1342,22 @@ err_t swi_wimp(uint32_t n) {
         err_t e = cli_vectored(s1); cpu.r[0] = 0;
         return module_was_loaded ? 0 : e;
       }
+      /* A module's task started as RISC OS's idiom has it: its command enters the module, whose start code, finding
+       * itself no task yet, becomes one for a moment to start its command again as a new task, and ends. In the process
+       * started for that command, the new task is this process: the command runs again here once the code has ended
+       * (its workspace says so the second time), rather than in yet another process, which would start another. */
+      extern int started_by_wimp;
+      char w0[256]; int n0 = 0; const char *q = s1; while (*q == ' ' || *q == '*') q++;
+      while (*q && *q != ' ' && n0 < 255) w0[n0++] = *q++;
+      w0[n0] = 0;
+      if (started_by_wimp && !task_rerun[0] && !strcasecmp(s1, start_command) && module_file_command(w0)) {
+        wlog("Wimp_StartTask \"%s\": the module's own task, which this process becomes when the code now running ends", s1);
+        snprintf(task_rerun, sizeof task_rerun, "%s", s1);
+        cpu.r[0] = 0;
+        return 0;
+      }
       int started; uint32_t t = tasks_start(s1, &started);
+      shared_sync(1);                                             /* (what it set and loaded meanwhile) */
       wlog("Wimp_StartTask \"%s\"%s -> &%X", s1, started ? "" : " (not started)", t);
       cpu.r[0] = t;
       return 0;
@@ -1458,10 +1474,13 @@ err_t swi_wimp(uint32_t n) {
     case 50: {                                                    /* ReadSysInfo */
       uint32_t r = cpu.r[0];
       switch (r) {
-        case 0: cpu.r[0] = wimp_inited ? 1 : 0; break;
+        /* (Tasks are active, and the desktop is the state, in a task, and in a program the desktop started that is not
+         * one yet: the SharedCLibrary then grows a C program's slot by Wimp_SlotSize as it needs, as Zap's
+         * configuration program, started in a slot of 256K from its !Run, expects.) */
+        case 0: cpu.r[0] = wimp_inited || in_desktop ? 1 : 0; break;
         case 1: cpu.r[0] = 28; break;
         case 2: cpu.r[0] = 0; break;
-        case 3: cpu.r[0] = wimp_inited ? 1 : 0; break;
+        case 3: cpu.r[0] = wimp_inited || in_desktop ? 1 : 0; break;
         case 5: cpu.r[0] = wimp_inited ? task_handle : 0; cpu.r[1] = WIMP_VERSION; break;
         case 6: cpu.r[0] = 0; break;
         case 7: cpu.r[0] = WIMP_VERSION; break;
@@ -1582,7 +1601,7 @@ err_t swi_taskmanager(uint32_t n) {
       return 0;
     }
     case 2: wimp_message(17, 8, 0, 0, 0); return 0;               /* Shutdown: Message_PreQuit to us */
-    case 3: { char s[256]; int started; mem_str(s, sizeof s, cpu.r[0], 0); cpu.r[0] = tasks_start(s, &started); return 0; }
+    case 3: { char s[256]; int started; mem_str(s, sizeof s, cpu.r[0], 0); cpu.r[0] = tasks_start(s, &started); shared_sync(1); return 0; }
     default: return mkerr(0x1E6, "TaskManager SWI &%X not known", n);
   }
 }

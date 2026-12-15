@@ -124,6 +124,7 @@ int main(int argc, char **argv) {
 
   char command[1024] = ""; size_t l = 0;
   if (open_app) {
+    in_desktop = 1;
     if (open_with(open_app, argv + i, argc - i, command, sizeof command)) { perror("riscos: /tmp"); return 1; }
     i = argc;
     l = strlen(command);
@@ -140,6 +141,7 @@ int main(int argc, char **argv) {
     static char whole[2100];
     char *leaf = strrchr(host, '/'), boot[2200];
     if (i >= argc && leaf && !strcasecmp(leaf + 1, "!Run,feb")) {
+      in_desktop = 1;
       snprintf(whole, sizeof whole, "%s", host);
       *leaf = 0;
       snprintf(boot, sizeof boot, "%s/!Boot,feb", host);
@@ -188,7 +190,13 @@ int main(int argc, char **argv) {
   }
   if (vars_file) vars_load_text(vars_file);
   const char *given = getenv("RISCOS_VARS");          /* a starting task's variables (Wimp_StartTask) */
-  if (given && *given) { extern int started_by_wimp; started_by_wimp = 1; vars_load(given); unsetenv("RISCOS_VARS"); }
+  extern int started_by_wimp;
+  if (given && *given) { started_by_wimp = 1; vars_load(given); unsetenv("RISCOS_VARS"); }
+  /* What the session's other tasks have set and loaded (not for the build's runs, whose variables are their own). */
+  if (!vars_file && !loaded_file) shared_start();
+  /* An application's !Run, a file opened by an application and a task another started are the desktop's. */
+  if (started_by_wimp) in_desktop = 1;
+  snprintf(start_command, sizeof start_command, "%s", command);
   struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
   int status = kernel_main(*command ? command : 0);
   if (vars_file && vars_save_text(vars_file)) perror(vars_file);

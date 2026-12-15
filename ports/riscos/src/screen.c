@@ -1035,6 +1035,12 @@ static uint32_t vdu_variable(uint32_t n) {
     case 146: return (uint32_t)(v.px[0] >> tgt.xeig);
     case 147: return (uint32_t)(v.py[0] >> tgt.yeig);
     case 148: case 149:
+      /* A module starting that notes where the screen is (ArtWorks's GDraw) has the memory made but no window opened:
+       * that waits for something drawn. */
+      if (tgt.is_screen && !screen_on && modules_starting) {
+        if (!screen_mem || !cur_mode.xres) { Mode m; mode_from_number(28, &m); set_mode(&m); }
+        return SCREEN_BASE + (n == 148 ? drv_off() : disp_off());
+      }
       if (tgt.is_screen) { if (!screen_on) screen_activate(); screen_direct = 1; return SCREEN_BASE + (n == 148 ? drv_off() : disp_off()); }
       return n == 148 ? tgt.base : SCREEN_BASE + disp_off();
     case 150: return scr_area;

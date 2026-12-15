@@ -765,7 +765,49 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(la).toMatch(/Wimp_TransferBlock &1010001 &[0-9A-F]+ -> &2010001 &[0-9A-F]+, 13 bytes/);
     expect(la + lb).not.toContain("came back");
     expect(readFileSync(join(dir, "Received,fff"), "utf8")).toBe("From task one");
-    expect(readdirSync(tasks)).toEqual([]);
+    // (Each task's socket gone with it; the session's record of what its tasks set stays, as the session's.)
+    expect(readdirSync(tasks).filter((n) => n !== "shared")).toEqual([]);
+  }, 60_000);
+
+  // Variables and modules are the machine's on RISC OS; here each task is a process. Two modules assembled by BASIC: a
+  // task starts an Obey file as a task that sets a variable and loads one (the starter then has both), and a module's
+  // command that starts its own task as RISC OS's idiom has it (its code becomes a task for a moment to start the command
+  // again in a new task, then ends): the new process is that task, not one more. And an application's !Run is the
+  // desktop's, so the C library may grow its slot (Wimp_ReadSysInfo 0).
+  it("shares variables and modules between a session's tasks, and runs a module's own task", () => {
+    const d = join(dir, "shared");
+    rmSync(d, { recursive: true, force: true });
+    mkdirSync(join(d, "!T"), { recursive: true });
+    writeFileSync(join(d, "p,ffb"), [
+      "DIM c% 2048,b% 256", 'PROCmod("Hello","HelloShared",0):PROCmod("SharedT","Desktop_SharedT",1)', 'OSCLI "RMLoad $.SharedT"',
+      'SYS "Wimp_Initialise",310,&4B534154,"Parent",0 TO ,t%', 'SYS "Wimp_StartTask","Run $.c" TO h%',
+      'PRINT "child ";STR$h%;" ";FNv("Child$Var")', 'OSCLI "HelloShared"',
+      'SYS "Wimp_StartTask","Desktop_SharedT" TO h%', 'PRINT "module task ";STR$(h%<>0);" ";FNv("SharedT$Ran")',
+      'SYS "Wimp_CloseDown",t%,&4B534154', "END",
+      'DEF FNv(n$):SYS "XOS_ReadVarVal",n$,b%,255,0,3 TO ,,l%;f%:IF f% AND 1 THEN ="unset" ELSE b%?l%=13:=$b%',
+      "DEF PROCmod(t$,n$,k%):FOR s%=0 TO 2 STEP 2:P%=0:O%=c%:[OPT s%+4",
+      "EQUD -k% AND start:EQUD 0:EQUD 0:EQUD 0:EQUD title:EQUD title:EQUD cmds:EQUD 0:EQUD 0:EQUD 0:EQUD 0:EQUD 0:EQUD flags",
+      ".title EQUS t$+CHR$0:ALIGN:.flags EQUD 1", ".cmds EQUS n$+CHR$0:ALIGN:EQUD command:EQUD 0:EQUD 0:EQUD 0:EQUD 0",
+      '.command LDR r3,kind:CMP r3,#0:MOVNE r0,#2:ADRNE r1,title:MOVNE r2,#0:SWINE "OS_Module"',
+      'SWI "OS_WriteS":EQUS "hello from "+t$+CHR$10+CHR$13+CHR$0:ALIGN:MOV pc,r14',
+      '.start LDR r0,[r12]:CMP r0,#0:BNE real:MVN r0,#0:STR r0,[r12]',
+      'MOV r0,#300:ADD r0,r0,#10:LDR r1,task:ADR r2,title:MOV r3,#0:SWI "Wimp_Initialise":MOV r4,r1',
+      'ADR r0,cmds:SWI "Wimp_StartTask":MOV r0,r4:LDR r1,task:SWI "Wimp_CloseDown":SWI "OS_Exit"',
+      '.real MOV r0,#300:ADD r0,r0,#10:LDR r1,task:ADR r2,title:MOV r3,#0:SWI "Wimp_Initialise"',
+      'ADR r0,var:ADR r1,yes:MOV r2,#3:MOV r3,#0:MOV r4,#0:SWI "OS_SetVarVal"',
+      'MOV r0,#1:ADR r1,blk:SWI "Wimp_Poll":SWI "OS_Exit"',
+      '.kind EQUD k%:.task EQUS "TASK":.var EQUS "SharedT$Ran"+CHR$0:.yes EQUS "yes"+CHR$0:ALIGN',
+      '.blk EQUS STRING$(255,"x"):EQUS "xxxx"', "]:NEXT",
+      'SYS "OS_File",10,"$."+t$,&FFA,,c%,c%+P%', "ENDPROC", "",
+    ].join("\n"));
+    writeFileSync(join(d, "c,feb"), "Set Child$Var set by the child\nRMLoad $.Hello\n");
+    writeFileSync(join(d, "!T", "!Run,feb"), "BASIC -quit <Obey$Dir>.r\n");
+    writeFileSync(join(d, "!T", "r,ffb"), '10 SYS "Wimp_ReadSysInfo",0 TO n%:PRINT "desktop ";STR$n%\n');
+    const r = runNative(d, ["BASIC", "-quit", "$.p"], { RISCOS_WIMP: "record", RISCOS_TASKS_DIR: join(d, "tasks") });
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("child 0 set by the child\nhello from Hello\nmodule task -1 yes\n");
+    expect(runNative(d, ["-run", join(d, "!T", "!Run,feb")]).stdout).toBe("desktop 1\n");
+    expect(runNative(d, ["BASIC", "-quit", "$.!T.r"]).stdout).toBe("desktop 0\n");
   }, 60_000);
 
   // The run action of the image's !Boot for Draw files: a ROM application named as the application, its !Boot run first.

@@ -69,10 +69,12 @@ static Lazy *lazy_find(const char *name) {
   Lazy key = { (char *)name, 0, 0, 0 };
   return nlazy ? bsearch(&key, lazy, (size_t)nlazy, sizeof *lazy, lazy_cmp) : 0;
 }
+static int quiet;                /* (a variable taken from a file of the image's: no change of the session's) */
 static void lazy_take_one(Lazy *l) {
-  l->used = 1;
+  l->used = 1; quiet++;
   if (l->type == 1) { int32_t n = (int32_t)strtol(l->value, 0, 10); set_raw(l->name, 1, (char *)&n, 4); }
   else set_raw(l->name, l->type == 2 ? 2 : 0, l->value, (int)strlen(l->value));
+  quiet--;
 }
 
 static Var *find(const char *name) {
@@ -112,14 +114,20 @@ static void set_raw(const char *name, int type, const char *value, int len) {
     Var **p = &vars; while (*p && strcasecmp((*p)->name, name) < 0) p = &(*p)->next;
     v->next = *p; *p = v;
   }
+  else if (v->type == type && v->len == len && !memcmp(v->value, value, (size_t)len)) return;   /* (no change) */
   free(v->value);
   v->type = type; v->value = malloc((size_t)len + 1); memcpy(v->value, value, (size_t)len); v->value[len] = 0; v->len = len;
+  if (shared_recording && !quiet) shared_var(name, type, value, len);
 }
+
+/* A variable another task of the session set (shared.c). */
+void vars_take(const char *name, int type, const char *value, int len) { set_raw(name, type, value, len); }
 
 static void unset(const char *name) {
   Lazy *l = lazy_find(name); if (l) l->used = 1;
   for (Var **p = &vars; *p; p = &(*p)->next) if (!strcasecmp((*p)->name, name)) {
     Var *v = *p; *p = v->next;
+    if (shared_recording) shared_unset(v->name);
     if (v->gname) heap_free(SYSHEAP_BASE, v->gname);
     free(v->name); free(v->value); free(v); return;
   }

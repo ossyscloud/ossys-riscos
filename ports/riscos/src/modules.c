@@ -29,21 +29,23 @@ typedef struct Mod {
   int loading;
   int is26;               /* a 26-bit module: its code in the 26-bit modules' heap, entered in the 26-bit SVC mode */
   int instances;          /* instantiations made beyond the first (OS_Module 14): all share the one workspace */
+  int from_record;        /* known because another task of the session loaded it (shared.c) */
 } Mod;
 
-static Mod *mods; static int nmods;
+/* Each a block of its own, so that a module's entry stays where it is while a module's start loads another. */
+static Mod **mods; static int nmods;
 
 static uint32_t hdr(Mod *m, int off) { return mem_rd32(m->base + (uint32_t)off); }
 
 static Mod *add_mod(const char *title) {
   mods = realloc(mods, sizeof *mods * (size_t)(nmods + 1));
-  Mod *m = &mods[nmods++]; memset(m, 0, sizeof *m);
+  Mod *m = mods[nmods++] = calloc(1, sizeof *m);
   snprintf(m->title, sizeof m->title, "%s", title);
   return m;
 }
 
 static Mod *by_title(const char *t) {
-  for (int i = 0; i < nmods; i++) if (!strcasecmp(mods[i].title, t)) return &mods[i];
+  for (int i = 0; i < nmods; i++) if (!strcasecmp(mods[i]->title, t)) return mods[i];
   return 0;
 }
 
@@ -178,21 +180,45 @@ static void resident_modules(void) {
 /* The index the fetch tool writes: one module a line, tab-separated: title, file, SWI base, prefix,
  * SWI names (comma-separated), commands (comma-separated). Without one, every ",ffa" file is read. */
 /* One index's lines: a file's name relative to dir, or whole; with skip_known, a title already known is passed over. */
+static Mod *index_line(char *line, const char *dir, int skip_known) {
+  line[strcspn(line, "\n")] = 0;
+  char *fields[7] = { 0 }; int nf = 0;
+  for (char *p = line; nf < 7;) { fields[nf++] = p; char *t = strchr(p, '\t'); if (!t) break; *t = 0; p = t + 1; }
+  if (nf < 2 || line[0] == '#' || (skip_known && by_title(fields[0]))) return 0;
+  Mod *m = add_mod(fields[0]);
+  if (fields[1][0] == '/') snprintf(m->file, sizeof m->file, "%s", fields[1]); else snprintf(m->file, sizeof m->file, "%s/%s", dir, fields[1]);
+  if (nf > 2) m->swibase = (uint32_t)strtoul(fields[2], 0, 16);
+  if (nf > 3) snprintf(m->prefix, sizeof m->prefix, "%s", fields[3]);
+  if (nf > 4 && *fields[4]) for (char *s = strtok(fields[4], ","); s; s = strtok(0, ",")) { m->swis = realloc(m->swis, sizeof(char *) * (size_t)(m->nswis + 1)); m->swis[m->nswis++] = strdup(s); }
+  if (nf > 6) m->romaddr = (uint32_t)strtoul(fields[6], 0, 16);
+  if (nf > 5 && *fields[5]) for (char *s = strtok(fields[5], ","); s; s = strtok(0, ",")) { m->cmds = realloc(m->cmds, sizeof(char *) * (size_t)(m->ncmds + 1)); m->cmds[m->ncmds++] = strdup(s); }
+  return m;
+}
 static void read_index(FILE *f, const char *dir, int skip_known) {
   char line[16384];
-  while (fgets(line, sizeof line, f)) {
-    line[strcspn(line, "\n")] = 0;
-    char *fields[7] = { 0 }; int nf = 0;
-    for (char *p = line; nf < 7;) { fields[nf++] = p; char *t = strchr(p, '\t'); if (!t) break; *t = 0; p = t + 1; }
-    if (nf < 2 || line[0] == '#' || (skip_known && by_title(fields[0]))) continue;
-    Mod *m = add_mod(fields[0]);
-    if (fields[1][0] == '/') snprintf(m->file, sizeof m->file, "%s", fields[1]); else snprintf(m->file, sizeof m->file, "%s/%s", dir, fields[1]);
-    if (nf > 2) m->swibase = (uint32_t)strtoul(fields[2], 0, 16);
-    if (nf > 3) snprintf(m->prefix, sizeof m->prefix, "%s", fields[3]);
-    if (nf > 4 && *fields[4]) for (char *s = strtok(fields[4], ","); s; s = strtok(0, ",")) { m->swis = realloc(m->swis, sizeof(char *) * (size_t)(m->nswis + 1)); m->swis[m->nswis++] = strdup(s); }
-    if (nf > 6) m->romaddr = (uint32_t)strtoul(fields[6], 0, 16);
-    if (nf > 5 && *fields[5]) for (char *s = strtok(fields[5], ","); s; s = strtok(0, ",")) { m->cmds = realloc(m->cmds, sizeof(char *) * (size_t)(m->ncmds + 1)); m->cmds[m->ncmds++] = strdup(s); }
-  }
+  while (fgets(line, sizeof line, f)) index_line(line, dir, skip_known);
+}
+
+/* A module's line of an index of whole paths. */
+static int format_line(const Mod *m, const char *file, char *out, size_t size) {
+  size_t o = (size_t)snprintf(out, size, "%s\t%s\t%X\t%s\t", m->title, file, m->swibase, m->prefix);
+  for (int k = 0; k < m->nswis && o < size; k++) o += (size_t)snprintf(out + o, size - o, "%s%s", k ? "," : "", m->swis[k]);
+  if (o < size) o += (size_t)snprintf(out + o, size - o, "\t");
+  for (int k = 0; k < m->ncmds && o < size; k++) o += (size_t)snprintf(out + o, size - o, "%s%s", k ? "," : "", m->cmds[k]);
+  return o < size ? 0 : -1;
+}
+static int in_system(const char *file) { size_t dl = strlen(modules_dir); return dl && !strncmp(file, modules_dir, dl) && file[dl] == '/'; }
+
+/* What another task of the session loaded and killed (shared.c): known, and loaded here when first used, as the system's
+ * are; a title known here already stays as it is. */
+void modules_take(const char *line) {
+  char l[16384]; snprintf(l, sizeof l, "%s", line);
+  Mod *m = index_line(l, "", 1);
+  if (m) m->from_record = 1;
+}
+void modules_forget(const char *title) {
+  Mod *m = by_title(title);
+  if (m && m->from_record && !m->base) m->file[0] = 0;
 }
 
 void modules_init(const char *dir) {
@@ -231,20 +257,17 @@ void modules_index(const char *path) {
 int modules_save_loaded(const char *path) {
   FILE *f = fopen(path, "a");
   if (!f) return -1;
-  size_t dl = strlen(modules_dir);
+  char line[16384];
   for (int i = 0; i < nmods; i++) {
-    Mod *m = &mods[i];
-    if (!m->base || m->file[0] != '/' || (dl && !strncmp(m->file, modules_dir, dl) && m->file[dl] == '/')) continue;
-    fprintf(f, "%s\t%s\t%X\t%s\t", m->title, m->file, m->swibase, m->prefix);
-    for (int k = 0; k < m->nswis; k++) fprintf(f, "%s%s", k ? "," : "", m->swis[k]);
-    fputc('\t', f);
-    for (int k = 0; k < m->ncmds; k++) fprintf(f, "%s%s", k ? "," : "", m->cmds[k]);
-    fputc('\n', f);
+    Mod *m = mods[i];
+    if (!m->base || m->file[0] != '/' || in_system(m->file)) continue;
+    if (!format_line(m, m->file, line, sizeof line)) fprintf(f, "%s\n", line);
   }
   return fclose(f);
 }
 
 /* Initialises a module that is in memory. */
+int modules_starting;          /* module initialisations under way */
 static uint32_t init_instance;     /* R11 for an initialisation: the instantiation's number, 0 for the first */
 static err_t init_module(Mod *m, const char *tail) {
   if (!m->pw) { m->pw = heap_alloc(SYSHEAP_BASE, 4); mem_wr32(m->pw, 0); }
@@ -255,7 +278,9 @@ static err_t init_module(Mod *m, const char *tail) {
   uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs);
   cpu.r[10] = env; cpu.r[11] = init_instance; cpu.r[12] = m->pw;
   if (verbose) fprintf(stderr, "[riscos] initialising %s\n", m->title);
+  modules_starting++;
   uint32_t psr = call_arm(m->base + init, MODE_SVC);
+  modules_starting--;
   err_t e = (psr & PSR_V) ? cpu.r[0] : 0;
   memcpy(cpu.r, regs, sizeof regs);
   if (e && verbose) fprintf(stderr, "[riscos] %s failed to start: %s\n", m->title, errmsg(e));
@@ -382,8 +407,18 @@ int module_file_is26(const char *host) {
 
 /* Whether a module, loaded or not, offers a *command of this name. */
 int module_has_command(const char *name) {
-  for (int i = 0; i < nmods; i++) for (int k = 0; k < mods[i].ncmds; k++) if (!strcasecmp(mods[i].cmds[k], name)) return 1;
+  for (int i = 0; i < nmods; i++) for (int k = 0; k < mods[i]->ncmds; k++) if (!strcasecmp(mods[i]->cmds[k], name)) return 1;
   return 0;
+}
+
+/* Ends a module: its finalisation, and its code freed. */
+static void kill_module(Mod *m) {
+  m->instances = 0;
+  if (!m->base) return;
+  uint32_t fin = hdr(m, 8);
+  if (fin) { uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs); cpu.r[10] = 0; cpu.r[12] = m->pw; call_arm(m->base + fin, MODE_SVC); memcpy(cpu.r, regs, sizeof regs); }
+  if (!m->romaddr) heap_free(m->is26 ? MOD26_BASE : RMA_BASE, m->base);
+  m->base = 0;
 }
 
 int module_was_loaded;   /* set when a load is refused because a module of that title is loaded already */
@@ -392,6 +427,9 @@ err_t module_load_file(const char *host, const char *tail, uint32_t *base) {
   if (!d) return mkerr(0xD6, "File not found");
   Mod probe; memset(&probe, 0, sizeof probe); describe(&probe, d, len);
   Mod *m = by_title(probe.title);
+  /* One another task loaded, from another file, gives way to this one's (as RISC OS replaces a module: an application
+   * that finds an older one by *RMEnsure loads its own). */
+  if (m && m->from_record) { if (m->base && strcmp(m->file, host)) kill_module(m); if (!m->base) { snprintf(m->file, sizeof m->file, "%s", host); m->from_record = 0; } }
   if (m && m->base) { free(d); module_was_loaded = 1; return mkerr(0x101, "Module %s is already loaded", probe.title); }   /* (RISC OS replaces it) */
   if (!m) { m = add_mod(probe.title); m->swibase = probe.swibase; snprintf(m->prefix, sizeof m->prefix, "%s", probe.prefix); m->swis = probe.swis; m->nswis = probe.nswis; m->cmds = probe.cmds; m->ncmds = probe.ncmds; }
   if (!m->file[0]) snprintf(m->file, sizeof m->file, "%s", host);
@@ -400,6 +438,10 @@ err_t module_load_file(const char *host, const char *tail, uint32_t *base) {
   err_t e = insert(m, d, len, tail);
   free(d);
   if (!e && base) *base = m->base;
+  /* For the session's other tasks, which load it when they first use it. */
+  if (!e && shared_recording && !m->romaddr && host[0] == '/' && !in_system(host)) {
+    char line[16384]; if (!format_line(m, host, line, sizeof line)) shared_module(m->title, line);
+  }
   return e;
 }
 
@@ -408,7 +450,7 @@ err_t module_load_file(const char *host, const char *tail, uint32_t *base) {
 err_t module_swi(uint32_t number, int *found) {
   uint32_t chunk = number & ~63u;
   for (int i = 0; i < nmods; i++) {
-    Mod *m = &mods[i];
+    Mod *m = mods[i];
     if (m->swibase != chunk) continue;
     if (!m->base && modules_no_lazy) return 0;
     *found = 1;
@@ -433,7 +475,7 @@ uint32_t module_swi_number(const char *name) {
   const char *us = strchr(name, '_');
   if (!us) return ~0u;
   for (int i = 0; i < nmods; i++) {
-    Mod *m = &mods[i];
+    Mod *m = mods[i];
     if (!m->swibase || strncmp(m->prefix, name, (size_t)(us - name)) || m->prefix[us - name]) continue;
     for (int k = 0; k < m->nswis; k++) if (!strcmp(m->swis[k], us + 1)) return m->swibase + (uint32_t)k;
   }
@@ -442,7 +484,7 @@ uint32_t module_swi_number(const char *name) {
 
 const char *module_swi_name(uint32_t number, char *buf, int size) {
   for (int i = 0; i < nmods; i++) {
-    Mod *m = &mods[i];
+    Mod *m = mods[i];
     if (m->swibase != (number & ~63u) || !m->prefix[0]) continue;
     uint32_t k = number & 63;
     if (k < (uint32_t)m->nswis) snprintf(buf, (size_t)size, "%s_%s", m->prefix, m->swis[k]);
@@ -456,7 +498,7 @@ const char *module_swi_name(uint32_t number, char *buf, int size) {
 
 int module_find_command(const char *name, err_t *e, const char *tail) {
   for (int i = 0; i < nmods; i++) {
-    Mod *m = &mods[i];
+    Mod *m = mods[i];
     int has = 0;
     for (int k = 0; k < m->ncmds; k++) if (!strcasecmp(m->cmds[k], name)) { has = 1; break; }
     if (!has) continue;
@@ -510,8 +552,8 @@ int module_find_command(const char *name, err_t *e, const char *tail) {
 /* Whether a module that is loaded has a *command of this name. */
 int module_loaded_command(const char *name) {
   for (int i = 0; i < nmods; i++) {
-    if (!mods[i].base) continue;
-    for (int k = 0; k < mods[i].ncmds; k++) if (!strcasecmp(mods[i].cmds[k], name)) return 1;
+    if (!mods[i]->base) continue;
+    for (int k = 0; k < mods[i]->ncmds; k++) if (!strcasecmp(mods[i]->cmds[k], name)) return 1;
   }
   return 0;
 }
@@ -520,8 +562,8 @@ int module_loaded_command(const char *name) {
  * names one acts in the process that loaded the module. */
 int module_file_command(const char *name) {
   for (int i = 0; i < nmods; i++) {
-    if (!mods[i].base || mods[i].romaddr) continue;
-    for (int k = 0; k < mods[i].ncmds; k++) if (!strcasecmp(mods[i].cmds[k], name)) return 1;
+    if (!mods[i]->base || mods[i]->romaddr) continue;
+    for (int k = 0; k < mods[i]->ncmds; k++) if (!strcasecmp(mods[i]->cmds[k], name)) return 1;
   }
   return 0;
 }
@@ -529,7 +571,7 @@ int module_file_command(const char *name) {
 /* *Help for a module or a command: its help text. */
 int module_help(const char *topic) {
   for (int i = 0; i < nmods; i++) {
-    Mod *m = &mods[i];
+    Mod *m = mods[i];
     int match = !strcasecmp(m->title, topic);
     for (int k = 0; k < m->ncmds && !match; k++) if (!strcasecmp(m->cmds[k], topic)) match = 1;
     if (!match) continue;
@@ -564,7 +606,7 @@ int module_help(const char *topic) {
 
 void service_call(uint32_t service) {
   for (int i = 0; i < nmods; i++) {
-    Mod *m = &mods[i];
+    Mod *m = mods[i];
     if (!m->base || m->loading) continue;
     uint32_t s = hdr(m, 12);
     if (!s) continue;
@@ -580,7 +622,7 @@ void service_call(uint32_t service) {
 
 static Mod *mod_by_number(uint32_t n) {
   uint32_t k = 0;
-  for (int i = 0; i < nmods; i++) { if (!mods[i].base || mods[i].loading) continue; if (k++ == n) return &mods[i]; }
+  for (int i = 0; i < nmods; i++) { if (!mods[i]->base || mods[i]->loading) continue; if (k++ == n) return mods[i]; }
   return 0;
 }
 
@@ -623,7 +665,7 @@ err_t swi_modules(uint32_t n) {
       while (*t == ' ') t++;
       char host[2048]; err_t e = fs_resolve(name, host, sizeof host, 0, 1); if (e) return e;
       uint32_t base; e = module_load_file(host, t, &base); if (e) return e;
-      if (r == 0) { for (int i = 0; i < nmods; i++) if (mods[i].base == base) return enter(&mods[i], t); }
+      if (r == 0) { for (int i = 0; i < nmods; i++) if (mods[i]->base == base) return enter(mods[i], t); }
       return 0;
     }
     case 2: case 18: case 3: case 4: case 14: case 16: {
@@ -646,11 +688,14 @@ err_t swi_modules(uint32_t n) {
         m->instances++; return 0;
       }
       if (r == 4 && pct && m->instances) { m->instances--; return 0; }
-      if (r == 4) { m->instances = 0; if (m->base) { uint32_t fin = hdr(m, 8); if (fin) { uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs); cpu.r[10] = 0; cpu.r[12] = m->pw; call_arm(m->base + fin, MODE_SVC); memcpy(cpu.r, regs, sizeof regs); } if (!m->romaddr) heap_free(m->is26 ? MOD26_BASE : RMA_BASE, m->base); m->base = 0; } return 0; }
+      if (r == 4) {
+        if (shared_recording && m->base && !m->romaddr && m->file[0] == '/' && !in_system(m->file)) shared_killed(m->title);
+        kill_module(m); return 0;
+      }
       err_t e = ensure_loaded(m); if (e) return e;
       if (r == 2) { char params[1024] = ""; if (cpu.r[2]) mem_str(params, sizeof params, cpu.r[2], 0); return enter(m, params); }
       if (r == 18) {
-        uint32_t k = 0; for (int i = 0; i < nmods && &mods[i] != m; i++) if (mods[i].base && !mods[i].loading) k++;
+        uint32_t k = 0; for (int i = 0; i < nmods && mods[i] != m; i++) if (mods[i]->base && !mods[i]->loading) k++;
         cpu.r[1] = k; cpu.r[2] = 0; cpu.r[3] = m->base; cpu.r[4] = mem_rd32(m->pw); cpu.r[5] = 0;
       }
       return 0;
@@ -678,7 +723,7 @@ err_t swi_modules(uint32_t n) {
     case 19: case 20: {
       uint32_t k = cpu.r[1];
       if (k >= (uint32_t)nmods) return mkerr(0x108, "No more modules");
-      Mod *m = &mods[k];
+      Mod *m = mods[k];
       uint32_t s = KBUF_BASE + 0x1E00; mem_write(s, m->title, (uint32_t)strlen(m->title) + 1);
       cpu.r[3] = s; cpu.r[4] = m->base ? 1 : 0; cpu.r[5] = 0xFFFFFFFFu; cpu.r[6] = 0;
       cpu.r[1] = k + 1; cpu.r[2] = 0xFFFFFFFFu;
@@ -693,8 +738,8 @@ void modules_list(void (*line)(const char *)) {
   int k = 1;
   line("No. Position Workspace Name");
   for (int i = 0; i < nmods; i++) {
-    if (!mods[i].base) continue;
-    char s[128]; snprintf(s, sizeof s, "%3d %08X %08X  %s", k++, mods[i].base, mem_rd32(mods[i].pw), mods[i].title);
+    if (!mods[i]->base) continue;
+    char s[128]; snprintf(s, sizeof s, "%3d %08X %08X  %s", k++, mods[i]->base, mem_rd32(mods[i]->pw), mods[i]->title);
     line(s);
   }
 }

@@ -30,6 +30,8 @@ int own26(void) {
 }
 int oneshot;                         /* started with a command: exit when it ends */
 int started_by_wimp;                 /* started by another task's Wimp_StartTask */
+char start_command[1024], task_rerun[1024];
+int in_desktop;
 
 /* The error that ends a command run alone: on the task's output, or, for a task another started with Wimp_StartTask
  * (an applet's !Install run by its application, an application's !Run), in an error box, as RISC OS's Wimp reports
@@ -1395,6 +1397,17 @@ int kernel_main(const char *command) {
     cli_claimant_depth = 0;
     fs_close_all();
     ncallbacks = 0;
+    if (oneshot && task_rerun[0]) {
+      /* A module's task that started itself again in a new task (wimp.c): this process is that task. */
+      char again[1024]; snprintf(again, sizeof again, "%s", task_rerun); task_rerun[0] = 0;
+      env_defaults(); task_is26 = 0; shim26_reset();
+      arm_set_mode(&cpu, MODE_SVC); reset_stacks();
+      snprintf(env_cmdline, sizeof env_cmdline, "%s", again);
+      err_t e = cli_vectored(again);
+      vdu_flush();
+      if (e) { oneshot_error(e); return 1; }
+      return 0;
+    }
     if (oneshot) { vdu_flush(); return top_status; }
     env_defaults(); shim26_reset();
   }

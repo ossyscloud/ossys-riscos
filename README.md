@@ -183,6 +183,19 @@ With `/home` in memory the changes last the session. `RISCOS_SHADOW_TREE`
 names another tree (the build, the tests) and `RISCOS_APPVARS` another file of
 variables.
 
+Each RISC OS task is a process of its own, while RISC OS keeps its modules and
+variables once for the machine. The tasks of one session share them through a
+record beside their channel, `<tasks dir>/shared` (`src/shared.c`): each
+appends a variable it sets to a new value or unsets, and a module it loads
+from a file outside the system's or kills, and each takes the others' entries
+at its start, after a Wimp_StartTask and at a Wimp_Poll (at most every 100
+ms), a module so learned being loaded when first used. A module's workspace is
+not shared: each process that uses the module has a copy, started there. When
+a module's code asks to start the very command its process was started with
+(RISC OS's idiom for a module's own task, `Desktop_X`), that process runs it
+again and becomes the task. The build's runs (`-vars`, `-loaded`) and a
+`riscos` with `RISCOS_TASKS_DIR` empty share nothing.
+
 ## Tests
 
 Its own tests are in `tests/`: Vitest files (`*.test.ts`, the whole stack in
@@ -205,7 +218,7 @@ assume this component. `component.json`'s `tests` lists them all.
 
 Here: `tests/riscos.test.ts` (its manifest, the ARM interpreter's instruction
 tests, the 26-bit shim, RISC OS 5's C modules and ROM applications natively,
-BASIC, C programs and the screen on the whole stack), `tests/addon.test.ts`
+what a session's tasks share, BASIC, C programs and the screen on the whole stack), `tests/addon.test.ts`
 (the add-on built, fetched, checked and refused), `tests/riscos.spec.ts` (BBC
 BASIC at the console, RISC OS files and applications in the Filer, the ROM's
 !Edit, !Help and !Paint on the desktop). `ports/riscos/tools/bench.ts` times

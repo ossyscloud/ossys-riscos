@@ -226,6 +226,21 @@ void vars_load(const char *path);
 int vars_save_text(const char *path); /* variables as text lines (riscos -vars, the resources' prepared variables) */
 void vars_load_text(const char *path);
 void vars_lazy(const char *path);
+void vars_take(const char *name, int type, const char *value, int len);   /* one another task of the session set */
+/* shared.c: what the tasks of one session share (variables, modules loaded from files) */
+extern int shared_recording;
+extern int in_desktop;                      /* started by the desktop or a task (main.c): Wimp_ReadSysInfo 0 says so */
+extern int modules_starting;                /* module initialisations under way (modules.c) */
+extern char start_command[1024];            /* the command the process was started with (main.c) */
+extern char task_rerun[1024];               /* run in this process once the program now running ends (kernel.c) */
+void shared_start(void);
+void shared_sync(int force);
+void shared_var(const char *name, int type, const char *value, int len);
+void shared_unset(const char *name);
+void shared_module(const char *title, const char *line);
+void shared_killed(const char *title);
+void modules_take(const char *line);        /* a module another task loaded: known, loaded here when first used */
+void modules_forget(const char *title);     /* one another task killed */
 int vars_lazy_filter(const char *path, FILE *out);   /* the #lazy line of a file of variables (the build) */                 /* variables taken from a file when first asked for */
 err_t substitute_args(const char *args, const char *tmpl, char *out, int size);
 err_t substitute_obey(const char *args, const char *tmpl, char *out, int size);   /* the same, and %% as % */
