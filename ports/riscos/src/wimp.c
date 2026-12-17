@@ -1586,7 +1586,25 @@ err_t swi_wimp(uint32_t n) {
       wlog("Wimp_Extend r0=&%X r1=&%X r2=&%X r3=&%X (not answered)", cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]);
       return 0;
     }
-    case 60: wlog("Wimp_ResizeIcon &%X %d", cpu.r[0], (int32_t)cpu.r[1]); return 0;
+    case 60: {                                                    /* ResizeIcon */
+      /* The icon's bounding box made R2 to R5, nothing redrawn: the program forces the redraw it wants. */
+      uint32_t h = cpu.r[0], ic = cpu.r[1];
+      wlog("Wimp_ResizeIcon &%X %d to %d,%d,%d,%d", h, (int32_t)ic, cpu.r[2], cpu.r[3], cpu.r[4], cpu.r[5]);
+      uint8_t *x = 0;
+      if ((int32_t)h == -1 || (int32_t)h == -2) {
+        int slot = tasks_slot() == 0xF ? (int)ic : (int)ic - tasks_slot() * MAXBAR;
+        if (slot >= 0 && slot < nbaricons && rdw(baricons[slot], 0) != 0x7FFFFFFF) x = baricons[slot] + 4;
+        if (!x) return mkerr(0x288, "Illegal icon handle");
+        for (int r = 0; r < 4; r++) wrw(x, 4 * r, cpu.r[2 + r]);
+        if (be->iconbar) be->iconbar(slot, 1);
+        return 0;
+      }
+      int i = wimp_by_handle(h); if (i < 0) return bad_window(h);
+      if (ic >= (uint32_t)wins[i].nicons) return mkerr(0x288, "Illegal icon handle");
+      x = wins[i].icons[ic];
+      for (int r = 0; r < 4; r++) wrw(x, 4 * r, cpu.r[2 + r]);
+      return 0;
+    }
     case 61: wlog("Wimp_AutoScroll &%X", cpu.r[0]); cpu.r[0] = 0; return 0;
     default:
       wlog("Wimp_%s r0=&%X r1=&%X r2=&%X r3=&%X (not answered)", nm, cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]);

@@ -567,6 +567,21 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("icon &800000 13\npages 9 0 -1 3\nprotected 1\nmoved 1\narea &2000\nbeyond its size 2\ngrown 0\n$.old\n");
   }, 60_000);
 
+  // A tool bar's icons made empty and placed afterwards, as some programs lay theirs out.
+  it("moves an icon with Wimp_ResizeIcon", () => {
+    writeFileSync(join(dir, "resize,fff"), [
+      'SYS "Wimp_Initialise",200,&4B534154,"T"', "DIM w% 100,b% 40:FOR i%=0 TO 96 STEP 4:w%!i%=0:NEXT",
+      "w%!8=200:w%!12=200:w%!20=-1:w%!44=-200:w%!48=200", 'SYS "Wimp_CreateWindow",,w% TO h%',
+      '!b%=h%:FOR i%=4 TO 16 STEP 4:b%!i%=0:NEXT:b%!20=&17000011:$(b%+24)="Go"', 'SYS "Wimp_CreateIcon",,b% TO i%',
+      'SYS "Wimp_ResizeIcon",h%,i%,10,-50,90,-10', '!b%=h%:b%!4=i%:SYS "Wimp_GetIconState",,b%',
+      'PRINT ;b%!8;" ";b%!12;" ";b%!16;" ";b%!20', 'SYS "XWimp_ResizeIcon",h%,i%+1,0,0,1,1 TO ;f%:PRINT "other ";f% AND 1',
+      'SYS "Wimp_CloseDown"', "",
+    ].join("\n"));
+    const r = runNative(dir, ["BASIC", "-quit", "$.resize"], { RISCOS_WIMP: "record" });
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("10 -50 90 -10\nother 1\n");
+  }, 60_000);
+
   // A Utility file (&FFC) run by a name that is no host path, as an application's !Run runs one of its own outside $:
   // loaded by the name it was found by. (STMFD sp!,{lr}; MOV r0,#'U'; SWI OS_WriteC; LDMFD sp!,{pc}.)
   it("runs a Utility file named outside $, and evaluates a variable named like an operator, RIGHT and LEFT", () => {
