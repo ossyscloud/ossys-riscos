@@ -377,12 +377,14 @@ static double help_version(const char *help) {
   while (*tab == '\t') tab++;
   return atof(tab);
 }
+/* What this kernel does itself, in place of RISC OS's modules of these names. GameModes, which old games load to have
+ * the low-resolution numbered modes (13, 49 and their kin) on a monitor that lacked them: the screen here gives every
+ * numbered mode, so the module's work is done and its 26-bit code is not needed. */
+static const struct { const char *name; double version; } builtin[] = {
+  { "UtilityModule", 5.30 }, { "CallASWI", 0.08 }, { "FileSwitch", 2.87 }, { "ResourceFS", 0.30 }, { "FPEmulator", 4.40 },
+  { "WindowManager", 5.85 }, { "SoundDMA", 1.72 }, { "ADFS", 3.56 }, { "GameModes", 1.15 }, { 0, 0 } };
 static err_t c_rmensure(const char *t) {
   char n[256], v[64]; const char *r = split(t, n, sizeof n); r = split(r, v, sizeof v);
-  /* What this kernel does itself, in place of RISC OS's modules of these names. */
-  static const struct { const char *name; double version; } builtin[] = {
-    { "UtilityModule", 5.30 }, { "CallASWI", 0.08 }, { "FileSwitch", 2.87 }, { "ResourceFS", 0.30 }, { "FPEmulator", 4.40 },
-    { "WindowManager", 5.85 }, { "SoundDMA", 1.72 }, { "ADFS", 3.56 }, { 0, 0 } };
   for (int i = 0; builtin[i].name; i++)
     if (!strcasecmp(n, builtin[i].name)) { if (builtin[i].version + 1e-9 >= atof(v)) return 0; return *r ? os_cli(r) : mkerr(0x101, "Module %s is too old", n); }
   err_t e = module_ensure(n);
@@ -397,7 +399,13 @@ static err_t c_rmensure(const char *t) {
   if (!*r) return mkerr(0x102, "Module %s not found", n);
   return os_cli(r);
 }
-static err_t c_rmkill(const char *t) { char n[256]; split(t, n, sizeof n); uint32_t nb = KBUF_BASE + 0x1F00; mem_write(nb, n, (uint32_t)strlen(n) + 1); cpu.r[0] = 4; cpu.r[1] = nb; return swi_modules(0x1E); }
+static err_t c_rmkill(const char *t) {
+  char n[256]; split(t, n, sizeof n); uint32_t nb = KBUF_BASE + 0x1F00; mem_write(nb, n, (uint32_t)strlen(n) + 1); cpu.r[0] = 4; cpu.r[1] = nb;
+  err_t e = swi_modules(0x1E);
+  /* (A module the kernel stands in for, and none of that name loaded: what is asked is done, its work staying.) */
+  if (e && mem_rd32(e) == 0x102) for (int i = 0; builtin[i].name; i++) if (!strcasecmp(n, builtin[i].name)) return 0;
+  return e;
+}
 static err_t c_dir(const char *t) { char n[1024]; split(t, n, sizeof n); uint32_t nb = KBUF_BASE + 0x1F00; mem_write(nb, n, (uint32_t)strlen(n) + 1); cpu.r[0] = 0; cpu.r[1] = *n ? nb : 0; return swi_files(0x29); }
 static err_t c_cat(const char *t) { char n[1024]; split(t, n, sizeof n); fs_catalogue(n, line_out); return 0; }
 static err_t c_type(const char *t) {

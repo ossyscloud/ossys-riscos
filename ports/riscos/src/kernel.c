@@ -164,8 +164,9 @@ void raise_error(err_t e, uint32_t pc) {
 
 uint32_t call_arm(uint32_t addr, uint32_t mode) {
   uint32_t saved_pc = cpu.r[15], saved_mode = cpu.cpsr & 0x1F;
-  /* A 26-bit module's code is entered in the 26-bit SVC (or IRQ) mode, its return address carrying the flags. */
-  int m26 = (mode == MODE_SVC || mode == MODE_IRQ) && is_mod26(addr);
+  /* A 26-bit module's code, or a 26-bit task's own, is entered in the 26-bit SVC (or IRQ) mode, its return address
+   * carrying the flags. */
+  int m26 = (mode == MODE_SVC || mode == MODE_IRQ) && is_code26(addr);
   arm_set_mode(&cpu, m26 ? mode & ~0x10u : mode);
   uint32_t saved_r14 = cpu.r[14];
   cpu.r[14] = m26 ? arm_r15_26(&cpu, TRAP_ADDR(TRAP_RETURN)) : TRAP_ADDR(TRAP_RETURN);
@@ -334,7 +335,29 @@ static void swi_dispatch(Arm *s, uint32_t n) {
 static const char *fp_names[] = { "invalid operation", "division by zero", "overflow", "underflow", "inexact operation" };
 static const uint32_t fp_numbers[] = { 0, 2, 1, 3, 4 };
 
+/* A store into VIDC20 (nothing is mapped there): STR of a word or STM, given to the screen word by word and finished as
+ * the processor would, writeback and all, so that the program goes on after it. 0 for anything else. */
+static int vidc20_store(Arm *s, uint32_t pc) {
+  uint32_t ins = mem_rd32(pc), *R = s->r, rn = (ins >> 16) & 15;
+  if ((ins & 0x0C500000u) == 0x04000000u) {                           /* STR (a word) */
+    uint32_t rd = (ins >> 12) & 15, off = ins & 0xFFF;
+    if (ins & 0x02000000u) { if (ins & 0x70) return 0; off = R[ins & 15] << ((ins >> 7) & 31); }   /* (LSL alone) */
+    if (rd == 15 || rn == 15) return 0;
+    vidc20_write(R[rd]);
+    uint32_t a = (ins & 0x00800000u) ? R[rn] + off : R[rn] - off;
+    if (!(ins & 0x01000000u) || (ins & 0x00200000u)) R[rn] = a;
+  } else if ((ins & 0x0E500000u) == 0x08000000u) {                    /* STM, not the user bank's */
+    uint32_t list = ins & 0xFFFF, n = (uint32_t)__builtin_popcount(list);
+    if ((list & 0x8000) || rn == 15) return 0;
+    for (int i = 0; i < 15; i++) if (list >> i & 1) vidc20_write(R[i]);
+    if (ins & 0x00200000u) R[rn] = (ins & 0x00800000u) ? R[rn] + 4 * n : R[rn] - 4 * n;
+  } else return 0;
+  R[15] = pc + 4;
+  return 1;
+}
+
 void kernel_exception(Arm *s, int kind, uint32_t pc, uint32_t addr) {
+  if (kind == 0 && addr - VIDC20_BASE < 0x100000u && vidc20_store(s, pc)) return;
   /* A claimed processor vector: the exception goes to its claimant, as the processor would send it. A data abort's
    * status and address are in CP15's fault registers, as the MMU leaves them (a section translation fault: there is
    * nothing mapped there). */
@@ -411,8 +434,74 @@ static void escape_event(void) {
 
 void kernel_note_escape(void) { escape_event(); }
 
+/* The 100 Hz ticker, the vertical sync and the keyboard, as RISC OS's interrupts give them: TickerV's claimants once a
+ * centisecond (each centisecond gone by, up to ten at once), and while OS_Byte 14 has them enabled EventV with event 4
+ * at 60 Hz and with event 11 as each key or mouse button goes down (R1 1) or comes up (R1 0), R2 its low-level key
+ * number; in the IRQ mode, as an interrupt calls them. Made at safe points, as the sound's interrupt is: interrupts
+ * enabled, not inside a routine of ours. Only once a program has claimed TickerV or enabled one of the events
+ * (async_wanted); otherwise one test. */
+static int vector_call(uint32_t vec, uint32_t mode, err_t (*dflt)(void *), void *arg);
+static int async_wanted, ticker_claimed, in_async;
+static uint32_t events_on, ticked_cs;
+static uint64_t vsync_us;
+static void async_update(void) {
+  if (!ticker_claimed) ticked_cs = monotonic_cs();                 /* (counted from the first claim) */
+  ticker_claimed = vector_has_claimants(0x1C);
+  key_transitions_wanted = events_on >> 11 & 1;
+  async_wanted = ticker_claimed || (events_on & (1u << 4 | 1u << 11));
+}
+/* Internal key numbers (INKEY's) to the low-level ones the key transition event gives; bit 7 marks a number given. */
+#define L(n) (0x80 | (n))
+static const uint8_t low_level[128] = {
+  [3] = L(0x4C), [4] = L(0x3B), [5] = L(0x5E), [6] = L(0x58), [7] = L(0x61), [8] = L(0x60), [9] = L(0x70),
+  [10] = L(0x71), [11] = L(0x72), [16] = L(0x27), [17] = L(0x13), [18] = L(0x14), [19] = L(0x15), [20] = L(0x04),
+  [21] = L(0x18), [22] = L(0x07), [23] = L(0x1B), [25] = L(0x62), [26] = L(0x4A), [27] = L(0x37), [28] = L(0x0B),
+  [29] = L(0x0C), [30] = L(0x0A), [31] = L(0x0E), [32] = L(0x0D), [33] = L(0x28), [34] = L(0x29), [35] = L(0x2B),
+  [36] = L(0x17), [37] = L(0x2E), [38] = L(0x19), [39] = L(0x1A), [41] = L(0x63), [42] = L(0x38), [43] = L(0x39),
+  [44] = L(0x0F), [45] = L(0x10), [47] = L(0x1E), [48] = L(0x11), [49] = L(0x12), [50] = L(0x3E), [51] = L(0x2A),
+  [52] = L(0x16), [53] = L(0x2D), [54] = L(0x2F), [55] = L(0x30), [56] = L(0x31), [57] = L(0x59), [58] = L(0x4B),
+  [59] = L(0x3A), [60] = L(0x67), [61] = L(0x1F), [62] = L(0x20), [63] = L(0x21), [64] = L(0x5D), [65] = L(0x3C),
+  [66] = L(0x4F), [67] = L(0x3F), [68] = L(0x2C), [69] = L(0x42), [70] = L(0x43), [73] = L(0x47), [74] = L(0x23),
+  [76] = L(0x66), [77] = L(0x22), [78] = L(0x36), [79] = L(0x46), [81] = L(0x3D), [82] = L(0x50), [83] = L(0x40),
+  [84] = L(0x41), [85] = L(0x53), [86] = L(0x44), [87] = L(0x45), [88] = L(0x32), [89] = L(0x34), [91] = L(0x24),
+  [93] = L(0x1C), [96] = L(0x26), [97] = L(0x4E), [98] = L(0x5F), [99] = L(0x51), [100] = L(0x52), [101] = L(0x54),
+  [102] = L(0x55), [103] = L(0x56), [104] = L(0x57), [105] = L(0x35), [106] = L(0x65), [107] = L(0x5A),
+  [108] = L(0x5C), [112] = L(0x00), [113] = L(0x01), [114] = L(0x02), [115] = L(0x03), [116] = L(0x05),
+  [117] = L(0x06), [118] = L(0x08), [119] = L(0x09), [120] = L(0x33), [121] = L(0x64), [122] = L(0x48),
+  [123] = L(0x49), [124] = L(0x5B) };
+#undef L
+static void kernel_async(void) {
+  uint32_t mode = cpu.cpsr & 0x1F;
+  if (in_async || (cpu.cpsr & PSR_I) || arm_depth) return;
+  if (mode != MODE_USR && mode != MODE_SVC && mode != MODE_SYS && mode != MODE_USR26 && mode != MODE_SVC26) return;
+  uint32_t cs = monotonic_cs(), ticks = ticker_claimed ? cs - ticked_cs : 0;
+  struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+  uint64_t us = (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+  int frame = (events_on >> 4 & 1) && us - vsync_us >= 16667, key = key_transition_take();
+  if (!ticks && !frame && key < 0) return;
+  if (ticks > 10) ticks = 10;
+  ticked_cs = cs;
+  if (frame) vsync_us = us;
+  uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs);
+  uint32_t psr = cpu.cpsr;
+  in_async = 1;
+  cpu.cpsr |= PSR_I;
+  for (uint32_t i = 0; i < ticks; i++) vector_call(0x1C, MODE_IRQ, 0, 0);
+  if (frame) { cpu.r[0] = 4; vector_call(0x10, MODE_IRQ, 0, 0); }
+  for (; key >= 0; key = key_transition_take())
+    if ((low_level[key & 127] & 0x80) && (events_on >> 11 & 1)) {
+      cpu.r[0] = 11; cpu.r[1] = (uint32_t)key >> 7; cpu.r[2] = low_level[key & 127] & 0x7Fu;
+      vector_call(0x10, MODE_IRQ, 0, 0);
+    }
+  in_async = 0;
+  arm_set_mode(&cpu, psr & 0x1F);
+  memcpy(cpu.r, regs, sizeof regs);
+  cpu.cpsr = psr;
+}
+
 void kernel_poll(Arm *s) {
   (void)s;
+  if (async_wanted) kernel_async();
   /* With the screen up: show what was drawn, and hear the keyboard (Escape, INKEY's scans), every 20 ms or so. */
   if (screen_on) {
     static uint32_t last;
@@ -438,7 +527,13 @@ static err_t os_byte(void) {
     case 0:
       if (x == 0) return mkerr(0xF7, "RISC OS 5.30 (OSSys)");
       cpu.r[1] = 6; return 0;
-    case 4: case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 21: case 19: case 106: case 112: case 113:
+    case 13: case 14: {                                   /* disable, enable an event: R1 says whether it was on */
+      uint32_t bit = x < 32 ? 1u << x : 0;
+      cpu.r[1] = (events_on & bit) ? 1 : 0;
+      if (a == 14) events_on |= bit; else events_on &= ~bit;
+      async_update(); return 0;
+    }
+    case 4: case 9: case 10: case 11: case 12: case 15: case 21: case 19: case 106: case 112: case 113:
     case 114: case 118: case 120: case 138: case 153: case 202: case 225: case 226: case 227: case 228:
       cpu.r[1] = 0; return 0;
     case 70: cpu.r[1] = x == 127 || x == 1 ? 1 : 0; return 0;  /* the country: the UK's (1), the only one present */
@@ -1018,6 +1113,7 @@ static err_t os_vector(uint32_t n) {
   for (int i = nclaims - 1; i >= 0; i--)
     if (claims[i].vec == v && claims[i].code == c && claims[i].r12 == w) {
       memmove(claims + i, claims + i + 1, sizeof claims[0] * (size_t)(nclaims - i - 1)); nclaims--;
+      if (v == 0x1C) async_update();
       if (n == 0x20) return 0;
       break;
     }
@@ -1026,6 +1122,7 @@ static err_t os_vector(uint32_t n) {
   if (n == 0x47) { memmove(claims + 1, claims, sizeof claims[0] * (size_t)nclaims); claims[0].vec = v; claims[0].code = c; claims[0].r12 = w; }
   else { claims[nclaims].vec = v; claims[nclaims].code = c; claims[nclaims].r12 = w; }
   nclaims++;
+  if (v == 0x1C) async_update();
   return 0;
 }
 
@@ -1046,16 +1143,17 @@ int vector_has_claimants(uint32_t vec) {
  * to see the results (an emulator watching OS_CLI does): the default routine's return then pulls that, as RISC OS's
  * does. Returns 1 when the call was claimed, or the default routine ran so: its results are in cpu.r[] (an error as V
  * set and r0). Returns 0 when the caller is to do the default itself (no dflt given, nothing pushed). */
-int call_vector_through(uint32_t vec, err_t (*dflt)(void *), void *arg) {
+/* In the SVC mode, or for what an interrupt raises (TickerV, an event) the IRQ mode, as RISC OS calls them there. */
+static int vector_call(uint32_t vec, uint32_t mode, err_t (*dflt)(void *), void *arg) {
   uint32_t saved_pc = cpu.r[15], saved_mode = cpu.cpsr & 0x1F, saved_r12 = cpu.r[12];
-  arm_set_mode(&cpu, MODE_SVC);
+  arm_set_mode(&cpu, mode);
   uint32_t saved_r14 = cpu.r[14];
   cpu.r[13] -= 4; uint32_t slot = cpu.r[13]; mem_wr32(slot, TRAP_ADDR(TRAP_VEC_CLAIM));
   int claimed = 0;
   for (int i = nclaims - 1; i >= 0 && !claimed; i--) {
     if (claims[i].vec != vec) continue;
-    int m26 = is_mod26(claims[i].code);
-    arm_set_mode(&cpu, m26 ? MODE_SVC26 : MODE_SVC);
+    int m26 = is_code26(claims[i].code);
+    arm_set_mode(&cpu, m26 ? mode & ~0x10u : mode);
     cpu.r[12] = claims[i].r12; cpu.r[15] = claims[i].code;
     cpu.r[14] = m26 ? arm_r15_26(&cpu, TRAP_ADDR(TRAP_VEC_PASS)) : TRAP_ADDR(TRAP_VEC_PASS);
     vec_claimed = 0;
@@ -1069,7 +1167,7 @@ int call_vector_through(uint32_t vec, err_t (*dflt)(void *), void *arg) {
     err_t e = dflt(arg);
     if (e) { cpu.r[0] = e; cpu.cpsr |= PSR_V; } else cpu.cpsr &= ~PSR_V;
     uint32_t to = mem_rd32(cpu.r[13]); cpu.r[13] += 4;
-    arm_set_mode(&cpu, is_mod26(to) ? MODE_SVC26 : MODE_SVC);
+    arm_set_mode(&cpu, is_code26(to) ? mode & ~0x10u : mode);
     cpu.r[15] = to & (arm_is26(&cpu) ? PC26_MASK : ~3u);
     vec_claimed = 0;
     arm_run(&cpu);
@@ -1081,7 +1179,8 @@ int call_vector_through(uint32_t vec, err_t (*dflt)(void *), void *arg) {
   cpu.r[15] = saved_pc; cpu.r[12] = saved_r12;
   return claimed;
 }
-int call_vector(uint32_t vec) { return call_vector_through(vec, 0, 0); }
+int call_vector_through(uint32_t vec, err_t (*dflt)(void *), void *arg) { return vector_call(vec, MODE_SVC, dflt, arg); }
+int call_vector(uint32_t vec) { return vector_call(vec, MODE_SVC, 0, 0); }
 
 /* OS_ReadSysInfo 6: the kernel's words that others share (the C library's, the IRQ semaphore, the
  * monotonic time's) live in a page of ours; the rest are none. */
@@ -1289,7 +1388,9 @@ static err_t swi_os(uint32_t n) {
       uint32_t r = cpu.r[0] & 0xFF;
       if (r == 24) { cpu.r[1] = mem_mapped(cpu.r[1], cpu.r[2] - cpu.r[1]) ? 0x0F : 0; return 0; }
       if (r == 6 || r == 7 || r == 8) { cpu.r[1] = 0; cpu.r[2] = 0; return 0; }
-      if (r == 9) { cpu.r[1] = 0; return 0; }                /* a controller's address: none here (no IOC, no IOMD) */
+      /* A controller's address: VIDC20 (type 3), whose palette registers a store there sets (vidc20_store); no other
+       * (no IOC, no IOMD's own registers, no podules). */
+      if (r == 9) { cpu.r[1] = (cpu.r[1] & ~0xFFu) == 0x300 && !(cpu.r[1] & 0xFF) ? VIDC20_BASE : 0; return 0; }
       return mkerr(0x1E6, "OS_Memory %u not supported", r);
     }
     case 0x6C: return 0;

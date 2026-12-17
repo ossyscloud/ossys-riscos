@@ -28,6 +28,23 @@ int win_input(WinInput *e) {
 }
 static uint8_t held[128];             /* internal key numbers held down */
 
+/* Each key's going down and coming up, as internal key numbers (bit 7 down), kept for the key transition event while a
+ * program has it enabled. */
+int key_transitions_wanted;
+static uint8_t trans[64];
+static int ntrans;
+static void held_set(int k, int down) {
+  if (k < 0 || k >= 128) return;
+  if (key_transitions_wanted && held[k] != (uint8_t)down && ntrans < 64) trans[ntrans++] = (uint8_t)(k | (down ? 0x80 : 0));
+  held[k] = (uint8_t)down;
+}
+static void held_clear(void) { for (int k = 3; k < 128; k++) held_set(k, 0); memset(held, 0, sizeof held); }
+int key_transition_take(void) {
+  if (!ntrans) return -1;
+  int t = trans[0]; memmove(trans, trans + 1, (size_t)--ntrans);
+  return t;
+}
+
 static void key_put(int c) { if (win_wimp_mode) { ring_put(4, mouse_x, mouse_y, mouse_buttons, c); return; } if (nkeys < 256) keys[nkeys++] = c; }
 int key_take(void) {
   if (!nkeys) return -1;
@@ -107,7 +124,7 @@ static void buttons_from(uint32_t b, uint32_t mods) {
   int sel = (b & 1) != 0, menu = (b & 6) != 0;
   int ctrl = (mods & 2) != 0;
   mouse_buttons = (sel && !ctrl ? 4 : 0) | (menu ? 2 : 0) | (sel && ctrl ? 1 : 0);
-  held[9] = (uint8_t)((mouse_buttons & 4) != 0); held[10] = (uint8_t)((mouse_buttons & 2) != 0); held[11] = (uint8_t)((mouse_buttons & 1) != 0);
+  held_set(9, (mouse_buttons & 4) != 0); held_set(10, (mouse_buttons & 2) != 0); held_set(11, (mouse_buttons & 1) != 0);
 }
 
 int win_suppressed;
@@ -117,9 +134,9 @@ void (*win_poll_hook)(void);
 int win_key_code(const char *key, uint32_t mods) { return special_key(key, mods); }
 void win_key_state(const char *code, uint32_t mods, int down) {
   int k = code ? internal_of(code) : -1;
-  if (k >= 0) held[k] = (uint8_t)down;
+  if (k >= 0) held_set(k, down);
   held[0] = (mods & 1) != 0; held[1] = (mods & 2) != 0; held[2] = (mods & 4) != 0;
-  if (!code && !down) memset(held, 0, sizeof held);
+  if (!code && !down) held_clear();
 }
 
 int win_open(int w, int h, const char *title) {
@@ -174,7 +191,7 @@ void win_poll(int timeout_ms) {
     switch (ev->kind) {
       case OSSYS_DESKTOP_EVENT_KIND_KEY_DOWN: {
         int k = internal_of(e->code);
-        if (k >= 0) held[k] = 1;
+        if (k >= 0) held_set(k, 1);
         if (e->modifiers & 1) held[0] = 1;
         if (e->modifiers & 2) held[1] = 1;
         if (e->modifiers & 4) held[2] = 1;
@@ -185,7 +202,7 @@ void win_poll(int timeout_ms) {
       }
       case OSSYS_DESKTOP_EVENT_KIND_KEY_UP: {
         int k = internal_of(e->code);
-        if (k >= 0) held[k] = 0;
+        if (k >= 0) held_set(k, 0);
         held[0] = (e->modifiers & 1) != 0; held[1] = (e->modifiers & 2) != 0; held[2] = (e->modifiers & 4) != 0;
         break;
       }
@@ -206,7 +223,7 @@ void win_poll(int timeout_ms) {
         /* Closing the screen ends the task, as switching a single-tasking machine off would. */
         vdu_end();
         exit(0);
-      case OSSYS_DESKTOP_EVENT_KIND_FOCUS_OUT: memset(held, 0, sizeof held); break;
+      case OSSYS_DESKTOP_EVENT_KIND_FOCUS_OUT: held_clear(); break;
       default: break;
     }
   }
@@ -225,6 +242,6 @@ void win_present(const uint32_t *rgbx, int stride, int x, int y, int w, int h) {
 int win_wait_frame(int ms) { (void)ms; return 1; }
 void win_set_title(const char *title) { (void)title; }
 void win_close(void) {}
-void win_poll(int timeout_ms) { (void)timeout_ms; (void)key_put; (void)ring_put; }
+void win_poll(int timeout_ms) { (void)timeout_ms; (void)key_put; (void)ring_put; (void)held_clear; }
 
 #endif

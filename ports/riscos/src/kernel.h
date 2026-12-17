@@ -251,5 +251,12 @@ void fs_catalogue(const char *dir, void (*line)(const char *));
 err_t serve_open_dir(const char *name);              /* *Filer_OpenDir: a viewer of OSSys's Filer on a directory or in an archive */
 void serve_pump(void);                               /* answers what ServedFS asks of the archives served, from Wimp_Poll */
 extern int task_is26, oneshot;
+/* Whether code is 26-bit: a 26-bit module's, or a 26-bit task's own in its application space (a handler it gave: a
+ * vector's claimant, a linear sound handler, a sort's comparison; a C program's under the 26-bit shim, enter26_lo to
+ * enter26_hi), entered in the 26-bit privileged modes as RISC OS 3 entered it, so that its MOVS pc, lr and LDM ^ keep
+ * the mode as they did there. */
+static inline int is_code26(uint32_t a) {
+  return is_mod26(a) || a - cpu.enter26_lo < cpu.enter26_hi - cpu.enter26_lo || (task_is26 && a - APP_BASE < app_end - APP_BASE);
+}
 
 #endif

@@ -270,6 +270,55 @@ describe.skipIf(!haveGcc || !haveModules)("26-bit modules (built natively)", () 
       rmSync(dir, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it("stands in for GameModes, lists modes, has VIDC20, the ticker and events, 26-bit handlers, and names outside $", () => {
+    const dir = mkdtempSync(join(tmpdir(), "riscos-gm-"));
+    try {
+      writeFileSync(join(dir, "t,feb"), "RMEnsure GameModes 1.00 Echo absent\nRMKill GameModes\nBASIC -quit $.b\n");
+      // OS_ScreenMode 2 one entry at a time, as a game looks for its mode, until R2 comes back 0; then counted.
+      // VIDC20 where OS_Memory 9 says: its palette pointer, then an entry (green), read back as VDU 19 sets it.
+      // A counter on TickerV and on EventV with the vertical sync enabled, for a fifth of a second; the pointer from
+      // the graphics origin (OS_Word 21 6).
+      writeFileSync(join(dir, "b,ffb"), [
+        "DIM b% 256:f%=0:i%=0",
+        'REPEAT:SYS "OS_ScreenMode",2,,i%,,,,b%,256 TO ,,r%:IF r% THEN IF b%!8=800 AND b%!12=600 AND b%!16=5 AND b%!4=1 THEN f%+=1',
+        "i%+=1:UNTIL r%=0",
+        'SYS "OS_ScreenMode",2,,0,,,,0,0 TO ,,c%,,,,,s%',
+        'PRINT f%;" ";c%=i%-1;" ";s%=-28*c%',
+        "DIM h% 64,n% 8:n%!0=0:n%!4=0:P%=h%",
+        "[OPT 0:STMFD r13!,{r0}:LDR r0,[r12]:ADD r0,r0,#1:STR r0,[r12]:LDMFD r13!,{r0}:MOV pc,r14:]",
+        'SYS "OS_Claim",&1C,h%,n%:SYS "OS_Claim",&10,h%,n%+4:SYS "OS_Byte",14,4:T%=TIME:REPEAT:UNTIL TIME>T%+20',
+        'SYS "OS_Byte",13,4:SYS "OS_Release",&1C,h%,n%:SYS "OS_Release",&10,h%,n%+4',
+        'VDU 29,100;50;:?b%=6:SYS "OS_Word",21,b%:PRINT n%!0>10;" ";n%!4>5;" ";b%!1',
+        'MODE 28:SYS "OS_Memory",9,&300 TO ,a%:!a%=&10000005:!a%=&FF00:SYS "OS_ReadPalette",5,16 TO ,,p%:PRINT ~a%;" ";~p%',
+      ].join("\n") + "\n");
+      const r = runNative(dir, ["Obey", "t"]);
+      expect(r.stderr).toBe("");
+      expect(r.stdout.replace(/Program renumbered\n/g, "")).toMatch(/ +1 +-1 +-1\n +-1 +-1 +-3211364\n[^]*3400000 FF0010\n$/);
+      // A 26-bit program's UserV claimant, called by OS_CallAVector, reads the mode from R15: SVC26 (3), as RISC OS 3
+      // entered it, not the 32-bit SVC mode (whose R15 has no mode bits).
+      writeFileSync(join(dir, "a,ffb"), [
+        "DIM c% 256:FOR p%=4 TO 6 STEP 2:P%=&8000:O%=c%",
+        '[OPT p%:MOV r0,#0:ADR r1,h:MOV r2,#0:SWI "OS_Claim":MOV r9,#0:SWI "OS_CallAVector"',
+        'MOV r0,#0:ADR r1,h:MOV r2,#0:SWI "OS_Release":LDR r0,m:ADD r0,r0,#48:SWI "OS_WriteC":SWI "OS_NewLine":SWI "OS_Exit"',
+        ".m:EQUD 7:.h:MOV r10,pc:AND r10,r10,#3:STR r10,m:MOV pc,r14:]:NEXT",
+        'SYS "OS_File",10,"$.p",&FF8,,c%,O%',
+      ].join("\n") + "\n");
+      expect(runNative(dir, ["BASIC", "-quit", "$.a"]).stderr).toBe("");
+      expect(runNative(dir, ["Run", "$.p"], { RISCOS_26BIT: "1" }).stdout).toBe("3\n");
+      // Outside $, an application's Obey$Dir is RISC OS components after "Unix:/", a '.' before its leaf.
+      const out = mkdtempSync(join(tmpdir(), "riscos-gmo-"));
+      try {
+        mkdirSync(join(out, "!Ap"));
+        writeFileSync(join(out, "!Ap", "!Run,feb"), "Echo <Obey$Dir>\n");
+        expect(runNative(dir, ["-run", join(out, "!Ap", "!Run,feb")]).stdout).toBe(`Unix:/${join(out, "!Ap").slice(1).split("/").join(".")}\n`);
+      } finally {
+        rmSync(out, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
 
 // A Draw file made here: a red triangle outlined in black, a blue shape of Bézier curves, a thick green line.

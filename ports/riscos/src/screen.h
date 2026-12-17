@@ -75,6 +75,8 @@ void vdu_gwindow(int *x0, int *y0, int *x1, int *y1);  /* the graphics window, p
 void vdu_set_gwindow(int x0, int y0, int x1, int y1, int ox, int oy);  /* it and the origin set again as read */
 uint32_t vdu_fg(void);                                 /* the graphics foreground's pixel value */
 void screen_entry(void);
+#define VIDC20_BASE 0x03400000u                         /* where a Risc PC's VIDC20 is (OS_Memory 9), 1 MiB */
+void vidc20_write(uint32_t v);                        /* a word stored there: the palette's registers */
 err_t save_block_typed(const char *name, uint32_t type, uint32_t start, uint32_t end);
 err_t wimp_read_pix_trans(void);
 
@@ -110,6 +112,8 @@ void win_key_state(const char *code, uint32_t mods, int down);  /* keys held (co
 int win_input(WinInput *e);                              /* raw input for a Wimp task's screen, or 0 */
 int key_take(void);                                     /* a key from the window's buffer, or -1 */
 int key_held(int internal);                             /* an internal key number (INKEY -n is n-1) */
+extern int key_transitions_wanted;                      /* keep each key's going down and up, */
+int key_transition_take(void);                          /* given here, oldest first: an internal number, bit 7 down; or -1 */
 extern int mouse_x, mouse_y, mouse_buttons;             /* OS units from the screen's bottom left; 4 select, 2 menu, 1 adjust */
 extern uint32_t mouse_time;
 extern int win_closed;

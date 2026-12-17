@@ -127,6 +127,11 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
   # which the Filer reads when a viewer first shows the directory (in place of reading each application's !Boot in the
   # browser); only the file types it opens go in the !Boot, so the desktop's start loads none of their sprites. One that
   # cannot be read in time is left without them.
+  # (For the awk below: swap(s, a, b) puts b for each a in s; paths(s, from, to) puts the host directory to for from,
+  # as a host path and as the personality names it outside $, Unix:/ and the components as RISC OS's, dots as '/'.)
+  ro_paths='function swap(s, a, b,   i, o) { o = ""; while ((i = index(s, a)) > 0) { o = o substr(s, 1, i - 1) b; s = substr(s, i + length(a)) } return o s }
+    function ro(p,   n, c, i, o) { n = split(substr(p, 2), c, "/"); o = "Unix:/"; for (i = 1; i <= n; i++) { gsub(/\./, "/", c[i]); o = o (i > 1 ? "." : "") c[i] } return o }
+    function paths(s, a, b) { return swap(swap(s, a, b), ro(a), ro(b)) }'
   if [ -n "$own_apps" ]; then
     if [ ! -d "$own_apps" ]; then
       echo "riscos: OSSYS_RISCOS_APPS ($own_apps) is not a directory: no applications of its added" >&2
@@ -143,8 +148,8 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
         mkdir -p "$into"
         if timeout 20 "$native" --boot "$app" "$work/Sprites/added.lines" --into "$into" >/dev/null 2>&1; then
           APP="$image/riscos/$rel" FROM="$sys" TO="$image" awk '
-            function swap(s, a, b,   i, o) { o = ""; while ((i = index(s, a)) > 0) { o = o substr(s, 1, i - 1) b; s = substr(s, i + length(a)) } return o s }
-            { print swap(swap($0, "$APP", ENVIRON["APP"]), ENVIRON["FROM"], ENVIRON["TO"]) }' "$work/Sprites/added.lines" > "$work/Sprites/added.real"
+            '"$ro_paths"'
+            { print paths(swap($0, "$APP", ENVIRON["APP"]), ENVIRON["FROM"], ENVIRON["TO"]) }' "$work/Sprites/added.lines" > "$work/Sprites/added.real"
           { echo "# ${app##*/}"; cat "$work/Sprites/added.real"; } >> "${app%/*}/.filer-boot"
           if grep -q '^filer type ' "$work/Sprites/added.real"; then
             { echo "# $rel"; grep '^filer type ' "$work/Sprites/added.real"; } >> "$boot/!Boot"
@@ -187,8 +192,8 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
           env "${res[@]}" timeout 20 "$native" -vars "$run/vars" -loaded "$run/loaded" -run "$run/predesk,feb" >/dev/null 2>&1 \
             || echo "riscos: Resources/PreDesk: not all of it could be loaded or run" >&2
         fi
-        swap='function swap(s, a, b,   i, o) { o = ""; while ((i = index(s, a)) > 0) { o = o substr(s, 1, i - 1) b; s = substr(s, i + length(a)) } return o s }
-          { print swap(swap($0, ENVIRON["FROM"], ENVIRON["TO"]), ENVIRON["SYSFROM"], ENVIRON["SYSTO"]) }'
+        swap=''"$ro_paths"'
+          { print paths(paths($0, ENVIRON["FROM"], ENVIRON["TO"]), ENVIRON["SYSFROM"], ENVIRON["SYSTO"]) }'
         LC_ALL=C sort "$run/base" > "$run/base.sorted"
         LC_ALL=C sort "$run/vars" | LC_ALL=C comm -13 "$run/base.sorted" - \
           | grep -Eiv '^[0-9]+ (Obey\$Dir|Wimp\$Scrap|Wimp\$ScrapDir|Choices\$Write|Choices\$Path|Sys\$ReturnCode|Sys\$RCLimit) ' \
@@ -208,7 +213,7 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
       # (Run$Path, a resource's) goes in !Boot/Variables, taken at every start. A variable two applications set
       # differently is listed. Values naming the throwaway choices or scrap directories are left out.
       # (The tree is reached through a link of a name with no dot in it, as the image's own has none: RISC OS names of
-      # the build's paths, Unix:<directory>.<leaf>, then become the image's by changing the link's path alone.)
+      # the build's paths, Unix:/ and their components, then become the image's by changing the link's path alone.)
       av=$(mktemp -d /tmp/riscos-appvars-XXXXXX) avsys=$(mktemp -d /tmp/riscos-appsys-XXXXXX)
       ln -s "$sys" "$avsys/s"
       mkdir -p "$av/home"
@@ -226,13 +231,13 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
         app_boots=$((app_boots + 1))
       done < <(find "$sys/riscos" -mindepth 1 -path "$sys/riscos/!Boot" -prune -o -path "$sys/riscos/Resources" -prune -o -type d -name '!*' -prune -print0 | LC_ALL=C sort -z)
       AV="$av" RES="${res_run:-/nonexistent/}" SYS="$avsys/s" IMG="$image" BUILD="$ports" awk -F '\t' '
-        function swap(s, a, b,   i, o) { o = ""; while ((i = index(s, a)) > 0) { o = o substr(s, 1, i - 1) b; s = substr(s, i + length(a)) } return o s }
+        '"$ro_paths"'
         BEGIN { while ((getline l < (ENVIRON["AV"] "/start")) > 0) { split(l, w, " "); before[tolower(w[2])] = 1 } }
         {
           line = $2; split(line, w, " "); name = w[2]
           if (tolower(name) ~ /^(obey\$dir|wimp\$scrap|wimp\$scrapdir|choices\$write|choices\$path|sys\$returncode|sys\$rclimit)$/) next
-          line = swap(swap(line, ENVIRON["RES"] "/Resources", ENVIRON["IMG"] "/riscos/Resources"), ENVIRON["SYS"], ENVIRON["IMG"])
-          if (index(line, "/tmp/riscos-") || index(line, ENVIRON["BUILD"]) || index(line, "/workspace./")) { dropped++; print $1 ": " line > (ENVIRON["AV"] "/dropped-lines"); next }
+          line = paths(paths(line, ENVIRON["RES"] "/Resources", ENVIRON["IMG"] "/riscos/Resources"), ENVIRON["SYS"], ENVIRON["IMG"])
+          if (index(line, "/tmp/riscos-") || index(line, "Unix:/tmp.riscos-") || index(line, ENVIRON["BUILD"]) || index(line, ro(ENVIRON["BUILD"])) || index(line, "/workspace./")) { dropped++; print $1 ": " line > (ENVIRON["AV"] "/dropped-lines"); next }
           k = tolower(name); value = substr(line, length(w[1]) + length(name) + 3)
           if (k in last && last[k] != value && !(k in clash)) clash[k] = by[k]
           if (k in clash && index(" " clash[k] ", ", " " $1 ", ") == 0) clash[k] = clash[k] ", " $1

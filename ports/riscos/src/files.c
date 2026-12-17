@@ -115,7 +115,9 @@ static void ro_leaf(const char *host, char *out, int size) {
 }
 
 /* A host path as a RISC OS name, as the Wimp's messages carry one: under the root "$." and its components (their
- * suffixes gone, dots as slashes); elsewhere "Unix:" and the host directory, then the leaf. */
+ * suffixes gone, dots as slashes); elsewhere "Unix:/" and the components likewise (Unix:/usr.share.Leaf), so that the
+ * directory of any name (up to its last '.', where a program finds its Obey$Dir's leaf) is a RISC OS name too. When
+ * the first component has a dot itself, "Unix:" and the host directory, then the leaf. */
 void fs_ro_name(const char *host, char *out, int size) {
   size_t rl = strlen(fs_root);
   while (rl > 1 && fs_root[rl - 1] == '/') rl--;
@@ -136,6 +138,18 @@ void fs_ro_name(const char *host, char *out, int size) {
   }
   const char *s = strrchr(host, '/');
   if (!s) { snprintf(out, (size_t)size, "%s", host); return; }
+  const char *p = host; while (*p == '/') p++;
+  if (host[0] == '/' && *p && !memchr(p, '.', strcspn(p, "/"))) {
+    int o = snprintf(out, (size_t)size, "Unix:/");
+    for (int first = 1; *p && o < size - 1; first = 0) {
+      size_t n = strcspn(p, "/"); char comp[256]; if (n >= sizeof comp) n = sizeof comp - 1;
+      memcpy(comp, p, n); comp[n] = 0;
+      ro_leaf(comp, leaf, sizeof leaf);
+      o += snprintf(out + o, (size_t)(size - o), "%s%s", first ? "" : ".", leaf);
+      p += n; while (*p == '/') p++;
+    }
+    return;
+  }
   ro_leaf(s + 1, leaf, sizeof leaf);
   /* "Unix:" takes the host directory up to the last '/' before the first '.': a directory with a dot in its name
    * (/tmp/served/a.zip) goes after it as RISC OS names, from the one before it (Unix:/tmp/served.a/zip.leaf). */

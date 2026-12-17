@@ -1146,6 +1146,33 @@ static void exported_hline(void) {
   note_damage(x0, y, x1, y);
 }
 
+/* OS_ScreenMode 2, as RISC OS 5's ScreenModes answers it from its mode file: an entry for each resolution and depth
+ * the screen can show. R2 the entries to pass over; R6 a block (0 to count), R7 its size; on exit R1 0 (claimed), R2
+ * past the last given, R6 past it, R7 what is left (with R6 0, less what the whole list needs); with none left to
+ * give, R2 0, which callers take as the end (one at a time, asking from 0 up), and R1 Service_EnumerateScreenModes,
+ * unclaimed. Each entry is
+ * format 0: its size, flags 1, x and y in pixels, log2 of the bits a pixel, the frame rate, a name (empty). */
+static void enumerate_modes(void) {
+  static const short res[][2] = { {320,200}, {320,240}, {320,256}, {640,200}, {640,256}, {640,400}, {640,480}, {640,512},
+    {800,600}, {1024,768}, {1152,864}, {1280,720}, {1280,960}, {1280,1024}, {1600,1200}, {1920,1080}, {2560,1440} };
+  uint32_t skip = cpu.r[2], at = cpu.r[6], left = cpu.r[7], index = 0;
+  for (unsigned r = 0; r < sizeof res / sizeof res[0]; r++)
+    for (int b = 5; b >= 0; b--) {
+      if ((uint64_t)res[r][0] * res[r][1] << b >> 3 > SCREEN_MAX) continue;
+      if (index++ < skip) continue;
+      if (at) {
+        if (left < 28) { index--; goto done; }
+        uint32_t e[7] = { 28, 1, (uint32_t)res[r][0], (uint32_t)res[r][1], (uint32_t)b, 60, 0 };
+        for (int i = 0; i < 7; i++) mem_wr32(at + 4u * (uint32_t)i, e[i]);
+        at += 28;
+      }
+      left -= 28;
+    }
+done:
+  if (index <= skip) { cpu.r[1] = 0x8D; cpu.r[2] = 0; return; }   /* none left: R2 0, the service unclaimed (the end) */
+  cpu.r[1] = 0; cpu.r[2] = index; cpu.r[6] = at; cpu.r[7] = left;
+}
+
 /* ------------------------------------------------------------------------------------------------ SWIs */
 
 err_t swi_screen(uint32_t n) {
@@ -1218,7 +1245,7 @@ err_t swi_screen(uint32_t n) {
       switch (cpu.r[0]) {
         case 0: { Mode m; err_t e = mode_from_spec(cpu.r[1], &m); if (e) return e; target_screen(); e = set_mode(&m); if (e) return e; screen_activate(); return 0; }
         case 1: cpu.r[1] = cur_mode.number >= 0 ? (uint32_t)cur_mode.number : 28; return 0;
-        case 2: cpu.r[2] = 0; cpu.r[7] = 0; return 0;
+        case 2: enumerate_modes(); return 0;
         case 7: cpu.r[1] = 1; return 0;
         case 8: case 9: case 10: case 11: case 12: return 0;
         case 13: {                                       /* a mode string to a selector */
@@ -1262,6 +1289,20 @@ err_t swi_screen(uint32_t n) {
     case 0x2E: return swi_spriteop();
   }
   return mkerr(0x1E6, "SWI &%X not known", n);
+}
+
+/* A word a program stores into VIDC20 itself, as old programs set the palette on a Risc PC: its top four bits choose
+ * the register. The palette's pointer (1) and its entries (0, red in the low byte, the pointer moving on), the border
+ * (4) are kept as VDU 19 keeps them; the cursor's colours and the timing and sound registers are let be. */
+void vidc20_write(uint32_t v) {
+  static int index;
+  switch (v >> 28) {
+    case 0: pal[index] = (v & 0xFFFFFFu) << 8; index = (index + 1) & 255; break;
+    case 1: index = (int)(v & 255); return;
+    case 4: border = (v & 0xFFFFFFu) << 8; return;
+    default: return;
+  }
+  if (screen_on && cur_mode.log2bpp <= 3) screen_damage(0, 0, cur_mode.xres - 1, cur_mode.yres - 1);
 }
 
 /* The kernel's private entries in guest memory: the horizontal line routine, called with BL. */
@@ -1370,7 +1411,12 @@ err_t screen_osword(uint32_t a, uint32_t b, int *handled) {
       int16_t w[4] = { (int16_t)(v.px[1] - v.ox), (int16_t)(v.py[1] - v.oy), (int16_t)(v.px[0] - v.ox), (int16_t)(v.py[0] - v.oy) };
       mem_write(b, w, 8); return 0;
     }
-    case 21: return 0;                            /* the pointer: OSSys's own */
+    case 21:                                      /* the pointer, OSSys's own: its position read (4 the mouse's, 6 its own) */
+      if (mem_rd8(b) == 4 || mem_rd8(b) == 6) {    /* from the graphics origin, as OS_Mouse */
+        int x = mouse_x - v.ox, y = mouse_y - v.oy;
+        mem_wr8(b + 1, (uint8_t)x); mem_wr8(b + 2, (uint8_t)(x >> 8)); mem_wr8(b + 3, (uint8_t)y); mem_wr8(b + 4, (uint8_t)(y >> 8));
+      }
+      return 0;
     default: *handled = 0; return 0;
   }
 }
