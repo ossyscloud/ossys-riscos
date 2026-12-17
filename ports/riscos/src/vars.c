@@ -572,8 +572,10 @@ void vars_load(const char *path) {
   fclose(f);
 }
 
-/* Variables as text, a line each, "<type> <name> <value>" (code variables, and values holding a line's end, left
- * out): what the build's run of the resources' boot files left (riscos -vars), and those set from it at a start. */
+/* Variables as text, a line each, "<type> <name> <value>" (code variables left out, and one whose value holds a line's
+ * end named alone, "#held <name>", which is not read back: the build still sees that it was set, an alias of a file
+ * type whose command is several lines among them): what the build's run of the resources' boot files left (riscos
+ * -vars), and those set from it at a start. */
 int vars_save_text(const char *path) {
   FILE *f = fopen(path, "w");
   if (!f) return -1;
@@ -585,7 +587,8 @@ int vars_save_text(const char *path) {
     int now = 0;
     if (v->type == VT_MACRO) for (const char *p = v->value; *p && !now; p++) now = !strncasecmp(p, "<Obey$Dir>", 10);
     value_of(v, val, sizeof val, now);
-    if (strchr(val, '\n') || strchr(val, '\r') || strchr(v->name, ' ')) continue;
+    if (strchr(v->name, ' ')) continue;
+    if (strchr(val, '\n') || strchr(val, '\r')) { fprintf(f, "#held %s\n", v->name); continue; }
     fprintf(f, "%d %s %s\n", now ? VT_STRING : v->type, v->name, val);
   }
   return fclose(f);

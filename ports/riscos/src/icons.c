@@ -6,6 +6,8 @@
  *                                         type` for each file type it runs (Alias$@RunType_xxx), by `riscos -open`
  *   riscos --boot <application> <file> --into <directory>
  *                                         the same, the sprites converted into <directory>/1, /2 ... (the image's build)
+ *   riscos --boot <application> <file> --types <variables>
+ *                                         the same, the file types those a run of its !Boot set (types_from, below)
  * Nothing of the !Boot is run: Set, SetMacro and IconSprites are read (an "If "<X>"="" Then" before one too), the rest
  * is left for the task, which runs the whole file when the application starts. A sprite file is converted once: its
  * PNGs are kept in /tmp/riscos-icons, under a name made of its path, size and time.
@@ -131,7 +133,8 @@ int sprite_file_to_pngs(const uint8_t *b, size_t n, const char *dir, const char 
   for (uint32_t k = 0; k < count && at + 44 <= (uint32_t)n; k++) {
     const uint8_t *s = b + at; uint32_t next = rd(s);
     char name[13]; int l = 0;
-    for (; l < 12 && s[4 + l] > ' ' && s[4 + l] < 127 && s[4 + l] != '/'; l++) name[l] = (char)tolower(s[4 + l]);
+    /* (A '/' in a RISC OS name stands for a dot: "!notes/txt" is the sprite of an application !Notes.txt.) */
+    for (; l < 12 && s[4 + l] > ' ' && s[4 + l] < 127; l++) name[l] = s[4 + l] == '/' ? '.' : (char)tolower(s[4 + l]);
     name[l] = 0;
     int w, h; uint8_t *rgba = l && name[0] != '.' ? sprite_rgba(s, (size_t)n - at, &w, &h) : 0;
     if (rgba) {
@@ -277,6 +280,26 @@ static void icon_sprites(const char *app, const char *name, FILE *out) {
   }
 }
 
+/* A file type the application runs, as a `filer type` line (none for a type the Filer shows as OSSys's own). */
+static void claim(FILE *out, unsigned type) {
+  if (!filer_own(type)) fprintf(out, "filer type %03x /usr/bin/riscos -open \"$APP\"\n", type);
+  /* An archiver's types that OSSys names by their extensions too, a zip (Archive, &DDC, before RISC OS 5's Zip,
+   * &A91) and a tar file (&C46), are OSSys's own archives' (archivefs) unless the user asks for the archiver to
+   * open them: RISCOS_ARCHIVES=1 in the environment (set in their !Boot). Typed names (,ddc) are its anyway. */
+  const char *ext = type == 0xDDC || type == 0xA91 ? "zip" : type == 0xC46 ? "tar" : 0;
+  const char *want = getenv("RISCOS_ARCHIVES");
+  if (ext && want && !strcmp(want, "1")) fprintf(out, "filer type %s /usr/bin/riscos -open \"$APP\"\n", ext);
+}
+static unsigned run_type(const char *name) {
+  unsigned type; char end;
+  return !strncasecmp(name, "Alias$@RunType_", 15) && strlen(name) == 18 && sscanf(name + 15, "%3x%c", &type, &end) == 1 ? type : ~0u;
+}
+
+/* With --types <file>, the types are those of the variables a run of the !Boot set (riscos -vars, one "<kind> <name>
+ * <value>" a line: the build gives those its run of the application's !Boot set or changed), as RISC OS's Filer has them
+ * once it has seen the application, in place of those read from its Set lines. */
+static const char *types_from;
+
 static int boot(const char *app, const char *outfile) {
   char path[2100], line[1024], sprites_done = 0;
   FILE *out = fopen(outfile, "w"); if (!out) { perror(outfile); return 1; }
@@ -306,16 +329,8 @@ static int boot(const char *app, const char *outfile) {
     if (!strcasecmp(cmd, "Set") || !strcasecmp(cmd, "SetMacro")) {
       if (!strcasecmp(cmd, "Set")) expand(rest, v, sizeof v); else snprintf(v, sizeof v, "%s", rest);
       set(a, v);
-      unsigned type;
-      if (!strncasecmp(a, "Alias$@RunType_", 15) && strlen(a) == 18 && sscanf(a + 15, "%3x", &type) == 1) {
-        if (!filer_own(type)) fprintf(out, "filer type %03x /usr/bin/riscos -open \"$APP\"\n", type);
-        /* An archiver's types that OSSys names by their extensions too, a zip (Archive, &DDC, before RISC OS 5's Zip,
-         * &A91) and a tar file (&C46), are OSSys's own archives' (archivefs) unless the user asks for the archiver to
-         * open them: RISCOS_ARCHIVES=1 in the environment (set in their !Boot). Typed names (,ddc) are its anyway. */
-        const char *ext = type == 0xDDC || type == 0xA91 ? "zip" : type == 0xC46 ? "tar" : 0;
-        const char *want = getenv("RISCOS_ARCHIVES");
-        if (ext && want && !strcmp(want, "1")) fprintf(out, "filer type %s /usr/bin/riscos -open \"$APP\"\n", ext);
-      }
+      unsigned type = run_type(a);
+      if (type != ~0u && !types_from) claim(out, type);
     } else if (!strcasecmp(cmd, "IconSprites")) {
       expand(a, v, sizeof v);
       icon_sprites(app, v, out);
@@ -325,6 +340,13 @@ static int boot(const char *app, const char *outfile) {
   if (f) fclose(f);
   /* With no !Boot, or one that loads no sprites, the Filer does as RISC OS's does: the !Sprites beside it. */
   if (!sprites_done) icon_sprites(app, "\1.!Sprites", out);
+  FILE *t = types_from ? fopen(types_from, "r") : 0;
+  if (types_from && !t) { perror(types_from); fclose(out); return 1; }
+  while (t && fgets(line, sizeof line, t)) {
+    char name[64]; unsigned type;
+    if (sscanf(line, "%*s %63s", name) == 1 && (type = run_type(name)) != ~0u) claim(out, type);
+  }
+  if (t) fclose(t);
   return fclose(out) ? 1 : 0;
 }
 
@@ -334,8 +356,15 @@ int icons_main(int argc, char **argv) {
     if (n < 0) fprintf(stderr, "riscos: %s is not a sprite file\n", argv[2]);
     return n < 0;
   }
-  if (argc == 6 && !strcmp(argv[1], "--boot") && !strcmp(argv[4], "--into")) { into = argv[5]; mkdir(into, 0755); return boot(argv[2], argv[3]); }
-  if (argc == 4 && !strcmp(argv[1], "--boot")) return boot(argv[2], argv[3]);
-  fprintf(stderr, "usage: riscos --sprites <file> <directory> | riscos --boot <application> <file> [--into <directory>]\n");
+  if (argc >= 4 && !(argc & 1) && !strcmp(argv[1], "--boot")) {
+    int k = 4;
+    for (; k + 1 < argc; k += 2) {
+      if (!strcmp(argv[k], "--into") && !into) { into = argv[k + 1]; mkdir(into, 0755); }
+      else if (!strcmp(argv[k], "--types") && !types_from) types_from = argv[k + 1];
+      else break;
+    }
+    if (k == argc) return boot(argv[2], argv[3]);
+  }
+  fprintf(stderr, "usage: riscos --sprites <file> <directory> | riscos --boot <application> <file> [--into <directory>] [--types <variables>]\n");
   return 2;
 }

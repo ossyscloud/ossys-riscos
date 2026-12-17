@@ -162,13 +162,16 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
         mkdir -p "$run/home"
         env "${res[@]}" timeout 20 "$native" -vars "$run/base" Echo >/dev/null 2>&1 || true
         cp "$run/base" "$run/vars"
-        : > "$run/loaded"
+        : > "$run/loaded"; : > "$run/set"; : > "$run/failed"
         booted=0
         while IFS= read -r -d '' r; do
           [ -f "$r/!Boot,feb" ] || continue
           pool=$(pool_of "Resources/${r##*/}"); mkdir -p "${pool%/*}"
+          LC_ALL=C sort "$run/vars" > "$run/before"
           env "${res[@]}" timeout 20 "$native" -vars "$run/vars" -loaded "$run/loaded" -sprites "$pool" -run "$r/!Boot,feb" >/dev/null 2>&1 \
-            || echo "riscos: Resources/${r##*/}: its !Boot ended with an error or did not end in time: what it had set by then is kept" >&2
+            || { echo "riscos: Resources/${r##*/}: its !Boot ended with an error or did not end in time: what it had set by then is kept" >&2; echo "Resources/${r##*/}" >> "$run/failed"; }
+          # (What each set or changed, for the file types it runs, below.)
+          LC_ALL=C sort "$run/vars" | LC_ALL=C comm -13 "$run/before" - | sed "s|^|Resources/${r##*/}\t|" >> "$run/set"
           booted=$((booted + 1))
         done < <({ [ ! -d "$run/Resources/!System" ] || printf '%s\0' "$run/Resources/!System"; find "$run/Resources" -mindepth 1 -maxdepth 1 -type d -name '!*' ! -name '!System' -print0 | LC_ALL=C sort -z; })
         if [ -d "$run/Resources/PreDesk" ]; then
@@ -183,7 +186,7 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
         swap=''"$ro_paths"'
           { print paths(paths($0, ENVIRON["FROM"], ENVIRON["TO"]), ENVIRON["SYSFROM"], ENVIRON["SYSTO"]) }'
         LC_ALL=C sort "$run/base" > "$run/base.sorted"
-        LC_ALL=C sort "$run/vars" | LC_ALL=C comm -13 "$run/base.sorted" - \
+        LC_ALL=C sort "$run/vars" | LC_ALL=C comm -13 "$run/base.sorted" - | grep -v '^#' \
           | grep -Eiv '^[0-9]+ (Obey\$Dir|Wimp\$Scrap|Wimp\$ScrapDir|Choices\$Write|Choices\$Path|Sys\$ReturnCode|Sys\$RCLimit) ' \
           | FROM="$run/Resources" TO="$image/riscos/Resources" SYSFROM="$sys/system" SYSTO="$image/system" awk "$swap" > "$boot/Variables"
         # (And where they are, as RISC OS's boot sets it for !Boot.Resources: some applications look there by name.)
@@ -209,7 +212,8 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
       avenv=(RISCOS_CHOICES="$av/choices" RISCOS_SCRAP="$av/scrap" RISCOS_MODULES="$avsys/s/system/System/Modules" RISCOS_ROOT="$av/home" RISCOS_SHADOW_TREE="$avsys/s" RISCOS_APPVARS=)
       if [ -n "${res_run:-}" ]; then cp "$res_run/vars" "$av/vars"; else env "${avenv[@]}" timeout 20 "$native" -vars "$av/vars" Echo >/dev/null 2>&1 || true; fi
       LC_ALL=C sort "$av/vars" > "$av/start"
-      : > "$av/set"
+      : > "$av/set"; : > "$av/booted"
+      cp "$av/vars" "$av/vars0"
       app_boots=0 app_failed=0 started=$SECONDS
       while IFS= read -r -d '' app; do
         [ -f "$app/!Boot,feb" ] && [ -n "$(find "$app" -mindepth 1 -maxdepth 1 -iname '!run,feb' -print -quit)" ] || continue
@@ -218,6 +222,7 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
         pool=$(pool_of "$rel"); mkdir -p "${pool%/*}"
         env "${avenv[@]}" timeout 10 "$native" -vars "$av/vars" -sprites "$pool" -run "$avsys/s/riscos/$rel/!Boot,feb" >/dev/null 2>&1 || app_failed=$((app_failed + 1))
         LC_ALL=C sort "$av/vars" | LC_ALL=C comm -13 "$av/before" - | sed "s|^|$rel\t|" >> "$av/set"
+        printf '%s\0' "$rel" >> "$av/booted"
         app_boots=$((app_boots + 1))
       done < <(find "$sys/riscos" -mindepth 1 -path "$sys/riscos/!Boot" -prune -o -path "$sys/riscos/Resources" -prune -o -type d -name '!*' -prune -print0 | LC_ALL=C sort -z)
       AV="$av" RES="${res_run:-/nonexistent/}" SYS="$avsys/s" IMG="$image" BUILD="$ports" awk -F '\t' '
@@ -225,6 +230,7 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
         BEGIN { while ((getline l < (ENVIRON["AV"] "/start")) > 0) { split(l, w, " "); before[tolower(w[2])] = 1 } }
         {
           line = $2; split(line, w, " "); name = w[2]
+          if (substr(line, 1, 1) == "#") next
           if (tolower(name) ~ /^(obey\$dir|wimp\$scrap|wimp\$scrapdir|choices\$write|choices\$path|sys\$returncode|sys\$rclimit)$/) next
           line = paths(paths(line, ENVIRON["RES"] "/Resources", ENVIRON["IMG"] "/riscos/Resources"), ENVIRON["SYS"], ENVIRON["IMG"])
           if (index(line, "/tmp/riscos-") || index(line, "Unix:/tmp.riscos-") || index(line, ENVIRON["BUILD"]) || index(line, ro(ENVIRON["BUILD"])) || index(line, "/workspace./")) { dropped++; print $1 ": " line > (ENVIRON["AV"] "/dropped-lines"); next }
@@ -254,14 +260,37 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
         echo "port: riscos: variables left out, naming the build's own directories:"
         sed 's/^/  /' "$av/dropped-lines"
       fi
-      read_apps=0 unread=0 from_pool=0 started=$SECONDS
+      # The file types each claims: those it runs (Alias$@RunType_xxx) when RISC OS's Filer has seen it first, whatever
+      # its !Boot did to set them. Its !Boot is run again, alone, from where the resources left the variables (each run
+      # in choices, scrap and a shadow of its own, several at once): run one after another, as above, one that claims a
+      # type only if nobody has would lose it to one before it. A resource application's are those its own run among
+      # the resources set. One whose run failed or set nothing has those --boot reads from its Set lines.
+      alone="$av/alone" k=0 most=$(nproc 2>/dev/null || echo 4) alone_started=$SECONDS
+      mkdir -p "$alone"; : > "$av/all-set"; : > "$av/all-failed"
+      while IFS= read -r -d '' rel; do
+        k=$((k + 1)); d="$alone/$k"; mkdir -p "$d/home"; printf '%s' "$rel" > "$d/rel"; cp "$av/vars0" "$d/vars"
+        ( env "${avenv[@]}" RISCOS_CHOICES="$d/choices" RISCOS_SCRAP="$d/scrap" RISCOS_ROOT="$d/home" timeout 10 "$native" -vars "$d/vars" -run "$avsys/s/riscos/$rel/!Boot,feb" >/dev/null 2>&1 || : > "$d/failed" ) &
+        while [ "$(jobs -rp | wc -l)" -ge "$most" ]; do wait -n || true; done
+      done < "$av/booted"
+      wait
+      for ((i = 1; i <= k; i++)); do
+        d="$alone/$i"; rel=$(cat "$d/rel")
+        LC_ALL=C sort "$d/vars" | LC_ALL=C comm -13 "$av/start" - | REL="$rel" awk '{ print ENVIRON["REL"] "\t" $0 }' >> "$av/all-set"
+        [ ! -f "$d/failed" ] || printf '%s\n' "$rel" >> "$av/all-failed"
+      done
+      [ -z "${res_run:-}" ] || { cat "$res_run/set" >> "$av/all-set"; cat "$res_run/failed" >> "$av/all-failed"; }
+      echo "port: riscos: $k applications' !Boot run again alone for the file types each claims ($(wc -l < "$av/all-failed") of these runs and the resources' ended with an error or not in time, $((SECONDS - alone_started)) s)"
+      read_apps=0 unread=0 from_pool=0 typed_run=0 typed_read=0 started=$SECONDS
       while IFS= read -r -d '' app; do
         [ -n "$(find "$app" -mindepth 1 -maxdepth 1 -iname '!run,feb' -print -quit)" ] || continue
         rel="${app#"$own_apps/"}" app="$sys/riscos/${app#"$own_apps/"}"
         key=$(printf '%s' "$rel" | tr -c 'A-Za-z0-9!_+.,/-' '_')
         into="$boot/Added/$key" pool="$pools/$key"
         mkdir -p "$into"
-        if timeout 20 "$native" --boot "$app" "$work/Sprites/added.lines" --into "$into" >/dev/null 2>&1; then
+        REL="$rel" awk -F '\t' '$1 == ENVIRON["REL"] { print substr($0, length($1) + 2) }' "$av/all-set" > "$work/Sprites/added.vars"
+        types=()
+        if [ -s "$work/Sprites/added.vars" ] && ! grep -qxF -- "$rel" "$av/all-failed"; then types=(--types "$work/Sprites/added.vars"); typed_run=$((typed_run + 1)); else typed_read=$((typed_read + 1)); fi
+        if timeout 20 "$native" --boot "$app" "$work/Sprites/added.lines" --into "$into" "${types[@]}" >/dev/null 2>&1; then
           # The sprites its !Boot left in the Wimp's pool when it was run above, if it left any, in place of those read.
           if [ -d "$pool" ] && [ -n "$(ls -A "$pool")" ]; then
             rm -rf "$into"; mkdir -p "$into"; mv "$pool" "$into/1"
@@ -289,7 +318,7 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
         echo "filer type aff /usr/bin/riscos -open Resources:Apps.!Draw"
         echo "filer type ff9 /usr/bin/riscos -open Resources:Apps.!Paint"
       } >> "$boot/!Boot"
-      echo "port: riscos: $read_apps applications from OSSYS_RISCOS_APPS read ($from_pool with the sprites their !Boot left in the Wimp's pool, $unread left without, $((SECONDS - started)) s)"
+      echo "port: riscos: $read_apps applications from OSSYS_RISCOS_APPS read ($from_pool with the sprites their !Boot left in the Wimp's pool, $unread left without; the types of $typed_run from the run of their !Boot, of $typed_read from its reading; $((SECONDS - started)) s)"
     fi
   fi
   {

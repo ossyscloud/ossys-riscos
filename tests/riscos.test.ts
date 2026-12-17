@@ -795,8 +795,9 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
       px.forEach((p, i) => b.writeUInt32LE(p, 44 + 4 * i));
       return b;
     };
-    const area = Buffer.concat([sprite("!r4c", (6 << 27) | (45 << 14) | (90 << 1) | 1, [0xff, 0xff00]), sprite("file_123", (6 << 27) | (90 << 14) | (90 << 1) | 1, [0xff0000])]);
-    const head = Buffer.alloc(12); head.writeUInt32LE(2, 0); head.writeUInt32LE(16, 4); head.writeUInt32LE(16 + area.length, 8);
+    // (A '/' in a sprite's name stands for a dot: "!r4c/htm" is the sprite of an application !R4c.htm.)
+    const area = Buffer.concat([sprite("!r4c", (6 << 27) | (45 << 14) | (90 << 1) | 1, [0xff, 0xff00]), sprite("file_123", (6 << 27) | (90 << 14) | (90 << 1) | 1, [0xff0000]), sprite("!r4c/htm", (6 << 27) | (90 << 14) | (90 << 1) | 1, [0xff])]);
+    const head = Buffer.alloc(12); head.writeUInt32LE(3, 0); head.writeUInt32LE(16, 4); head.writeUInt32LE(16 + area.length, 8);
     writeFileSync(join(app, "!Sprites,ff9"), Buffer.concat([head, area]));
     writeFileSync(join(app, "!Boot,feb"), "| R4c\nIf \"<R4c$Dir>\"=\"\" Then Set R4c$Dir <Obey$Dir>\nIconSprites <R4c$Dir>.!Sprites\nSet Alias$@RunType_123 Run <R4c$Dir>.!Run %%*0\nSet Alias$@RunType_FFF Ignored\n");
     writeFileSync(join(app, "!Run,feb"), "Set R4c$Dir <Obey$Dir>\nRun <R4c$Dir>.!RunImage %*0\n");
@@ -808,14 +809,19 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(lines).toHaveLength(3);
     const icons = /^filer sprites (\/tmp\/riscos-icons\/\S+)$/.exec(lines[0]!)![1]!;
     // (Under the prefix of RISC OS's sprites in the desktop's pool, never OSSys's own names.)
-    expect(readdirSync(icons).sort()).toEqual(["riscos_!r4c.png", "riscos_file_123.png"]);
+    expect(readdirSync(icons).sort()).toEqual(["riscos_!r4c.htm.png", "riscos_!r4c.png", "riscos_file_123.png"]);
     const png = readFileSync(join(icons, "riscos_!r4c.png"));
     expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([1, 4]);
     // The same for the image's own applications (the recipe): the sprites converted into a directory named, no cache.
     const into = join(dir, "r4c-into");
     expect(spawnSync(native(), ["--boot", app, join(dir, "r4c.into"), "--into", into]).status).toBe(0);
     expect(readFileSync(join(dir, "r4c.into"), "utf8").split("\n")[0]).toBe(`filer sprites ${into}/1`);
-    expect(readdirSync(join(into, "1")).sort()).toEqual(["riscos_!r4c.png", "riscos_file_123.png"]);
+    expect(readdirSync(join(into, "1")).sort()).toEqual(["riscos_!r4c.htm.png", "riscos_!r4c.png", "riscos_file_123.png"]);
+    // With the variables a run of the !Boot set (the recipe's), the types are theirs in place of those its Set lines give:
+    // a run type alone claims (not a type's name, nor a type OSSys shows as its own).
+    writeFileSync(join(dir, "r4c.vars"), "0 Alias$@RunType_456 Run x %*0\n0 File$Type_789 Thing\n0 Alias$@RunType_FAF Run y %*0\n0 R4c$Dir x\n");
+    expect(spawnSync(native(), ["--boot", app, join(dir, "r4c.run"), "--into", join(dir, "r4c-run"), "--types", join(dir, "r4c.vars")]).status).toBe(0);
+    expect(readFileSync(join(dir, "r4c.run"), "utf8").split("\n").filter((l) => l.startsWith("filer type"))).toEqual(['filer type 456 /usr/bin/riscos -open "$APP"']);
     writeFileSync(join(dir, "doc,123"), "a document\n");
     expect(runNative(dir, ["-open", app, join(dir, "doc,123")]).stderr).toBe("");
     expect(readFileSync(join(dir, "r4c-ran"), "latin1")).toMatch(/^BASIC -quit ".*!RunImage" \$\.doc\n$/);
@@ -825,7 +831,7 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     writeFileSync(join(app, "Ren,ffb"), 'SYS "Wimp_SpriteOp",26,,"file_123","file_124"\n');
     const pool = join(dir, "r4c-pool");
     expect(runNative(dir, ["-sprites", pool, "-run", join(app, "!Boot,feb")]).status).toBe(0);
-    expect(readdirSync(pool).sort()).toEqual(["riscos_!r4c.png", "riscos_file_124.png"]);
+    expect(readdirSync(pool).sort()).toEqual(["riscos_!r4c.htm.png", "riscos_!r4c.png", "riscos_file_124.png"]);
     // An archiver's Archive type (&DDC): its zips are OSSys's own archives' (archivefs) unless RISCOS_ARCHIVES=1.
     writeFileSync(join(app, "!Boot,feb"), "Set Alias$@RunType_DDC Run <Obey$Dir>.!Run %%*0\n");
     const claims = (archives: string) => {
