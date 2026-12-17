@@ -819,6 +819,13 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     writeFileSync(join(dir, "doc,123"), "a document\n");
     expect(runNative(dir, ["-open", app, join(dir, "doc,123")]).stderr).toBe("");
     expect(readFileSync(join(dir, "r4c-ran"), "latin1")).toMatch(/^BASIC -quit ".*!RunImage" \$\.doc\n$/);
+    // The recipe's run of a !Boot in the machine (-sprites): whatever the Wimp's pool then holds, here a file named by a
+    // path variable in a variable chosen by the OS version, a sprite of it renamed by a program.
+    writeFileSync(join(app, "!Boot,feb"), "Set R4c$Path <Obey$Dir>.\nSet R4c$Which R4c:Old\nIf \"<Boot$OSVersion>\" >= \"500\" Then Set R4c$Which R4c:!Sprites\nIconSprites <R4c$Which>\nRun R4c:Ren\n");
+    writeFileSync(join(app, "Ren,ffb"), 'SYS "Wimp_SpriteOp",26,,"file_123","file_124"\n');
+    const pool = join(dir, "r4c-pool");
+    expect(runNative(dir, ["-sprites", pool, "-run", join(app, "!Boot,feb")]).status).toBe(0);
+    expect(readdirSync(pool).sort()).toEqual(["riscos_!r4c.png", "riscos_file_124.png"]);
     // An archiver's Archive type (&DDC): its zips are OSSys's own archives' (archivefs) unless RISCOS_ARCHIVES=1.
     writeFileSync(join(app, "!Boot,feb"), "Set Alias$@RunType_DDC Run <Obey$Dir>.!Run %%*0\n");
     const claims = (archives: string) => {

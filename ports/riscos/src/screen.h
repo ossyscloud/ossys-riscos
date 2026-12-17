@@ -60,6 +60,10 @@ uint32_t default_palette_rgb(int log2bpp, uint32_t pixel);
 /* icons.c: RGBA pixels as a PNG file (0, or -1); the --sprites and --boot modes, outside the machine. */
 int png_write(const char *path, const uint8_t *rgba, int w, int h);
 int icons_main(int argc, char **argv);
+/* A sprite file's bytes as <dir>/<prefix><name>.png, each sprite (how many); a finer file's (Sprites11) pictures kept
+ * beside those there as their @2x companions. */
+int sprite_file_to_pngs(const uint8_t *b, size_t n, const char *dir, const char *prefix);
+void sprite_companions(const char *file, const char *dir);
 uint32_t rgb_to_pixel(const Target *t, uint32_t bbggrr00);  /* nearest pixel value for a colour */
 uint32_t pget(const Target *t, int x, int row);
 void pset(const Target *t, int x, int row, uint32_t v);

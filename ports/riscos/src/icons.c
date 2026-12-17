@@ -121,15 +121,10 @@ static uint8_t *sprite_rgba(const uint8_t *s, size_t room, int *ow, int *oh) {
   return out;
 }
 
-/* Every sprite of a sprite file as <dir>/<prefix><name>.png. How many, or -1 if the file cannot be read as one. */
-static int sprites_to_pngs(const char *file, const char *dir, const char *prefix) {
-  FILE *f = fopen(file, "rb"); if (!f) return -1;
-  fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-  if (n < 12 || n > 16 << 20) { fclose(f); return -1; }
-  uint8_t *b = malloc((size_t)n);
-  size_t got = fread(b, 1, (size_t)n, f); fclose(f);
-  if (got != (size_t)n) { free(b); return -1; }
-  /* (A file is a sprite area without its first word, its size: offsets in it are 4 more than in the file.) */
+/* Every sprite of a sprite file's bytes (a sprite area without its first word, its size: offsets in it are 4 more than in
+ * the file) as <dir>/<prefix><name>.png. How many. */
+int sprite_file_to_pngs(const uint8_t *b, size_t n, const char *dir, const char *prefix) {
+  if (n < 12) return 0;
   uint32_t count = rd(b), at = rd(b + 4) - 4;
   int made = 0;
   mkdir(dir, 0755);
@@ -147,6 +142,18 @@ static int sprites_to_pngs(const char *file, const char *dir, const char *prefix
     if (next < 44) break;
     at += next;
   }
+  return made;
+}
+
+/* Every sprite of a sprite file as <dir>/<prefix><name>.png. How many, or -1 if the file cannot be read as one. */
+static int sprites_to_pngs(const char *file, const char *dir, const char *prefix) {
+  FILE *f = fopen(file, "rb"); if (!f) return -1;
+  fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+  if (n < 12 || n > 16 << 20) { fclose(f); return -1; }
+  uint8_t *b = malloc((size_t)n);
+  size_t got = fread(b, 1, (size_t)n, f); fclose(f);
+  if (got != (size_t)n) { free(b); return -1; }
+  int made = sprite_file_to_pngs(b, (size_t)n, dir, prefix);
   free(b);
   return made;
 }
@@ -204,7 +211,7 @@ static int png_size(const char *path, uint32_t *w, uint32_t *h) {
 
 /* The pictures of a finer sprite file (!Sprites11) as companions of those already in `dir`: a sprite of the same name at exactly
  * twice the pixels is kept there as <name>@2x.png (which the desktop chooses by the size drawn); any other is left out. */
-static void companions(const char *file, const char *dir) {
+void sprite_companions(const char *file, const char *dir) {
   char tmp[2300]; snprintf(tmp, sizeof tmp, "%s.2x", dir);
   if (sprites_to_pngs(file, tmp, PREFIX) <= 0) { rmdir(tmp); return; }
   DIR *d = opendir(tmp); if (!d) return;
@@ -253,12 +260,12 @@ static void icon_sprites(const char *app, const char *name, FILE *out) {
       if (into) {
         snprintf(cache, sizeof cache, "%s/%d", into, ++into_n);
         if (sprites_to_pngs(found, cache, PREFIX) <= 0) { rmdir(cache); return; }
-        if (have_big) companions(big, cache);
+        if (have_big) sprite_companions(big, cache);
       } else {
         mkdir(ICONS, 0755);
         if (stat(cache, &cs)) {
           if (sprites_to_pngs(found, cache, PREFIX) <= 0) { rmdir(cache); return; }
-          if (have_big) companions(big, cache);
+          if (have_big) sprite_companions(big, cache);
         }
       }
       fprintf(out, "filer sprites %s\n", cache);

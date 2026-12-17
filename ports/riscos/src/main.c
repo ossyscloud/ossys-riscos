@@ -13,7 +13,9 @@
  * Options before the command: -26 or -32 (force the mode of a program that does not say), -v (trace),
  * -modules <dir>, -root <dir> (what $ is: /home by default). Without modules the add-on is fetched (addon.c).
  * For the build: -vars <file> (variables read from the file, if it is there, before the command, and written back to
- * it after) and -loaded <file> (the modules then loaded from outside the system's, appended to it as an index).
+ * it after), -loaded <file> (the modules then loaded from outside the system's, appended to it as an index) and
+ * -sprites <dir> (what the Wimp's sprite pool holds at the end, as PNG files there: an application's !Boot run for the
+ * sprites the Filer shows it with).
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #include "kernel.h"
 #include "screen.h"
@@ -80,7 +82,7 @@ int main(int argc, char **argv) {
   const char *off = turned_off();
   if (off) { fprintf(stderr, "riscos: %s\n", off); return 126; }
 #endif
-  const char *mods = getenv("RISCOS_MODULES"), *root = getenv("RISCOS_ROOT"), *open_app = 0, *run_file = 0, *vars_file = 0, *loaded_file = 0;
+  const char *mods = getenv("RISCOS_MODULES"), *root = getenv("RISCOS_ROOT"), *open_app = 0, *run_file = 0, *vars_file = 0, *loaded_file = 0, *sprites_dir = 0;
   if (mods && !*mods) mods = 0;
   if (getenv("RISCOS_TRACE")) verbose = atoi(getenv("RISCOS_TRACE")) ? atoi(getenv("RISCOS_TRACE")) : 1;
   int i = 1;
@@ -92,6 +94,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "-root") && i + 1 < argc) root = argv[++i];
     else if (!strcmp(argv[i], "-vars") && i + 1 < argc) vars_file = argv[++i];
     else if (!strcmp(argv[i], "-loaded") && i + 1 < argc) loaded_file = argv[++i];
+    else if (!strcmp(argv[i], "-sprites") && i + 1 < argc) sprites_dir = argv[++i];
     else if (!strcmp(argv[i], "-open") && i + 1 < argc) open_app = argv[++i];
     else if (!strcmp(argv[i], "-run") && i + 1 < argc) { run_file = argv[++i]; i++; break; }   /* what follows is the file's */
     else if (!strcmp(argv[i], "-quit")) continue;   /* BASIC's own option: keep it for the command */
@@ -211,7 +214,7 @@ int main(int argc, char **argv) {
   extern int started_by_wimp;
   if (given && *given) { started_by_wimp = 1; vars_load(given); unsetenv("RISCOS_VARS"); }
   /* What the session's other tasks have set and loaded (not for the build's runs, whose variables are their own). */
-  if (!vars_file && !loaded_file) shared_start();
+  if (!vars_file && !loaded_file && !sprites_dir) shared_start();
   /* An application's !Run, a file opened by an application and a task another started are the desktop's. */
   if (started_by_wimp) in_desktop = 1;
   snprintf(start_command, sizeof start_command, "%s", command);
@@ -220,6 +223,7 @@ int main(int argc, char **argv) {
   int status = kernel_main(*command ? command : 0);
   if (vars_file && vars_save_text(vars_file)) perror(vars_file);
   if (loaded_file && modules_save_loaded(loaded_file)) perror(loaded_file);
+  if (sprites_dir) wimp_pool_save(sprites_dir);
   sound_finish();
   if (open_app) unlink(obey);
   screen_end();

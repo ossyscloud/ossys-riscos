@@ -126,7 +126,9 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
   fi
   # The builder's own applications (OSSYS_RISCOS_APPS), copied beside the !Boot, and each application in them, at
   # any depth (a !Name directory with a !Run,feb, not looked inside), read as those above, its sprites in
-  # !Boot/Added/<its path>. Its lines, with its real path, go in its directory's .filer-boot under "# <its name>",
+  # !Boot/Added/<its path>: those its !Boot left in the Wimp's sprite pool when it was run by the build machine (below,
+  # with the resources' variables and those of the applications before it, as RISC OS's Filer runs it), else those
+  # the reading finds. Its lines, with its real path, go in its directory's .filer-boot under "# <its name>",
   # which the Filer reads when a viewer first shows the directory (in place of reading each application's !Boot in the
   # browser); only the file types it opens go in the !Boot, so the desktop's start loads none of their sprites. One that
   # cannot be read in time is left without them.
@@ -143,27 +145,9 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
       exit 1
     else
       cp -R --preserve=timestamps "$own_apps/." "$sys/riscos/"
-      read_apps=0 unread=0 started=$SECONDS
-      while IFS= read -r -d '' app; do
-        [ -n "$(find "$app" -mindepth 1 -maxdepth 1 -iname '!run,feb' -print -quit)" ] || continue
-        rel="${app#"$own_apps/"}" app="$sys/riscos/${app#"$own_apps/"}"
-        into="$boot/Added/$(printf '%s' "$rel" | tr -c 'A-Za-z0-9!_+.,/-' '_')"
-        mkdir -p "$into"
-        if timeout 20 "$native" --boot "$app" "$work/Sprites/added.lines" --into "$into" >/dev/null 2>&1; then
-          APP="$image/riscos/$rel" FROM="$sys" TO="$image" awk '
-            '"$ro_paths"'
-            { print paths(swap($0, "$APP", ENVIRON["APP"]), ENVIRON["FROM"], ENVIRON["TO"]) }' "$work/Sprites/added.lines" > "$work/Sprites/added.real"
-          { echo "# ${app##*/}"; cat "$work/Sprites/added.real"; } >> "${app%/*}/.filer-boot"
-          if grep -q '^filer type ' "$work/Sprites/added.real"; then
-            { echo "# $rel"; grep '^filer type ' "$work/Sprites/added.real"; } >> "$boot/!Boot"
-          fi
-          read_apps=$((read_apps + 1))
-        else
-          echo "riscos: $rel: its !Boot could not be read in time: left without its sprites and file types" >&2
-          rm -rf "$into"; unread=$((unread + 1))
-        fi
-      done < <(find "$own_apps" -mindepth 1 -type d -name '!*' -prune -print0 | LC_ALL=C sort -z)
-      [ ! -d "$boot/Added" ] || find "$boot/Added" -depth -type d -empty -delete
+      # (What the Wimp's sprite pool holds after each application's !Boot is run below, by its path, -sprites.)
+      pools=$(mktemp -d /tmp/riscos-pools-XXXXXX)
+      pool_of() { printf '%s/%s' "$pools" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9!_+.,/-' '_')"; }
       # Its Resources directory, if it has one, holds resource applications (!System, !Fonts, ...), as RISC OS's
       # !Boot.Resources does: their !Boot files are run here, once, each in turn (!System first) by the build machine's
       # riscos, on a copy (whatever they write is thrown away), then the files of Resources/PreDesk (modules loaded,
@@ -182,7 +166,8 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
         booted=0
         while IFS= read -r -d '' r; do
           [ -f "$r/!Boot,feb" ] || continue
-          env "${res[@]}" timeout 20 "$native" -vars "$run/vars" -loaded "$run/loaded" -run "$r/!Boot,feb" >/dev/null 2>&1 \
+          pool=$(pool_of "Resources/${r##*/}"); mkdir -p "${pool%/*}"
+          env "${res[@]}" timeout 20 "$native" -vars "$run/vars" -loaded "$run/loaded" -sprites "$pool" -run "$r/!Boot,feb" >/dev/null 2>&1 \
             || echo "riscos: Resources/${r##*/}: its !Boot ended with an error or did not end in time: what it had set by then is kept" >&2
           booted=$((booted + 1))
         done < <({ [ ! -d "$run/Resources/!System" ] || printf '%s\0' "$run/Resources/!System"; find "$run/Resources" -mindepth 1 -maxdepth 1 -type d -name '!*' ! -name '!System' -print0 | LC_ALL=C sort -z; })
@@ -214,7 +199,8 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
       # shadow thrown away with the rest (RISCOS_SHADOW_TREE). The variables new to them go in !Boot/AppVariables, which
       # the personality takes from when a variable is first asked for (vars_lazy); one they changed that was set before
       # (Run$Path, a resource's) goes in !Boot/Variables, taken at every start. A variable two applications set
-      # differently is listed. Values naming the throwaway choices or scrap directories are left out.
+      # differently is listed. Values naming the throwaway choices or scrap directories are left out. The sprites each
+      # leaves in the Wimp's pool are kept too (-sprites), for the lines of its directory's .filer-boot below.
       # (The tree is reached through a link of a name with no dot in it, as the image's own has none: RISC OS names of
       # the build's paths, Unix:/ and their components, then become the image's by changing the link's path alone.)
       av=$(mktemp -d /tmp/riscos-appvars-XXXXXX) avsys=$(mktemp -d /tmp/riscos-appsys-XXXXXX)
@@ -229,7 +215,8 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
         [ -f "$app/!Boot,feb" ] && [ -n "$(find "$app" -mindepth 1 -maxdepth 1 -iname '!run,feb' -print -quit)" ] || continue
         rel="${app#"$sys/riscos/"}"
         LC_ALL=C sort "$av/vars" > "$av/before"
-        env "${avenv[@]}" timeout 10 "$native" -vars "$av/vars" -run "$avsys/s/riscos/$rel/!Boot,feb" >/dev/null 2>&1 || app_failed=$((app_failed + 1))
+        pool=$(pool_of "$rel"); mkdir -p "${pool%/*}"
+        env "${avenv[@]}" timeout 10 "$native" -vars "$av/vars" -sprites "$pool" -run "$avsys/s/riscos/$rel/!Boot,feb" >/dev/null 2>&1 || app_failed=$((app_failed + 1))
         LC_ALL=C sort "$av/vars" | LC_ALL=C comm -13 "$av/before" - | sed "s|^|$rel\t|" >> "$av/set"
         app_boots=$((app_boots + 1))
       done < <(find "$sys/riscos" -mindepth 1 -path "$sys/riscos/!Boot" -prune -o -path "$sys/riscos/Resources" -prune -o -type d -name '!*' -prune -print0 | LC_ALL=C sort -z)
@@ -267,13 +254,42 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
         echo "port: riscos: variables left out, naming the build's own directories:"
         sed 's/^/  /' "$av/dropped-lines"
       fi
-      rm -rf "$av" "$avsys" "${res_run:-}"
+      read_apps=0 unread=0 from_pool=0 started=$SECONDS
+      while IFS= read -r -d '' app; do
+        [ -n "$(find "$app" -mindepth 1 -maxdepth 1 -iname '!run,feb' -print -quit)" ] || continue
+        rel="${app#"$own_apps/"}" app="$sys/riscos/${app#"$own_apps/"}"
+        key=$(printf '%s' "$rel" | tr -c 'A-Za-z0-9!_+.,/-' '_')
+        into="$boot/Added/$key" pool="$pools/$key"
+        mkdir -p "$into"
+        if timeout 20 "$native" --boot "$app" "$work/Sprites/added.lines" --into "$into" >/dev/null 2>&1; then
+          # The sprites its !Boot left in the Wimp's pool when it was run above, if it left any, in place of those read.
+          if [ -d "$pool" ] && [ -n "$(ls -A "$pool")" ]; then
+            rm -rf "$into"; mkdir -p "$into"; mv "$pool" "$into/1"
+            { echo "filer sprites $into/1"; grep -v '^filer sprites ' "$work/Sprites/added.lines" || true; } > "$work/Sprites/added.pool"
+            mv "$work/Sprites/added.pool" "$work/Sprites/added.lines"
+            from_pool=$((from_pool + 1))
+          fi
+          APP="$image/riscos/$rel" FROM="$sys" TO="$image" awk '
+            '"$ro_paths"'
+            { print paths(swap($0, "$APP", ENVIRON["APP"]), ENVIRON["FROM"], ENVIRON["TO"]) }' "$work/Sprites/added.lines" > "$work/Sprites/added.real"
+          { echo "# ${app##*/}"; cat "$work/Sprites/added.real"; } >> "${app%/*}/.filer-boot"
+          if grep -q '^filer type ' "$work/Sprites/added.real"; then
+            { echo "# $rel"; grep '^filer type ' "$work/Sprites/added.real"; } >> "$boot/!Boot"
+          fi
+          read_apps=$((read_apps + 1))
+        else
+          echo "riscos: $rel: its !Boot could not be read in time: left without its sprites and file types" >&2
+          rm -rf "$into"; unread=$((unread + 1))
+        fi
+      done < <(find "$own_apps" -mindepth 1 -type d -name '!*' -prune -print0 | LC_ALL=C sort -z)
+      [ ! -d "$boot/Added" ] || find "$boot/Added" -depth -type d -empty -delete
+      rm -rf "$av" "$avsys" "${res_run:-}" "$pools"
       # (The last line for a type wins: the ROM's !Draw and !Paint keep theirs over any application's here.)
       { echo "# The ROM's !Draw and !Paint keep Draw files and sprite files."
         echo "filer type aff /usr/bin/riscos -open Resources:Apps.!Draw"
         echo "filer type ff9 /usr/bin/riscos -open Resources:Apps.!Paint"
       } >> "$boot/!Boot"
-      echo "port: riscos: $read_apps applications from OSSYS_RISCOS_APPS read ($unread left without, $((SECONDS - started)) s)"
+      echo "port: riscos: $read_apps applications from OSSYS_RISCOS_APPS read ($from_pool with the sprites their !Boot left in the Wimp's pool, $unread left without, $((SECONDS - started)) s)"
     fi
   fi
   {

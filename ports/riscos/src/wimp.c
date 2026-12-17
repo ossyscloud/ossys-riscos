@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 
 #define WIMP_VERSION 585u               /* what Wimp_Initialise answers: RISC OS 5.30's WindowManager is 5.85 */
 
@@ -942,6 +943,9 @@ static void ensure_pool(void) {
     wlog("  (no Wimp sprites in ResourceFS)");
 }
 
+/* The files *IconSprites has merged, by their host paths (for wimp_pool_save's finer pictures). */
+static char merged[16][1100]; static int nmerged;
+
 /* *IconSprites: a sprite file into the pool, the high-resolution variant (name22) when there is one. */
 err_t wimp_iconsprites(const char *file) {
   wimp_setup();
@@ -952,7 +956,28 @@ err_t wimp_iconsprites(const char *file) {
   const char *which = !fs_resolve(f22, host, sizeof host, &type, 1) && type != 0x1000 ? f22 : file;
   err_t e = merge_sprites(pool, which);
   wlog("*IconSprites %s%s%s", which, e ? ": " : "", e ? errmsg(e) : "");
+  if (!e && nmerged < 16) {
+    char f11[1100]; snprintf(f11, sizeof f11, "%s11", file); type = 0;
+    if (!fs_resolve(f11, host, sizeof host, &type, 1) && type != 0x1000) snprintf(merged[nmerged++], sizeof merged[0], "%s", host);
+  }
   return e;
+}
+
+/* What the pool holds as the program ends (the build's run of an application's !Boot, riscos -sprites <dir>): each sprite
+ * as <dir>/riscos_<name>.png, with the pictures of a finer file (Sprites11) beside each file *IconSprites merged as their
+ * companions, as `riscos --boot` gives them. However the sprites came there: *IconSprites, or a program's own
+ * Wimp_SpriteOp (one that merges its sprites and renames them for the application's name). How many. */
+int wimp_pool_save(const char *dir) {
+  if (!pool || !mem_rd32(pool + 4)) return 0;
+  uint32_t end = mem_rd32(pool + 12), size = mem_rd32(pool);
+  if (end < 16 || end > size) return 0;
+  uint8_t *b = malloc(end - 4);
+  if (!b || !mem_read(b, pool + 4, end - 4)) { free(b); return 0; }
+  int n = sprite_file_to_pngs(b, end - 4, dir, "riscos_");
+  free(b);
+  for (int k = 0; n > 0 && k < nmerged; k++) sprite_companions(merged[k], dir);
+  if (n <= 0) rmdir(dir);
+  return n;
 }
 
 /* ------------------------------------------------------------------------------------------------ messages */

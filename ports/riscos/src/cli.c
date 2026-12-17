@@ -113,11 +113,14 @@ err_t cli_run_file(const char *name, const char *tail) {
     }
     case 0xFFC: {                                  /* Utility: a transient in the RMA, called with the tail */
       uint32_t size; e = fs_load(name, 0xFFFFFFFFu, &size, 0); if (e) return e;
-      uint32_t b = heap_alloc(RMA_BASE, size + 1024); if (!b) return mkerr(0x184, "Not enough memory for the utility");
+      /* (Its workspace, 1024 bytes at R12, follows the code at the next word, as RISC OS gives it: a utility of a
+       * length not a multiple of 4 keeps its words there, which an unaligned R12 would have turned into rotated loads.) */
+      uint32_t ws = (size + 3) & ~3u;
+      uint32_t b = heap_alloc(RMA_BASE, ws + 1024); if (!b) return mkerr(0x184, "Not enough memory for the utility");
       e = fs_load(name, b, 0, 0); if (e) { heap_free(RMA_BASE, b); return e; }   /* (by its RISC OS name, as its size was) */
       uint32_t t = heap_alloc(SYSHEAP_BASE, (uint32_t)strlen(tail) + 2); mem_write(t, tail, (uint32_t)strlen(tail)); mem_wr8(t + (uint32_t)strlen(tail), 13);
       uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs);
-      cpu.r[0] = t; cpu.r[1] = t; cpu.r[12] = b + size;
+      cpu.r[0] = t; cpu.r[1] = t; cpu.r[12] = b + ws;
       uint32_t psr = call_arm(b, MODE_SVC);
       e = (psr & PSR_V) ? cpu.r[0] : 0;
       memcpy(cpu.r, regs, sizeof regs);

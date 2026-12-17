@@ -151,6 +151,7 @@ void sound_touch(void);                   /* a sound SWI: the sound system wakes
 void sound_finish(void);                  /* the program's end: what sounds plays out */
 int wimp_task_active(void);                                        /* wimp.c */
 err_t wimp_iconsprites(const char *file);
+int wimp_pool_save(const char *dir);                                /* the pool as PNG files (the build's !Boot runs) */
 uint32_t heap_alloc(uint32_t heap, uint32_t size);
 int heap_free(uint32_t heap, uint32_t block);
 void heap_init(uint32_t heap, uint32_t size);
