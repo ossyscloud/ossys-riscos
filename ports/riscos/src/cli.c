@@ -623,7 +623,14 @@ static err_t c_filer_opendir(const char *t) { char n[1024]; split(t, n, sizeof n
 /* *ADFS: old programs select "the disc" so. The personality's files are the one disc there is, already the current
  * filing system, and RISC OS 5's ADFS (which looks for a disc controller and finds none) is never started. */
 static err_t c_disc_fs(const char *t) { (void)t; return 0; }
-static err_t c_desktop(const char *t) { (void)t; return mkerr(0x1E5, "The desktop is OSSys's own: RISC OS applications in windows come in a later stage"); }
+/* *Desktop: outside the desktop, refused (the desktop is OSSys's own). In it, as RISC OS's *Desktop once the Wimp is
+ * running, a task that only starts what is not running yet and ends: here there is nothing to start (an application
+ * that loaded a module with a task of its own starts "Desktop" so, to wake that task). */
+static err_t c_desktop(const char *t) {
+  (void)t;
+  if (in_desktop || wimp_task_active()) return 0;
+  return mkerr(0x1E5, "The desktop is OSSys's own: RISC OS applications in windows come in a later stage");
+}
 
 static const struct { const char *name; Cmd fn; } commands[] = {
   { "Echo", c_echo }, { "Set", c_set }, { "SetMacro", c_setmacro }, { "SetEval", c_seteval }, { "Unset", c_unset },

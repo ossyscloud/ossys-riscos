@@ -610,6 +610,25 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(readdirSync(join(sd, "choices", "Changes", "sub"))).toEqual(["y"]);
   });
 
+  // In the desktop RISC OS's Task Manager is always running: a module that an application's !Run loads may list the
+  // tasks before the application is a task, and *Desktop there starts what is not running yet and ends. At the command
+  // line the TaskManager module, not active, refuses the list, and *Desktop is refused.
+  it("lists the tasks and takes *Desktop in the desktop before the program is a task, and refuses both outside it", () => {
+    mkdirSync(join(dir, "!Tk"), { recursive: true });
+    writeFileSync(join(dir, "!Tk", "!Boot,feb"), "Set Tk$Dir <Obey$Dir>\n");
+    writeFileSync(join(dir, "!Tk", "!Run,feb"), "BASIC -quit <Tk$Dir>.p\n");
+    writeFileSync(join(dir, "!Tk", "p,fff"), [
+      '10 DIM b% 64:SYS "XTaskManager_EnumerateTasks",0,b%,64 TO ,e%;f%',
+      '20 IF f% AND 1 THEN PRINT "tasks refused" ELSE PRINT "tasks ";(e%-b%) DIV 16',
+      '30 SYS "XOS_CLI","Desktop" TO ;f%:PRINT "desktop ";f% AND 1',
+      "",
+    ].join("\n"));
+    const r = runNative(dir, ["-run", join(dir, "!Tk", "!Run,feb")]);
+    expect(r.stderr).toBe("");
+    expect(r.stdout).toBe("tasks 0\ndesktop 0\n");
+    expect(runNative(dir, ["BASIC", "-quit", "$.!Tk.p"]).stdout).toBe("tasks refused\ndesktop 1\n");
+  });
+
   // An application's variables, as its !Boot set them when the image was built: taken when first asked for, by name, by
   // *Show, or not at all once the program has unset one.
   it("takes the applications' variables from their file when first asked for", () => {

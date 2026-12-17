@@ -1482,7 +1482,9 @@ static err_t swi_native(uint32_t num, int *found) {
   }
   if ((num & ~63u) == 0x400C0u) return swi_wimp(num);           /* the Wimp is ours (wimp.c): never RISC OS's WindowManager */
   if ((num & ~63u) == 0x40140u) return swi_sound0(num);         /* SoundDMA is ours (sound.c): there is no sound controller */
-  if ((num & ~63u) == 0x42680u && wimp_task_active()) return swi_taskmanager(num);  /* TaskManager's, from the task list */
+  /* TaskManager's, from the task list: in the desktop, where RISC OS's Task Manager is always running, also for a program
+   * not yet a task (a module loaded by an application's !Run lists the tasks); outside it, RISC OS's TaskManager answers. */
+  if ((num & ~63u) == 0x42680u && (wimp_task_active() || in_desktop)) return swi_taskmanager(num);
   if ((num & ~63u) == 0x406C0u && wimp_task_active()) return swi_hourglass(num);  /* Hourglass: the desktop's busy pointer */
   if (num == 0x43380u) { cpu.r[0] = 0; return 0; }               /* TaskWindow_TaskInfo: a task is never in a task window */
   *found = 0;

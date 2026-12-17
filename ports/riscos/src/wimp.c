@@ -1269,7 +1269,8 @@ err_t swi_wimp(uint32_t n) {
       uint32_t h = cpu.r[0];
       wlog("Wimp_ForceRedraw &%X %d,%d,%d,%d", h, (int32_t)cpu.r[1], (int32_t)cpu.r[2], (int32_t)cpu.r[3], (int32_t)cpu.r[4]);
       int i = wimp_by_handle(h);
-      if (i >= 0 && cpu.r[2] == 0x4B534154u) { if (be->retitle) be->retitle(i); return 0; }   /* "TASK": furniture (RISC OS 4) */
+      /* R1 "TASK": R2 an item of the window's furniture (3 its title bar) redrawn (RISC OS 4); the title is the desktop's. */
+      if (i >= 0 && cpu.r[1] == 0x4B534154u) { if (cpu.r[2] == 3 && be->retitle) be->retitle(i); return 0; }
       if (i >= 0) wimp_invalidate(i, (Box){ (int32_t)cpu.r[1] + win_wx(&wins[i]), (int32_t)cpu.r[2] + win_wy(&wins[i]), (int32_t)cpu.r[3] + win_wx(&wins[i]), (int32_t)cpu.r[4] + win_wy(&wins[i]) });
       else if (h == 0xFFFFFFFFu) {
         Box b = { (int32_t)cpu.r[1], (int32_t)cpu.r[2], (int32_t)cpu.r[3], (int32_t)cpu.r[4] };
