@@ -154,48 +154,58 @@ void arm_fault(Arm *s, int kind, uint32_t pc, uint32_t addr) {
 #define PAGE(a) mem_page[(a) >> PAGE_SHIFT]
 #define OFF(a) ((a) & (PAGE_SIZE - 1))
 
-static inline uint32_t ld32(Arm *s, uint32_t a, uint32_t pc) {
+static inline uint32_t ld32_(Arm *s, uint32_t a, uint32_t pc, uint32_t n) {
   uint8_t *p = PAGE(a);
-  if (__builtin_expect(!p, 0)) fault(s, 0, pc, a);
+  if (__builtin_expect(!p, 0)) { s->count += n; fault(s, 0, pc, a); }
   uint32_t v; memcpy(&v, p + OFF(a & ~3u), 4);
   return (a & 3) ? ror32(v, (a & 3) * 8) : v;
 }
-static inline uint32_t ld32a(Arm *s, uint32_t a, uint32_t pc) {  /* aligned (LDM) */
+static inline uint32_t ld32a_(Arm *s, uint32_t a, uint32_t pc, uint32_t n) {  /* aligned (LDM) */
   uint8_t *p = PAGE(a);
-  if (__builtin_expect(!p, 0)) fault(s, 0, pc, a);
+  if (__builtin_expect(!p, 0)) { s->count += n; fault(s, 0, pc, a); }
   uint32_t v; memcpy(&v, p + OFF(a & ~3u), 4);
   return v;
 }
-static inline void st32(Arm *s, uint32_t a, uint32_t v, uint32_t pc) {
+static inline void st32_(Arm *s, uint32_t a, uint32_t v, uint32_t pc, uint32_t n) {
   uint8_t *p = PAGE(a);
-  if (__builtin_expect(!p, 0)) fault(s, 0, pc, a);
+  if (__builtin_expect(!p, 0)) { s->count += n; fault(s, 0, pc, a); }
   memcpy(p + OFF(a & ~3u), &v, 4);
 }
-static inline uint32_t ld8(Arm *s, uint32_t a, uint32_t pc) {
+static inline uint32_t ld8_(Arm *s, uint32_t a, uint32_t pc, uint32_t n) {
   uint8_t *p = PAGE(a);
-  if (__builtin_expect(!p, 0)) fault(s, 0, pc, a);
+  if (__builtin_expect(!p, 0)) { s->count += n; fault(s, 0, pc, a); }
   return p[OFF(a)];
 }
-static inline void st8(Arm *s, uint32_t a, uint32_t v, uint32_t pc) {
+static inline void st8_(Arm *s, uint32_t a, uint32_t v, uint32_t pc, uint32_t n) {
   uint8_t *p = PAGE(a);
-  if (__builtin_expect(!p, 0)) fault(s, 0, pc, a);
+  if (__builtin_expect(!p, 0)) { s->count += n; fault(s, 0, pc, a); }
   p[OFF(a)] = (uint8_t)v;
 }
-static inline uint32_t ld16(Arm *s, uint32_t a, uint32_t pc) {
+static inline uint32_t ld16_(Arm *s, uint32_t a, uint32_t pc, uint32_t n) {
   uint8_t *p = PAGE(a);
-  if (__builtin_expect(!p, 0)) fault(s, 0, pc, a);
+  if (__builtin_expect(!p, 0)) { s->count += n; fault(s, 0, pc, a); }
   uint16_t v; memcpy(&v, p + OFF(a & ~1u), 2);
   return v;
 }
-static inline void st16(Arm *s, uint32_t a, uint32_t v, uint32_t pc) {
+static inline void st16_(Arm *s, uint32_t a, uint32_t v, uint32_t pc, uint32_t n) {
   uint8_t *p = PAGE(a);
-  if (__builtin_expect(!p, 0)) fault(s, 0, pc, a);
+  if (__builtin_expect(!p, 0)) { s->count += n; fault(s, 0, pc, a); }
   uint16_t h = (uint16_t)v; memcpy(p + OFF(a & ~1u), &h, 2);
 }
 
 /* FPA memory access for fpa.c. */
-uint32_t arm_ld32(Arm *s, uint32_t a) { return ld32a(s, a, s->r[15] - 8); }
-void arm_st32(Arm *s, uint32_t a, uint32_t v) { st32(s, a, v, s->r[15] - 8); }
+uint32_t arm_ld32(Arm *s, uint32_t a) { return ld32a_(s, a, s->r[15] - 8, 0); }
+void arm_st32(Arm *s, uint32_t a, uint32_t v) { st32_(s, a, v, s->r[15] - 8, 0); }
+
+/* In arm_run, the instructions run since the count was last brought up to date go with a fault, which leaves the run
+ * by longjmp; worked out only on that path. */
+#define ld32(s, a, pc) ld32_(s, a, pc, last - budget)
+#define ld32a(s, a, pc) ld32a_(s, a, pc, last - budget)
+#define st32(s, a, v, pc) st32_(s, a, v, pc, last - budget)
+#define ld8(s, a, pc) ld8_(s, a, pc, last - budget)
+#define st8(s, a, v, pc) st8_(s, a, v, pc, last - budget)
+#define ld16(s, a, pc) ld16_(s, a, pc, last - budget)
+#define st16(s, a, v, pc) st16_(s, a, v, pc, last - budget)
 
 /* The barrel shifter for a register operand shifted by an immediate. *carry is the shifter's carry out. */
 static inline uint32_t shift_imm(uint32_t v, uint32_t type, uint32_t amt, uint32_t cin, uint32_t *carry) {
@@ -273,12 +283,14 @@ void arm_run(Arm *s) {
     if (s->stop) { s->stop = 0; s->abort_jmp = outer; return; }
   }
   pc = R[15];
-  uint32_t budget = 1u << 18;
+  /* budget counts down to the next poll; last is where it stood when s->count was last brought up to date (at a poll,
+   * and before a SWI, a floating-point instruction or a fault, which may leave by longjmp), so the count is exact. */
+  uint32_t budget = 1u << 18, last = budget;
   uint8_t *fpage = 0; uint32_t fbase = 1;   /* the page the PC is in */
   uint32_t moved = mem_moved;
   for (;;) {
     if (__builtin_expect(!--budget, 0)) {
-      s->count += 1u << 18; budget = 1u << 18;
+      s->count += last; budget = last = 1u << 18;
       R[15] = pc;
       kernel_poll(s);
       if (s->stop) goto out;
@@ -306,7 +318,7 @@ void arm_run(Arm *s) {
         }
       }
       fbase = pc & ~(PAGE_SIZE - 1); fpage = mem_page[pc >> PAGE_SHIFT];
-      if (!fpage) { fbase = 1; R[15] = pc + 8; fault(s, 1, pc, pc); }
+      if (!fpage) { fbase = 1; R[15] = pc + 8; s->count += last - budget; fault(s, 1, pc, pc); }
     }
     uint32_t ins; memcpy(&ins, fpage + OFF(pc), 4);
     uint32_t addr = pc;
@@ -617,6 +629,7 @@ void arm_run(Arm *s) {
       /* Coprocessor data transfer: the FPA's LDF/STF (CP1) and LFM/SFM (CP2). */
       uint32_t cp = (ins >> 8) & 15;
       if (cp == 1 || cp == 2) {
+        s->count += last - budget; last = budget;
         if (fpa_transfer(s, ins, addr)) continue;
       }
       goto undef;
@@ -625,6 +638,7 @@ void arm_run(Arm *s) {
       if (op & 0x10) {
         /* SWI */
         R[15] = pc;
+        s->count += last - budget; last = budget;
         kernel_swi(s, ins & 0x00FFFFFF);
         pc = R[15];
         if (__builtin_expect(s->stop, 0)) goto out;
@@ -632,17 +646,18 @@ void arm_run(Arm *s) {
         continue;
       }
       uint32_t cp = (ins >> 8) & 15;
-      if (cp == 1) { if (fpa_operation(s, ins, addr)) continue; }
+      if (cp == 1) { s->count += last - budget; last = budget; if (fpa_operation(s, ins, addr)) continue; }
       if (cp == 15 && (ins & 0x10) && arm_cp15(s, ins)) continue;
       goto undef;
     }
     }
   undef:
     R[15] = addr + 8;
+    s->count += last - budget;
     fault(s, 2, addr, addr);
   }
 out:
-  s->count += (1u << 18) - budget;
+  s->count += last - budget;
   s->stop = 0;                 /* the stop is this run's: an outer one goes on */
   s->abort_jmp = outer;
 }

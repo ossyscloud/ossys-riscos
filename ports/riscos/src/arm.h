@@ -35,7 +35,7 @@ typedef struct Arm {
   uint32_t fpsr, fpcr;
   /* Run control. */
   volatile int stop;     /* set by a stop trap: the innermost arm_run returns */
-  uint64_t count;        /* instructions retired (approximate: counted per batch) */
+  uint64_t count;        /* instructions retired */
   jmp_buf *abort_jmp;    /* where an abort unwinds to: the innermost arm_run */
   uint32_t abort_addr;   /* the address that faulted */
   int abort_kind;        /* 0 data, 1 prefetch, 2 undefined instruction, 3 address exception */
