@@ -32,6 +32,7 @@ int oneshot;                         /* started with a command: exit when it end
 int started_by_wimp;                 /* started by another task's Wimp_StartTask */
 char start_command[1024], task_rerun[1024];
 int in_desktop;
+const char *start_app;
 
 /* The error that ends a command run alone: on the task's output, or, for a task another started with Wimp_StartTask
  * (an applet's !Install run by its application, an application's !Run), in an error box, as RISC OS's Wimp reports

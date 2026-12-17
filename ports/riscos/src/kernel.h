@@ -238,6 +238,7 @@ extern int shared_recording;
 extern int in_desktop;                      /* started by the desktop or a task (main.c): Wimp_ReadSysInfo 0 says so */
 extern int modules_starting;                /* module initialisations under way (modules.c) */
 extern char start_command[1024];            /* the command the process was started with (main.c) */
+extern const char *start_app;               /* the application -open or -run !Run,feb named (a host path, or a RISC OS name), or 0 (main.c) */
 extern char task_rerun[1024];               /* run in this process once the program now running ends (kernel.c) */
 void shared_start(void);
 void shared_sync(int force);

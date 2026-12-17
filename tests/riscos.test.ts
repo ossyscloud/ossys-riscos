@@ -795,7 +795,7 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     const [t, c, u, d] = readFileSync(join(dir, "tabres"), "utf8").trim().split(" ").map((h) => parseInt(h, 16));
     // The two tables differ, and each plots red (&BBGGRR): read the other way, the first gave an olive.
     expect(t).not.toBe(u);
-    for (const colour of [c, d]) {
+    for (const colour of [c!, d!]) {
       expect(colour & 255).toBeGreaterThanOrEqual(0xCC);
       expect([colour >> 8 & 255, colour >> 16 & 255].every((v) => v <= 0x33)).toBe(true);
     }

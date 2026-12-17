@@ -218,6 +218,7 @@ int main(int argc, char **argv) {
   /* An application's !Run, a file opened by an application and a task another started are the desktop's. */
   if (started_by_wimp) in_desktop = 1;
   snprintf(start_command, sizeof start_command, "%s", command);
+  start_app = open_app;
   if (getenv("RISCOS_STATS")) atexit(stats_at_exit);
   struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
   int status = kernel_main(*command ? command : 0);

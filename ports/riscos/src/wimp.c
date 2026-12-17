@@ -943,6 +943,13 @@ static void ensure_pool(void) {
     wlog("  (no Wimp sprites in ResourceFS)");
 }
 
+/* Whether the Wimp's pools (the tasks' and the ROM's) have a sprite of the name. */
+int wimp_pool_has(const char *name) {
+  ensure_pool();
+  uint32_t w, h;
+  return !sprite_size(name, &w, &h);
+}
+
 /* The files *IconSprites has merged, by their host paths (for wimp_pool_save's finer pictures). */
 static char merged[16][1100]; static int nmerged;
 

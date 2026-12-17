@@ -168,6 +168,7 @@ void draw_text(int32_t x, int32_t y, const char *s, int n, uint32_t rgb);  /* th
 void draw_text_sprite(int32_t x, int32_t y, const char *s, int n, uint32_t rgb);  /* the same into the sprite output goes to */
 int draw_sprite(const char *name, int32_t x, int32_t y, int half, uint32_t *w, uint32_t *h);  /* from the pools; 0 if found */
 int sprite_size(const char *name, uint32_t *w, uint32_t *h);   /* OS units; 0 if found */
+int wimp_pool_has(const char *name);                            /* the Wimp's pools have the sprite (wimp.c) */
 int sprite_size_in(const char *name, uint32_t area, uint32_t *w, uint32_t *h);   /* in an area of the task's (0: the pools) */
 int draw_sprite_in(const char *name, uint32_t area, int32_t x, int32_t y, uint32_t *w, uint32_t *h);
 void draw_icon(const Win *win, int k, const uint8_t *ic, int32_t ox, int32_t oy);  /* at work area origin ox, oy */

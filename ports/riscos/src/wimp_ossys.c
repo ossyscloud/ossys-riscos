@@ -1340,6 +1340,34 @@ static void be_pointer(PointerInfo *p) {
 
 /* ------------------------------------------------------------------------------------------------ the back end */
 
+/* The task bar, the window switcher and the window list show the task by the application it runs: Wimp_Initialise's name,
+ * and the application's sprite as the Filer gives it (riscos_ and its !name, cut to the 12 characters RISC OS looks up),
+ * if the Wimp's pools have that sprite (the application's !Boot or !Run put it there, or it is the ROM's). The application
+ * is the one -open or -run named, else Obey$Dir's when its leaf is an application's (an application run from a command
+ * line, or by another task). A program that is no application's keeps the name and sprite of the program it is. */
+static void name_task(void) {
+  char app[1100] = "", leaf[16] = "", sprite[32] = "", name[96];
+  const char *dir = start_app ? start_app : vars_get("Obey$Dir", 0);
+  if (dir) snprintf(app, sizeof app, "%s", dir);
+  size_t n = strlen(app);
+  while (n > 0 && (app[n - 1] == '/' || app[n - 1] == '.')) app[--n] = 0;
+  const char *l = app;
+  for (const char *c = app; *c; c++) if (*c == '/' || *c == '.' || *c == ':') l = c + 1;
+  if (l[0] == '!' && l[1]) {
+    snprintf(leaf, sizeof leaf, "%.12s", l);
+    if (wimp_pool_has(leaf)) {
+      snprintf(sprite, sizeof sprite, "riscos_%s", leaf);
+      for (char *c = sprite; *c; c++) if (*c >= 'A' && *c <= 'Z') *c = (char)(*c + 32);
+    }
+  }
+  snprintf(name, sizeof name, "%s", task_name);
+  to_utf8(name, sizeof name);
+  if (!name[0] && !sprite[0]) return;
+  ossys_desktop_error_t err;
+  if (ossys_desktop_wimp_name_task(desk, name, sprite, &err) != 0) wlog("  (the task's name and sprite not given to the desktop)");
+  else wlog("  (the task is \"%s\" in the task bar, sprite %s)", name, sprite[0] ? sprite : "as it was");
+}
+
 static int be_start(void) {
   if (started) return 0;
   if (getenv("RISCOS_SCREEN") && !strcmp(getenv("RISCOS_SCREEN"), "none")) return -1;
@@ -1358,6 +1386,7 @@ static int be_start(void) {
   /* Tasks names the task (the process is riscos) by its first thread's name, given as prctl would give it. */
   ossys_handle pr;
   if (task_name[0] && ossys_lookup(OSSYS_KERNEL_PROCESS, &pr) == 0) { ossys_kernel_error_t kerr; ossys_kernel_process_name_thread(pr, (uint32_t)getpid(), task_name, &kerr); ossys_drop(pr); }
+  name_task();
   if (screen_on) wlog("  (the screen was on already, %dx%d at %d bits: the Wimp's mode is selected)", cur_mode.xres, cur_mode.yres, 1 << cur_mode.log2bpp);
   win_close();                                                    /* (the screen's own window, if a program drew before) */
   win_suppressed = 1; win_wimp_mode = 1; win_poll_hook = pump;
