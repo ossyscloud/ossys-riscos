@@ -298,14 +298,14 @@ static err_t resolve_in(const char *base_host, const char *rest, Obj *o, int mus
     else if (*comp) {
       char leaf[512];
       if (find_leaf(cur, comp, leaf, sizeof leaf)) {
-        size_t l = strlen(cur); snprintf(cur + l, sizeof cur - l, "/%s", leaf);
+        size_t l = strlen(cur); snprintf(cur + l, sizeof cur - l, "%s%s", l && cur[l - 1] == '/' ? "" : "/", leaf);   /* (with $ at /, one slash) */
         /* An image file with more of the name after it: the rest is inside the image. */
         int img;
         if (dot && imagefs_any() && (img = image_of(cur))) return resolve_in_image(img, cur, "", dot + 1, o, must_exist);
       }
       else {
         char h[512]; host_leaf(comp, h, sizeof h);
-        size_t l = strlen(cur); snprintf(cur + l, sizeof cur - l, "/%s", h);
+        size_t l = strlen(cur); snprintf(cur + l, sizeof cur - l, "%s%s", l && cur[l - 1] == '/' ? "" : "/", h);
         if (must_exist || (dot && !in_auto(cur))) return mkerr(0xD6, "File '%s' not found", comp);
       }
     }

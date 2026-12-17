@@ -55,6 +55,7 @@ typedef struct {
   int32_t ew, eh;                         /* the work area told, pixels (0: none) */
   int popup, top;
   uint32_t pane;                          /* a pane: the OSSys window it is stacked with (0: none) */
+  int above;                              /* the task's window just above it in its stack when last opened (-1: none) */
   uint32_t scrolled_at; int32_t told_x, told_y;   /* a scroll asked of the desktop: its own reports of older ones are stale */
   int32_t moved_x[4], moved_y[4]; int nmoved;     /* places asked of the desktop, oldest first: its reports of them are echoes */
 } OWin;
@@ -354,6 +355,7 @@ static void be_opened(int i, int first) {
   int32_t ex0 = rdw(w->def, 40), ey1 = rdw(w->def, 52);
   int32_t ew = (f.vs || f.hs) ? (rdw(w->def, 48) - ex0) >> 1 : 0, eh = (f.vs || f.hs) ? (ey1 - rdw(w->def, 44)) >> 1 : 0;
   int32_t sx = rdw(w->def, 16), sy = rdw(w->def, 20);
+  int created = !o->h;
   if (!o->h) {
     char t[128]; title_of(i, t, sizeof t);
     if (!t[0]) snprintf(t, sizeof t, "%s", task_name);
@@ -390,6 +392,14 @@ static void be_opened(int i, int first) {
     ossys_desktop_window_set_scroll(o->h, o->told_x, o->told_y);
   }
   o->vis = v; o->sx = sx; o->sy = sy;
+  /* The desktop follows the task's stack: a window opened behind others of the task's (a main window opened after the
+     tool bars it keeps in front of it, as RISC OS tasks open their panes) comes under them, those above it raised again,
+     nearest first. (A new window comes to the front of the desktop, and one moved down the stack stays where it was.) */
+  int p = -1; for (int k = 0; k < nstack; k++) if (stack[k] == i) { p = k; break; }
+  int above = p > 0 ? stack[p - 1] : -1;
+  if (p > 0 && (created || above != o->above))
+    for (int k = p - 1; k >= 0; k--) { int q = stack[k]; if (ow[q].h && !ow[q].popup && !wins[q].as_menu) ossys_desktop_window_raise(ow[q].h); }
+  o->above = above;
   tops();
   panes();
 }
@@ -1054,7 +1064,12 @@ static void be_busy(int on) { for (int i = 0; i < nwins; i++) if (ow[i].h) ossys
 
 static void pointer_in(int i, int32_t cx, int32_t cy) {
   Box v = win_visible(&wins[i]);
-  ptr.x = v.x0 + 2 * cx; ptr.y = v.y1 - 1 - 2 * cy; ptr.win = i; ptr.bar = -1;
+  ptr.x = v.x0 + 2 * cx; ptr.y = v.y1 - 1 - 2 * cy; ptr.bar = -1;
+  /* While a button is held the page gives the moves to the canvas the press was in, wherever the pointer goes: past its
+     edge it is over whichever of the task's windows is there, or none, as Wimp_GetPointerInfo says on RISC OS (a task
+     that follows a drag itself, from its null events, places what is dropped by the window it names). */
+  if (ptr.x < v.x0 || ptr.x >= v.x1 || ptr.y < v.y0 || ptr.y >= v.y1) i = wimp_window_at(ptr.x, ptr.y);
+  ptr.win = i;
   mouse_x = ptr.x; mouse_y = ptr.y; mouse_time = monotonic_cs();
 }
 static int buttons_of(uint32_t b, uint32_t mods) {
@@ -1106,7 +1121,17 @@ static int foreign;
 static int raised_win = -1; static uint32_t raised_at;
 static void raised_check(void) {
   if (raised_win < 0 || monotonic_cs() - raised_at < 5) return;
-  if (wins[raised_win].used && wins[raised_win].open) { wlog("  (&%X raised on the desktop: on top of the task's stack)", wins[raised_win].handle); wimp_stack_top(raised_win); tops(); }
+  if (wins[raised_win].used && wins[raised_win].open) {
+    int i = raised_win, below = nstack && stack[0] != i;
+    wlog("  (&%X raised on the desktop: on top of the task's stack)", wins[i].handle); wimp_stack_top(i); tops();
+    /* Brought up from under others of the task's: it is asked to open on top (Open_Window_Request, behind -1), as the
+       Wimp asks when its title bar is clicked, so that a task that keeps tool bars in front of it opens them again. */
+    if (below) {
+      BeEvent e; memset(&e, 0, sizeof e); e.kind = BE_OPEN; e.win = i;
+      for (int k = 0; k < 6; k++) e.geom[k] = rdw(wins[i].def, 4 * k);
+      e.geom[6] = -1; emit(&e);
+    }
+  }
   raised_win = -1;
 }
 

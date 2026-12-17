@@ -713,6 +713,30 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stdout).toMatch(/^Program renumbered\ngood 0 system\s+0\ncount -1 free -1 first -1 next -1 again 0\nUnrecognised sprite data/);
   }, 60_000);
 
+  // ColourTrans works out a destination's colours again only when its palette changes: the screen and a sprite without
+  // a palette both have none, so output switched to such a sprite must tell it (Service_SwitchingOutputToSprite).
+  it("gives a sprite of 256 colours its own colour numbers once output is switched to it from the screen", () => {
+    writeFileSync(join(dir, "ct8,fff"), [
+      'F%=OPENOUT("$.ct8res"):DIM a% 20000',
+      "!a%=20000:a%!8=16:SYS \"OS_SpriteOp\",&109,a%:SYS \"OS_SpriteOp\",&10F,a%,\"s\",0,16,16,28",
+      'SYS "Wimp_Initialise",310,&4B534154,"T"',
+      'SYS "ColourTrans_ReturnColourNumber",&BAEDED00 TO s%',
+      'SYS "ColourTrans_ReturnColourNumberForMode",&BAEDED00,28 TO m%',
+      'SYS "OS_SpriteOp",&13C,a%,"s",0 TO r0%,r1%,r2%,r3%',
+      'SYS "ColourTrans_ReturnColourNumber",&BAEDED00 TO c%',
+      'SYS "ColourTrans_SetGCOL",&BAEDED00,,,&180:RECTANGLE FILL 0,0,31,31',
+      'SYS "OS_SpriteOp",r0%,r1%,r2%,r3%',
+      'SYS "ColourTrans_ReturnColourNumber",&BAEDED00 TO b%',
+      'SYS "OS_SpriteOp",&129,a%,"s",4,4 TO ,,,,,p%',
+      'BPUT#F%,STR$(s%>255)+" "+STR$(c%=m%)+" "+STR$(b%=s%)+" "+STR$(p%<256)',
+      'SYS "Wimp_CloseDown":CLOSE#F%', "",
+    ].join("\n"));
+    const r = runNative(dir, ["BASIC", "-quit", "$.ct8"], { RISCOS_WIMP: "screen" });
+    expect(r.stderr).toBe("");
+    // the screen's of 16 million colours; the sprite's mode's own; the screen's again after; the fill in the sprite
+    expect(readFileSync(join(dir, "ct8res"), "utf8").trim()).toBe("-1 -1 -1 -1");
+  }, 60_000);
+
   // Rows and columns: RISC OS 5's kernel gives 31, 32, 45 and 46 to SpriteExtend's 57 and 58 with a count of one, so ours does.
   it("inserts and deletes a sprite's rows and columns, OS_SpriteOp 31, 32, 45, 46, 57 and 58", () => {
     writeFileSync(join(dir, "rows,fff"), [

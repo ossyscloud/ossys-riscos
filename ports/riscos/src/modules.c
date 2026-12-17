@@ -50,6 +50,8 @@ static Mod *by_title(const char *t) {
   return 0;
 }
 
+int module_running(const char *title) { Mod *m = by_title(title); return m && m->base && !m->loading; }
+
 /* Reads a module's header from a host buffer: title, SWI chunk and names, commands. */
 static void describe(Mod *m, const uint8_t *d, uint32_t len) {
   #define W(o) ((o) + 4 <= len ? (uint32_t)d[o] | (uint32_t)d[(o) + 1] << 8 | (uint32_t)d[(o) + 2] << 16 | (uint32_t)d[(o) + 3] << 24 : 0)

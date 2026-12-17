@@ -554,6 +554,7 @@ err_t swi_spriteop(void) {
     }
     case 54: return 0;
     case 60: case 61: {
+      uint32_t r4 = cpu.r[4], r5 = cpu.r[5];
       uint32_t prev0 = out_state.op, prev1 = out_state.area, prev2 = out_state.sprite, prev3 = out_state.save;
       if (!cpu.r[2]) { target_screen(); out_state.op = 0; out_state.area = 0; out_state.sprite = 0; }
       else {
@@ -563,7 +564,14 @@ err_t swi_spriteop(void) {
         out_state.op = r0; out_state.area = area; out_state.sprite = s;
       }
       out_state.save = cpu.r[3];
-      cpu.r[0] = prev0 ? prev0 : 0x200 + 60; cpu.r[1] = prev1; cpu.r[2] = prev2; cpu.r[3] = prev3;
+      /* Service_SwitchingOutputToSprite, once output has moved (R2 the reason, R3 the area, R4 the sprite or 0 for the
+         screen, R5 the save area), then ColourTrans's cache invalidated: ColourTrans works out a destination's colours
+         again only when its palette changes, and the screen and a sprite without a palette both have none, so a GCOL
+         for a sprite of 256 colours would otherwise stay a screen's of 16 million. */
+      cpu.r[2] = r0; cpu.r[3] = out_state.area; cpu.r[4] = out_state.sprite; cpu.r[5] = out_state.save;
+      service_call(0x72);
+      if (module_running("ColourTrans")) swi_call(0x60750);   /* XColourTrans_InvalidateCache */
+      cpu.r[0] = prev0 ? prev0 : 0x200 + 60; cpu.r[1] = prev1; cpu.r[2] = prev2; cpu.r[3] = prev3; cpu.r[4] = r4; cpu.r[5] = r5;
       return 0;
     }
     case 62: cpu.r[3] = 1024; return 0;
