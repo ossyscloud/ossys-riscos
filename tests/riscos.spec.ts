@@ -94,7 +94,7 @@ test("a BASIC program's screen is a window on the desktop", async ({ page }) => 
   test.skip(!/odules-yes\s*$/.test(probe), "the RISC OS modules are not in this image");
   // (A BASIC program, gfx,ffb, run from a viewer by its RISC OS type: the Filer has riscos run it.)
   await typeCommand(page, text, "mkdir -p /home/r4b && printf 'MODE 28\\nGCOL 128+3:CLG\\nGCOL 15:CIRCLE FILL 640,480,200\\n' > /home/r4b/gfx,ffb && filer open /home/r4b");
-  const viewer = page.locator(".window").filter({ has: page.locator(".title", { hasText: /^\/home\/r4b$/ }) });
+  const viewer = page.locator('.window[data-kind="icons"][data-help="/home/r4b"]');
   // (A viewer shows the name without its ",ffb": the sprite shows the type.)
   await viewer.getByRole("button", { name: "gfx", exact: true }).dblclick({ timeout: 20_000 });
   const screen = page.locator('.window[data-kind="canvas"]');
@@ -141,7 +141,7 @@ test("a RISC OS application in a viewer: its own sprites, its file type, and its
   ].join(";");
   // (In the shell's double quotes: \" and \$ as themselves, and ! written as Python's \x21, past bash's history.)
   await typeCommand(page, text, `rm -rf /home/r4c /home/r4c-ran; python -c "${make.replace(/"/g, '\\"').replace(/\$/g, "\\$").replace(/!/g, "\\x21")}" && filer open /home/r4c`);
-  const viewer = page.locator(".window").filter({ has: page.locator(".title", { hasText: /^\/home\/r4c$/ }) });
+  const viewer = page.locator('.window[data-kind="icons"][data-help="/home/r4c"]');
   const app = viewer.locator(".item", { hasText: "!Help" }), doc = viewer.getByRole("button", { name: "doc", exact: true });
   const width = (item: typeof app) => item.locator("img").evaluate((img) => (img as HTMLImageElement).naturalWidth);
   await expect.poll(() => width(app), { timeout: 30_000 }).toBe(2);
@@ -149,7 +149,7 @@ test("a RISC OS application in a viewer: its own sprites, its file type, and its
   // OSSys's own !Help, beside it, keeps its own icon.
   await term.locator(".title").click();
   await typeCommand(page, text, "filer open /apps");
-  const apps = page.locator(".window").filter({ has: page.locator(".title", { hasText: /^\/apps$/ }) });
+  const apps = page.locator('.window[data-kind="icons"][data-help="/apps"]');
   const ours = apps.locator(".item", { hasText: "!Help" });
   await expect.poll(() => width(ours), { timeout: 20_000 }).toBeGreaterThan(2);
   expect(await ours.locator("img").getAttribute("src")).not.toBe(await app.locator("img").getAttribute("src"));
@@ -181,7 +181,7 @@ test("RISC OS 5's file-type sprites are there at the start, and a later sprite r
   const probe = await typeCommand(page, text, "test -f /usr/systems/riscos/riscos/!Boot/Sprites/riscos_file_ae9.png && echo start-yes || echo start-no");
   test.skip(!/start-yes\s*$/.test(probe), "the RISC OS modules are not in this image");
   await typeCommand(page, text, "rm -rf /home/r5s /tmp/r5s; mkdir -p /home/r5s /tmp/r5s; echo x >/home/r5s/a,ae9; echo x >/home/r5s/b,123; filer open /home/r5s");
-  const viewer = page.locator(".window").filter({ has: page.locator(".title", { hasText: /^\/home\/r5s$/ }) });
+  const viewer = page.locator('.window[data-kind="icons"][data-help="/home/r5s"]');
   const known = viewer.getByRole("button", { name: "a", exact: true }), unknown = viewer.getByRole("button", { name: "b", exact: true });
   const src = (item: typeof known) => item.locator("img").getAttribute("src");
   await expect.poll(async () => (await src(known)) !== (await src(unknown)), { timeout: 30_000 }).toBe(true);
@@ -214,7 +214,7 @@ test("a double-clicked sprite file shows its sprites in the ROM's !Paint", async
     "open('/home/r6p/sprites,ff9','wb').write(struct.pack('<3I',3,16,16+len(b))+b)",
   ].join(";");
   await typeCommand(page, text, `rm -rf /home/r6p; python -c "${make.replace(/"/g, '\\"').replace(/\$/g, "\\$").replace(/!/g, "\\x21")}" && filer open /home/r6p`);
-  const viewer = page.locator(".window").filter({ has: page.locator(".title", { hasText: /^\/home\/r6p$/ }) });
+  const viewer = page.locator('.window[data-kind="icons"][data-help="/home/r6p"]');
   await viewer.getByRole("button", { name: "sprites", exact: true }).dblclick();
   // (Paint's sprite file window: its three names and their pictures on a light ground, no error box.)
   const file = page.locator('.window[data-kind="canvas"]').filter({ has: page.locator(".title", { hasText: /sprites$/ }) });
@@ -311,7 +311,7 @@ test("the ROM's !Edit in OSSys windows: the icon bar, typing, the menu, saving, 
   await typeCommand(page, text, "printf 'dropped in\\n' > /home/r3b-drop.txt");
   await page.keyboard.type("filer open /home");
   await page.keyboard.press("Enter");
-  const viewer = page.locator(".window").filter({ has: page.locator(".title", { hasText: /^\/home$/ }) });
+  const viewer = page.locator('.window[data-kind="icons"][data-help="/home"]');
   await expect(viewer.locator(".item", { hasText: "r3b-drop.txt" })).toBeVisible({ timeout: 20_000 });
   // (The Terminal sent behind, the viewer moved off to the right, so neither covers Edit's window.)
   await term.locator(".titlebar .back").click();
