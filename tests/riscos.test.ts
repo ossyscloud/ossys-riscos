@@ -244,6 +244,32 @@ describe.skipIf(!haveGcc || !haveModules)("26-bit modules (built natively)", () 
       rmSync(dir, { recursive: true, force: true });
     }
   }, 60_000);
+
+  // As RISC OS does: *RMLoad of a module loaded already replaces it (finalised, then the file's started); *RMEnsure reads
+  // the version from column 16 of the help string, reached here by spaces with no tab; null: takes what is written and
+  // reads as empty; a shadow mode (MODE 128+n) puts the VDU drivers in bank 2, so with bank 1 shown the driver's address
+  // is a bank past the display's. A 26-bit module another task loaded is started in the 26-bit modules' heap.
+  it("replaces a module loaded again, reads a version after spaces, and has null: and shadow modes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "riscos-rml-"));
+    try {
+      const mod = Buffer.from(TEST26, "base64"), help = mod.indexOf("Test26\t1.00 (12 Dec 2026)");
+      Buffer.from("Test26          1.00\0\0\0\0\0").copy(mod, help);
+      writeFileSync(join(dir, "Test26,ffa"), mod);
+      writeFileSync(join(dir, "t,feb"), "RMLoad Test26\nRMLoad Test26\nRMEnsure Test26 1.00 Echo too old\nBASIC -quit $.b\nBASIC -quit $.s\n");
+      writeFileSync(join(dir, "b,ffb"), 'F%=OPENOUT("null:Log"):BPUT#F%,65:e%=EXT#F%:CLOSE#F%:G%=OPENIN("null:"):PRINT e%;" ";EOF#G%:CLOSE#G%\n');
+      writeFileSync(join(dir, "s,ffb"), 'MODE 140:PLOT 69,0,0:SYS "OS_Byte",113,1:DIM v% 12:v%!0=148:v%!4=149:v%!8=-1:SYS "OS_ReadVduVariables",v%,v%:PRINT v%!0-v%!4\n');
+      const r = runNative(dir, ["Obey", "t"]);
+      expect(r.stderr).toBe("");
+      expect(r.stdout.replace(/Program renumbered\n/g, "")).toMatch(/^Init26\nFinal26\nInit26\n +0 -1\n[^]* 81920\n$/);
+      // Known only from the session's record (another task loaded it), it is started here in the 26-bit modules' heap.
+      const tasks = { RISCOS_TASKS_DIR: join(dir, "tasks") };
+      writeFileSync(join(dir, "m,ffb"), 'SYS "OS_Module",18,"Test26" TO ,,,b%:PRINT b%<&4000000\n');
+      expect(runNative(dir, ["RMLoad", "Test26"], tasks).stdout).toBe("Init26\n");
+      expect(runNative(dir, ["BASIC", "-quit", "$.m"], tasks).stdout.replace(/Program renumbered\n/, "")).toBe("Init26\n        -1\n");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
 
 // A Draw file made here: a red triangle outlined in black, a blue shape of Bézier curves, a thick green line.

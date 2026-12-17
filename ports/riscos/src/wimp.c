@@ -243,7 +243,9 @@ void ensure_screen(void) {
   uint32_t sel[] = { 1, (uint32_t)wimp_scr_w, (uint32_t)wimp_scr_h, 5, 0xFFFFFFFFu, 4, 1, 5, 1, 0xFFFFFFFFu };
   mem_write(b, sel, sizeof sel);
   uint32_t r[16]; memcpy(r, cpu.r, sizeof r);
+  screen_wimp_selecting = 1;
   cpu.r[0] = 0; cpu.r[1] = b; swi_call(0x65);
+  screen_wimp_selecting = 0;
   memcpy(cpu.r, r, sizeof r);
   /* As RISC OS's Wimp sets it: VDU 5 characters 16 by 32 OS units, whatever the mode's eigen factors. */
   static const uint8_t size[] = { 23, 17, 7, 6, 0, 0, 0, 0, 0, 0 };
@@ -1147,6 +1149,8 @@ err_t swi_wimp(uint32_t n) {
       return 0;
     }
     case 7: case 33:                                              /* Poll, PollIdle */
+      /* Back from a screen of its own: the desktop's mode again, and every window drawn afresh. */
+      if (screen_taken) { screen_give_back(); ensure_screen(); for (int i = 0; i < nwins; i++) if (wins[i].open) invalidate_all(i); }
       if (!polled_since_start) tasks_first_poll(task_handle);
       polled_since_start = 1; return poll(k == 33);
     case 8: {                                                     /* RedrawWindow */
@@ -1337,9 +1341,10 @@ err_t swi_wimp(uint32_t n) {
       if (cli_loads_module(s1)) {                                 /* (a module: this task's, so loaded here) */
         wlog("Wimp_StartTask \"%s\" (a module, here)", s1);
         /* A helper the user's PreDesk put in every process is this task's already. */
-        extern int module_was_loaded;
-        module_was_loaded = 0;
+        extern int module_was_loaded, module_keep_loaded;
+        module_was_loaded = 0; module_keep_loaded = 1;
         err_t e = cli_vectored(s1); cpu.r[0] = 0;
+        module_keep_loaded = 0;
         return module_was_loaded ? 0 : e;
       }
       /* A module's task started as RISC OS's idiom has it: its command enters the module, whose start code, finding

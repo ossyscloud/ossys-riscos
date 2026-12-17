@@ -157,6 +157,21 @@ static int drv_bank = 1, disp_bank = 1;
 static uint32_t bank_size(void) { return ((((uint32_t)cur_mode.xres << cur_mode.log2bpp) / 8 + 3) & ~3u) * (uint32_t)cur_mode.yres; }
 static uint32_t drv_off(void) { return (uint32_t)(drv_bank - 1) * bank_size(); }
 static uint32_t disp_off(void) { return (uint32_t)(disp_bank - 1) * bank_size(); }
+/* Shadowing (OS_Byte 114 0, or a mode number with bit 7 set, as MODE 128+n): the new mode's VDU drivers and display
+ * both in bank 2, the area grown to hold two banks. A program that draws through the driver's address with bank 1
+ * shown, then shows bank 2, so shows what it has drawn. */
+static int shadow_state;
+static void mode_shadowed(int shadow) {
+  if (!shadow && !shadow_state) return;
+  uint32_t two = 2 * bank_size();
+  if (two > SCREEN_MAX) return;
+  if (two > scr_area) scr_area = two;
+  memset(screen_mem + bank_size(), 0, bank_size());
+  drv_bank = disp_bank = 2;
+  screen_tgt.base = SCREEN_BASE + drv_off();
+  if (tgt.is_screen) tgt.base = screen_tgt.base;
+  screen_damage(0, 0, cur_mode.xres - 1, cur_mode.yres - 1);
+}
 static uint32_t dot_pattern = 0xAAAAAAAAu;
 static int dot_len = 8;
 static int cursor_on = 1;
@@ -395,6 +410,7 @@ void screen_set_target(const Target *t) {
 
 static void fill_rect_pix(int x0, int y0, int x1, int y1, uint32_t col, int action);
 
+static void screen_take(void);
 static err_t set_mode(const Mode *m) {
   uint32_t linelen = ((uint32_t)m->xres << m->log2bpp) / 8;
   linelen = (linelen + 3) & ~3u;
@@ -435,7 +451,26 @@ static err_t set_mode(const Mode *m) {
   cpu.r[2] = m->number >= 0 ? (uint32_t)m->number : 28; cpu.r[3] = 0;
   service_call(0x46);
   memcpy(cpu.r, keep, sizeof keep);
+  if (win_suppressed && !screen_wimp_selecting) screen_take();
   return 0;
+}
+
+/* A Wimp task whose windows OSSys shows that selects a mode of its own leaves the desktop for the whole screen, as a
+ * game started from the icon bar does on RISC OS: the screen is shown in a window of its own, its keys the program's
+ * (INKEY, OS_ReadC), until the task polls the Wimp again. */
+int screen_taken, screen_wimp_selecting;
+static void screen_take(void) {
+  extern char task_name[];
+  win_suppressed = 0; win_wimp_mode = 0;
+  if (win_open(win_w, win_h, task_name[0] ? task_name : "RISC OS")) { win_suppressed = 1; win_wimp_mode = 1; return; }
+  screen_taken = 1;
+  screen_damage(0, 0, cur_mode.xres - 1, cur_mode.yres - 1);
+}
+void screen_give_back(void) {
+  if (!screen_taken) return;
+  screen_taken = 0;
+  win_close();
+  win_suppressed = 1; win_wimp_mode = 1; screen_direct = 0;
 }
 
 void screen_activate(void) {
@@ -902,7 +937,7 @@ static void vdu23(const uint8_t *q) {
 
 void screen_control(uint8_t code, const uint8_t *q) {
   if (screen_wants(code) && !screen_on && code != 25) {
-    if (code == 22) { Mode m; mode_from_number(q[0] & 127, &m); set_mode(&m); }
+    if (code == 22) { Mode m; mode_from_number(q[0] & 127, &m); if (!set_mode(&m)) mode_shadowed(q[0] & 128); }
     screen_activate();
     if (code == 22) return;
   }
@@ -964,7 +999,7 @@ void screen_control(uint8_t code, const uint8_t *q) {
       break;
     }
     case 20: default_colours(); if (tgt.is_screen) default_palette(); if (screen_on) screen_damage(0, 0, cur_mode.xres - 1, cur_mode.yres - 1); break;
-    case 22: { Mode m; mode_from_number(q[0] & 127, &m); target_screen(); set_mode(&m); break; }
+    case 22: { Mode m; mode_from_number(q[0] & 127, &m); target_screen(); if (!set_mode(&m)) mode_shadowed(q[0] & 128); break; }
     case 23: vdu23(q); break;
     case 24: set_graphics_window(s16(q), s16(q + 2), s16(q + 4), s16(q + 6)); break;
     case 25: plot(q[0], s16(q + 1), s16(q + 3)); break;
@@ -1262,7 +1297,8 @@ err_t screen_osbyte(uint32_t a, uint32_t x, uint32_t y, int *handled) {
     }
     case 250: cpu.r[1] = (uint32_t)drv_bank; return 0;
     case 251: cpu.r[1] = (uint32_t)disp_bank; return 0;
-    case 106: case 114: return 0;
+    case 106: return 0;
+    case 114: cpu.r[1] = shadow_state ? 0 : 1; shadow_state = x == 0; return 0;   /* the next mode change shadowed: 0 */
     case 117: cpu.r[1] = (v.vdu5 ? 0x20 : 0) | (paged ? 0x04 : 0) | (cursor_on ? 0 : 0x40); return 0;
     case 134: {
       if (!screen_on) { *handled = 0; return 0; }

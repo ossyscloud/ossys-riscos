@@ -364,6 +364,19 @@ static err_t c_rmrun(const char *t) {
   cpu.r[0] = 2; cpu.r[1] = nb; cpu.r[2] = pb;
   return swi_modules(0x1E);
 }
+/* A module's version from its help string, as RISC OS's kernel reads it for *RMEnsure: the text from column 16 (a tab
+ * moving to the next multiple of 8), past spaces, so a title of 15 characters and a space reaches it as well as one
+ * padded with tabs. A help string that is not laid out so but has a tab after its title gives what follows the tab. */
+static double help_version(const char *help) {
+  const char *p = help; int col = 0;
+  while (*p && col < 16) { col = *p == '\t' ? (col + 8) & ~7 : col + 1; p++; }
+  while (*p == ' ' || *p == '\t') p++;
+  if (isdigit((unsigned char)*p)) return atof(p);
+  const char *tab = strchr(help, '\t');
+  if (!tab) return 0;
+  while (*tab == '\t') tab++;
+  return atof(tab);
+}
 static err_t c_rmensure(const char *t) {
   char n[256], v[64]; const char *r = split(t, n, sizeof n); r = split(r, v, sizeof v);
   /* What this kernel does itself, in place of RISC OS's modules of these names. */
@@ -378,8 +391,7 @@ static err_t c_rmensure(const char *t) {
     cpu.r[0] = 18; uint32_t nb = KBUF_BASE + 0x1F00; mem_write(nb, n, (uint32_t)strlen(n) + 1); cpu.r[1] = nb;
     if (!swi_modules(0x1E)) {
       uint32_t base = cpu.r[3]; char help[256]; mem_str(help, sizeof help, base + mem_rd32(base + 20), 1);
-      char *tab = strchr(help, '\t'); double have = 0; if (tab) { while (*tab == '\t') tab++; have = atof(tab); }
-      if (have + 1e-9 >= atof(v)) return 0;
+      if (help_version(help) + 1e-9 >= atof(v)) return 0;
     }
   }
   if (!*r) return mkerr(0x102, "Module %s not found", n);

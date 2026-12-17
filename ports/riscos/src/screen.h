@@ -101,6 +101,9 @@ void win_close(void);
 typedef struct { int kind, x, y, buttons, key; } WinInput;   /* 1 press, 2 release, 3 move, 4 key */
 extern int win_wimp_mode;
 extern int win_suppressed;                               /* no window of its own: a back end shows the screen */
+extern int screen_taken;                                 /* a Wimp task has the screen to itself, in a window of its own */
+extern int screen_wimp_selecting;                        /* the Wimp is selecting its own mode */
+void screen_give_back(void);                             /* the screen the Wimp's again, if a task had taken it */
 extern void (*win_poll_hook)(void);                      /* then win_poll (OS_Mouse, INKEY) asks the back end for input */
 int win_key_code(const char *key, uint32_t mods);       /* a key as RISC OS codes it, or -1 (text comes as text) */
 void win_key_state(const char *code, uint32_t mods, int down);  /* keys held (code null and up: none) */

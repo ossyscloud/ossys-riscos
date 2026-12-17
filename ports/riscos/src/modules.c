@@ -333,6 +333,7 @@ static int rom_calls_clib(uint32_t at, const uint8_t *d, uint32_t len) {
   return 0;
 }
 
+static int says_32bit(const uint8_t *d, uint32_t len);
 static err_t ensure_loaded(Mod *m) {
   if (m->base) return 0;
   if (m->loading) return mkerr(0x101, "Module %s is starting", m->title);
@@ -346,6 +347,9 @@ static err_t ensure_loaded(Mod *m) {
   if (!strcmp(m->title, "FontManager")) module_ensure("ROMFonts");
   uint32_t len; uint8_t *d = read_host(m->file, &len);
   if (!d) return mkerr(0x101, "Module %s can't be read", m->title);
+  /* As for one loaded from its file by name: one that does not say it is 32-bit (one another task loaded, known from
+   * the session's record) runs in the 26-bit modes, its code in their heap. */
+  m->is26 = !m->romaddr && !says_32bit(d, len);
   /* A ROM C module is linked against the ROM's copy of the C library: its stubs branch straight into the
    * SharedCLibrary at its ROM address (_Shared_Lib_Module_SWI_Code, then every library routine), with no SWI to
    * load it on the way. So the library is started first. */
@@ -422,15 +426,22 @@ static void kill_module(Mod *m) {
 }
 
 int module_was_loaded;   /* set when a load is refused because a module of that title is loaded already */
+int module_keep_loaded;  /* while set, a load of a module loaded already is refused (module_was_loaded) */
 err_t module_load_file(const char *host, const char *tail, uint32_t *base) {
   uint32_t len; uint8_t *d = read_host(host, &len);
   if (!d) return mkerr(0xD6, "File not found");
   Mod probe; memset(&probe, 0, sizeof probe); describe(&probe, d, len);
   Mod *m = by_title(probe.title);
-  /* One another task loaded, from another file, gives way to this one's (as RISC OS replaces a module: an application
-   * that finds an older one by *RMEnsure loads its own). */
-  if (m && m->from_record) { if (m->base && strcmp(m->file, host)) kill_module(m); if (!m->base) { snprintf(m->file, sizeof m->file, "%s", host); m->from_record = 0; } }
-  if (m && m->base) { free(d); module_was_loaded = 1; return mkerr(0x101, "Module %s is already loaded", probe.title); }   /* (RISC OS replaces it) */
+  if (m && m->base && module_keep_loaded) { free(d); module_was_loaded = 1; return mkerr(0x101, "Module %s is already loaded", probe.title); }
+  /* One loaded already is replaced, as RISC OS's OS_Module 1 does: it is finalised and the file's started in its
+   * place (an application that finds an older one by *RMEnsure, or none it can read the version of, loads its own).
+   * One from the ROM gives way to the file's in the RMA, its own code left where it was. */
+  if (m && m->base) {
+    if (m->loading) { free(d); return mkerr(0x101, "Module %s is starting", m->title); }
+    kill_module(m);
+    if (strcmp(m->file, host)) { snprintf(m->file, sizeof m->file, "%s", host); m->romaddr = 0; }
+  }
+  if (m && m->from_record) { snprintf(m->file, sizeof m->file, "%s", host); m->from_record = 0; }
   if (!m) { m = add_mod(probe.title); m->swibase = probe.swibase; snprintf(m->prefix, sizeof m->prefix, "%s", probe.prefix); m->swis = probe.swis; m->nswis = probe.nswis; m->cmds = probe.cmds; m->ncmds = probe.ncmds; }
   if (!m->file[0]) snprintf(m->file, sizeof m->file, "%s", host);
   /* One that does not say it is 32-bit (which RISC OS 5 refuses) runs in the 26-bit modes. */

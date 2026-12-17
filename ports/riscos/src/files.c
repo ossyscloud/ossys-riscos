@@ -399,6 +399,9 @@ static err_t resolve(const char *name, Obj *o, int must_exist, int depth) {
       memcpy(base, rest, n); base[n] = 0;
       return resolve_in(*base ? base : "/", s + 1, o, must_exist);
     }
+    /* FileSwitch's null: device, whatever follows it: what is written there is thrown away, and reading it finds its
+     * end at once (a C program's "> null:Log" on its command line). */
+    if (!strcasecmp(pre, "null")) { o->res = 0; snprintf(o->host, sizeof o->host, "/dev/null"); return 0; }
     if (is_fs_name(pre)) {
       if (*rest == ':') { rest++; const char *d = strchr(rest, '.'); rest = d ? d + 1 : rest + strlen(rest); if (*rest == '$') rest++; if (*rest == '.') rest++; return resolve_in(fs_root, rest, o, must_exist); }
       return resolve_in(fs_csd, rest, o, must_exist);
@@ -509,9 +512,10 @@ static void catinfo(const Obj *o, Cat *c) {
 /* owned: data is an RMA block of ours. held: an image file's, which the image filing system holds (not closed by a
  * close of all files). img: a file inside an image open for writing, its image filing system + 1, the image file and
  * the path inside: written whole into the image when it is closed (data, ext; cap the block's size). */
+/* nul: FileSwitch's null: device, with no file behind it. */
 /* mem: an image file being written whose filing system cannot read a file open for writing (a connected host folder):
  * held here whole while it is open (memlen, memcap), and written back whole when it is closed, if it changed. */
-typedef struct { int used, fd, res; uint32_t data, ext, ptr; int write, owned, held, img; uint32_t cap; char *img_host, *img_inner; uint8_t *mem; uint32_t memlen, memcap; int memdirty; char name[2048]; } Handle;
+typedef struct { int used, fd, res; uint32_t data, ext, ptr; int write, owned, held, img; uint32_t cap; char *img_host, *img_inner; uint8_t *mem; uint32_t memlen, memcap; int memdirty; int nul; char name[2048]; } Handle;
 static Handle handles[256];
 
 static err_t hclosed(void) { return mkerr(0xDE, "Channel not open"); }
@@ -544,6 +548,7 @@ static err_t hclose(Handle *h) {
 
 /* A host file's bytes, read, written, its length set or read: in memory for one held so (mem), else the file's. */
 static ssize_t hpread(Handle *h, void *to, size_t n, uint32_t at) {
+  if (h->nul) return 0;
   if (!h->mem) return pread(h->fd, to, n, at);
   if (at >= h->memlen) return 0;
   if (n > h->memlen - at) n = h->memlen - at;
@@ -551,6 +556,7 @@ static ssize_t hpread(Handle *h, void *to, size_t n, uint32_t at) {
   return (ssize_t)n;
 }
 static int htrunc(Handle *h, uint32_t n) {
+  if (h->nul) return 0;
   if (!h->mem) return ftruncate(h->fd, n);
   if (n > h->memcap) { uint32_t cap = n + n / 2 + 4096; uint8_t *m = realloc(h->mem, cap); if (!m) return -1; h->mem = m; h->memcap = cap; }
   if (n > h->memlen) memset(h->mem + h->memlen, 0, n - h->memlen);
@@ -558,6 +564,7 @@ static int htrunc(Handle *h, uint32_t n) {
   return 0;
 }
 static ssize_t hpwrite(Handle *h, const void *from, size_t n, uint32_t at) {
+  if (h->nul) return (ssize_t)n;
   if (!h->mem) return pwrite(h->fd, from, n, at);
   if (at + n > h->memlen && htrunc(h, at + (uint32_t)n)) return -1;
   memcpy(h->mem + at, from, n); h->memdirty = 1;
@@ -661,6 +668,10 @@ static err_t os_find(void) {
     if (!in) return mkerr(0xC1, "ResourceFS is read-only");
     h->used = 1; h->res = 1; h->data = res_data(o.entry); h->ext = res_len(o.entry);
     snprintf(h->name, sizeof h->name, "Resources:$.%s", o.respath);
+    cpu.r[0] = (uint32_t)slot; return 0;
+  }
+  if (!strcmp(o.host, "/dev/null")) {
+    h->used = 1; h->nul = 1; h->fd = -1; h->write = !in; snprintf(h->name, sizeof h->name, "%s", o.host);
     cpu.r[0] = (uint32_t)slot; return 0;
   }
   struct stat st;
@@ -772,6 +783,7 @@ static err_t os_args(void) {
     case 7: {                                    /* the canonical name */
       char name[2048];
       if (h->res) snprintf(name, sizeof name, "%s", h->name);
+      else if (h->nul) snprintf(name, sizeof name, "null:");
       else {
         const char *p = h->name + strlen(fs_root);
         snprintf(name, sizeof name, "HostFS::Home.$");

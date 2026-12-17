@@ -23,7 +23,8 @@
  *
  * A program that makes no sound pays nothing: the pump is live only once a channel handler or a linear handler is
  * installed and the sound system has been used, and goes quiet again (the stream closed) after half a second of
- * silence with nothing scheduled and no beat counting; a sound SWI wakes it.
+ * silence with nothing scheduled and no beat counting; a sound SWI wakes it. A channel handler of the program's own
+ * (a music player's, in place of SoundChannels) keeps it going, since its sounds start by its own SWIs.
  *
  * RISCOS_SOUND_WAV=<file> also writes what is played into a WAV file; RISCOS_SOUND_STATS reports the cost at the end.
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
@@ -38,6 +39,7 @@
 #endif
 
 #define NIL 3u                                  /* SoundSystemNIL: no handler */
+#define ROM_MODULES 0xFC000000u                 /* where the ROM's modules run */
 #define BUF0 (SOUND_WS + 0x2000u)               /* the two DMA buffers, 4 KiB each */
 #define BUF_SIZE 0x1000u
 
@@ -268,7 +270,10 @@ void sound_pump(int at_wait) {
   uint32_t total = (uint32_t)room * buflen;
   st.fills += (uint64_t)room; st.fill_us += now_us() - f0;
   if (loud) silent_bufs = 0; else silent_bufs += (uint32_t)room;
-  int quiet = !loud && (uint64_t)silent_bufs * buflen >= out_hz / 2 && (finishing || !valid(linear_fn)) && scheduler_idle(!finishing);
+  /* A channel handler of the program's own (a player module's, not the ROM's SoundChannels) may start to sound at any
+   * moment, from its own SWIs, as RISC OS's interrupt never stops: it keeps the pump going while it is installed. */
+  int own = valid(level1) && mem_rd32(level1) < ROM_MODULES;
+  int quiet = !loud && (uint64_t)silent_bufs * buflen >= out_hz / 2 && (finishing || (!valid(linear_fn) && !own)) && scheduler_idle(!finishing);
   memcpy(cpu.r, regs, sizeof regs);
   cpu.cpsr = psr;
   in_irq = 0;
