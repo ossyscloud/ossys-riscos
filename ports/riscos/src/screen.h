@@ -123,6 +123,10 @@ extern int key_transitions_wanted;                      /* keep each key's going
 int key_transition_take(void);                          /* given here, oldest first: an internal number, bit 7 down; or -1 */
 extern int mouse_x, mouse_y, mouse_buttons;             /* OS units from the screen's bottom left; 4 select, 2 menu, 1 adjust */
 extern uint32_t mouse_time;
+void mouse_bound(int x0, int y0, int x1, int y1);       /* the pointer kept within a box (OS units, inclusive; the */
+void mouse_unbound(void);                               /* screen's is none) */
+int mouse_bounded(void);
+int mouse_clamp(int *x, int *y);                        /* a position brought into the box: whether it moved */
 extern int win_closed;
 
 #endif

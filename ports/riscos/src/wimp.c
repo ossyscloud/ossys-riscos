@@ -382,6 +382,7 @@ static void open_window(int i, uint8_t nb[28]) {
   int32_t sx = rdw(nb, 16), sy = rdw(nb, 20);
   if (ex1 > ex0) { if (sx > ex1 - vw) sx = ex1 - vw; if (sx < ex0) sx = ex0; }
   if (ey1 > ey0) { if (sy < ey0 + vh) sy = ey0 + vh; if (sy > ey1) sy = ey1; }
+  if (sx != rdw(nb, 16) || sy != rdw(nb, 20)) wlog("  (scroll kept within the extent %d,%d,%d,%d: %d,%d)", ex0, ey0, ex1, ey1, sx, sy);
   wrw(nb, 16, (uint32_t)sx); wrw(nb, 20, (uint32_t)sy);
   int first = !w->open;
   Box oldo = wimp_outline(i), oldv = win_visible(w);
@@ -670,6 +671,21 @@ void wimp_message(uint32_t reason, uint32_t action, const uint32_t *words, int n
   wimp_push(reason, b, 20 + 4 * n);
 }
 
+/* A drag of a box (Wimp_DragBox 5 to 12) keeps the pointer where the box stays within its parent: a rubber box's corner
+ * (6, 9) within the parent, any other box moved with the pointer whole within it. Its end, or its cancelling, lifts the
+ * bound, as RISC OS's Wimp sets the screen's again. A drag out of the window (a save box's icon) is bounded by the
+ * screen, which is none. */
+static int drag_bounded;
+static void drag_bound(int type, Box box, Box p) {
+  if (type < 5 || type > 12) return;
+  int32_t x = mouse_x, y = mouse_y;
+  if (type == 6 || type == 9) mouse_bound(p.x0, p.y0, p.x1 - 1, p.y1 - 1);
+  else mouse_bound(p.x0 + (x - box.x0), p.y0 + (y - box.y0), p.x1 - (box.x1 - x) - 1, p.y1 - (box.y1 - y) - 1);
+  drag_bounded = mouse_bounded();
+  if (drag_bounded) wlog("  (the pointer bounded by the drag's parent)");
+}
+static void drag_unbound(void) { if (drag_bounded) { drag_bounded = 0; mouse_unbound(); } }
+
 /* Raw input from the back end: the button types of the icon or work area under the pointer decide what is reported
  * (PRM 3, "Icon button types"): clicks, double clicks (within half a second, close by), drags, releases. */
 static struct { int down, win, icon, type, dragged; int32_t x, y; int buttons; uint32_t t; } press;
@@ -786,6 +802,7 @@ void wimp_input(const BeEvent *e) {
       return;
     }
     case BE_DRAG_END: {
+      drag_unbound();
       uint8_t b[16]; wrw(b, 0, (uint32_t)e->box.x0); wrw(b, 4, (uint32_t)e->box.y0); wrw(b, 8, (uint32_t)e->box.x1); wrw(b, 12, (uint32_t)e->box.y1);
       wimp_push(7, b, 16);
       return;
@@ -1263,12 +1280,13 @@ err_t swi_wimp(uint32_t n) {
       return 0;
     }
     case 16: {                                                    /* DragBox */
-      if ((int32_t)cpu.r[1] <= 0) { wlog("Wimp_DragBox cancel"); if (be->drag) be->drag(-1, 0, 0); return 0; }
+      if ((int32_t)cpu.r[1] <= 0) { wlog("Wimp_DragBox cancel"); drag_unbound(); if (be->drag) be->drag(-1, 0, 0); return 0; }
       uint32_t b = cpu.r[1];
       int type = (int)mem_rd32(b + 4);
       Box box = { (int32_t)mem_rd32(b + 8), (int32_t)mem_rd32(b + 12), (int32_t)mem_rd32(b + 16), (int32_t)mem_rd32(b + 20) };
       Box bounds = { (int32_t)mem_rd32(b + 24), (int32_t)mem_rd32(b + 28), (int32_t)mem_rd32(b + 32), (int32_t)mem_rd32(b + 36) };
       wlog("Wimp_DragBox type %d window &%X box %d,%d,%d,%d", type, mem_rd32(b), box.x0, box.y0, box.x1, box.y1);
+      drag_bound(type, box, bounds);
       if (be->drag) be->drag(type, &box, &bounds);
       return 0;
     }

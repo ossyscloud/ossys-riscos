@@ -582,6 +582,26 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("10 -50 90 -10\nother 1\n");
   }, 60_000);
 
+  // The pointer's bounding box: OS_Word 21,1 keeps the pointer within it (a position given beyond is brought to its
+  // edge, as OS_Mouse then reads), and a drag of a box keeps it where the box stays within the drag's parent, until the
+  // drag is cancelled.
+  it("keeps the pointer within its bounding box, and within a drag's parent", () => {
+    writeFileSync(join(dir, "bound,fff"), [
+      "DIM b% 20,d% 40",
+      "PROCw(1,100,100,300,200):PROCat(500,50):PROCat(150,150)",
+      "PROCw(1,-10000,-10000,10000,10000):PROCat(500,50)",
+      'SYS "Wimp_Initialise",200,&4B534154,"T"', "PROCat(500,450)",
+      "!d%=-1:d%!4=5:d%!8=480:d%!12=430:d%!16=520:d%!20=470:d%!24=400:d%!28=400:d%!32=600:d%!36=500",
+      'SYS "Wimp_DragBox",,d%:PROCat(0,0):PROCat(900,900)', 'SYS "Wimp_DragBox",,-1:PROCat(0,0)',
+      'SYS "Wimp_CloseDown":END',
+      'DEF PROCw(r%,x%,y%,z%,t%):?b%=r%:b%?1=x%:b%?2=x%>>8:b%?3=y%:b%?4=y%>>8:b%?5=z%:b%?6=z%>>8:b%?7=t%:b%?8=t%>>8:SYS "OS_Word",21,b%:ENDPROC',
+      'DEF PROCat(x%,y%):PROCw(3,x%,y%,0,0):SYS "OS_Mouse" TO x%,y%:PRINT ;x%;" ";y%:ENDPROC', "",
+    ].join("\n"));
+    const r = runNative(dir, ["BASIC", "-quit", "$.bound"], { RISCOS_WIMP: "record" });
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("300 100\n150 150\n500 50\n500 450\n420 420\n579 479\n0 0\n");
+  }, 60_000);
+
   // A Utility file (&FFC) run by a name that is no host path, as an application's !Run runs one of its own outside $:
   // loaded by the name it was found by. (STMFD sp!,{lr}; MOV r0,#'U'; SWI OS_WriteC; LDMFD sp!,{pc}.)
   it("runs a Utility file named outside $, and evaluates a variable named like an operator, RIGHT and LEFT", () => {

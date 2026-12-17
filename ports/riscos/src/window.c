@@ -12,6 +12,33 @@ int mouse_x, mouse_y, mouse_buttons;
 uint32_t mouse_time;
 int win_closed;
 
+/* The pointer's bounding box (OS_Word 21,1, and Wimp_DragBox while a drag is on), OS units on the screen, inclusive. The
+ * page's pointer cannot be held in it, so where the pointer is said to be is: as on RISC OS, a task that bounds it to a
+ * window (Draw's selection, a drag box kept within its parent) then never sees it beyond. One covering the screen is
+ * none. */
+static int bounded, bx0, by0, bx1, by1;
+void mouse_bound(int x0, int y0, int x1, int y1) {
+  int sw = cur_mode.xres << cur_mode.xeig, sh = cur_mode.yres << cur_mode.yeig;
+  if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
+  if (y0 > y1) { int t = y0; y0 = y1; y1 = t; }
+  /* (The screen's own box ends at its last pixel's corner, (xres - 1) << xeig: within a pixel of the edge is to it.) */
+  int px = 1 << cur_mode.xeig, py = 1 << cur_mode.yeig;
+  bounded = !(x0 < px && y0 < py && x1 >= sw - 2 * px && y1 >= sh - 2 * py);
+  bx0 = x0; by0 = y0; bx1 = x1; by1 = y1;
+  if (bounded) mouse_clamp(&mouse_x, &mouse_y);
+}
+void mouse_unbound(void) { bounded = 0; }
+int mouse_bounded(void) { return bounded; }
+int mouse_clamp(int *x, int *y) {
+  if (!bounded) return 0;
+  int was_x = *x, was_y = *y;
+  if (*x < bx0) *x = bx0;
+  if (*x > bx1) *x = bx1;
+  if (*y < by0) *y = by0;
+  if (*y > by1) *y = by1;
+  return *x != was_x || *y != was_y;
+}
+
 static int keys[256], nkeys;          /* the buffer of keys typed, as OS_ReadC gives them */
 int win_wimp_mode;                    /* a Wimp task's screen: keys and the pointer go to the ring below instead */
 static WinInput ring[128]; static int nring;
@@ -118,6 +145,7 @@ static void pointer_at(int x, int y) {
   int ow = (cur_mode.xres << cur_mode.xeig), oh = (cur_mode.yres << cur_mode.yeig);
   mouse_x = cw ? (int)((int64_t)x * ow / cw) : 0;
   mouse_y = ch ? oh - 1 - (int)((int64_t)y * oh / ch) : 0;
+  mouse_clamp(&mouse_x, &mouse_y);
 }
 
 static void buttons_from(uint32_t b, uint32_t mods) {

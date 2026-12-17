@@ -1429,6 +1429,16 @@ err_t screen_osword(uint32_t a, uint32_t b, int *handled) {
       mem_write(b, w, 8); return 0;
     }
     case 21:                                      /* the pointer, OSSys's own: its position read (4 the mouse's, 6 its own) */
+      if (mem_rd8(b) == 1) {                       /* its bounding box, from the graphics origin, inclusive */
+        int16_t q[4]; for (int k = 0; k < 4; k++) q[k] = (int16_t)(mem_rd8(b + 1 + 2 * k) | mem_rd8(b + 2 + 2 * k) << 8);
+        mouse_bound(q[0] + v.ox, q[1] + v.oy, q[2] + v.ox, q[3] + v.oy);
+        return 0;
+      }
+      if (mem_rd8(b) == 3 || mem_rd8(b) == 5) {    /* put somewhere (within the box): for what the program reads after */
+        int x = (int16_t)(mem_rd8(b + 1) | mem_rd8(b + 2) << 8) + v.ox, y = (int16_t)(mem_rd8(b + 3) | mem_rd8(b + 4) << 8) + v.oy;
+        mouse_clamp(&x, &y); mouse_x = x; mouse_y = y;
+        return 0;
+      }
       if (mem_rd8(b) == 4 || mem_rd8(b) == 6) {    /* from the graphics origin, as OS_Mouse */
         int x = mouse_x - v.ox, y = mouse_y - v.oy;
         mem_wr8(b + 1, (uint8_t)x); mem_wr8(b + 2, (uint8_t)(x >> 8)); mem_wr8(b + 3, (uint8_t)y); mem_wr8(b + 4, (uint8_t)(y >> 8));

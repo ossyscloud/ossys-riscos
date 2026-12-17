@@ -86,7 +86,7 @@ static int roomw = 1024, roomh = 768;
 static int started;
 
 /* The pointer, as the last event put it; and what was pressed where. */
-static struct { int32_t x, y; int buttons, win, bar; uint32_t mods; } ptr = { 0, 0, 0, -1, -1, 0 };
+static struct { int32_t x, y; int buttons, win, bar; uint32_t mods; int32_t rx, ry; } ptr = { 0, 0, 0, -1, -1, 0, 0, 0 };
 static int held;                          /* the buttons down on the desktop, as its last pointer event said: ptr.buttons is
                                              what Wimp_GetPointerInfo reports, which a menu choice or an icon-bar click sets
                                              for the task's next look, so presses and releases are found from this */
@@ -1065,6 +1065,9 @@ static void be_busy(int on) { for (int i = 0; i < nwins; i++) if (ow[i].h) ossys
 static void pointer_in(int i, int32_t cx, int32_t cy) {
   Box v = win_visible(&wins[i]);
   ptr.x = v.x0 + 2 * cx; ptr.y = v.y1 - 1 - 2 * cy; ptr.bar = -1;
+  /* (Within the pointer's bounding box, where the task keeps it: the page's pointer itself goes on.) */
+  ptr.rx = ptr.x; ptr.ry = ptr.y;
+  { int x = ptr.x, y = ptr.y; mouse_clamp(&x, &y); ptr.x = x; ptr.y = y; }
   /* While a button is held the page gives the moves to the canvas the press was in, wherever the pointer goes: past its
      edge it is over whichever of the task's windows is there, or none, as Wimp_GetPointerInfo says on RISC OS (a task
      that follows a drag itself, from its null events, places what is dropped by the window it names). */
@@ -1114,6 +1117,7 @@ static void lose_now(void) {
  * marks such a press with a click count of 0 (desktop 0.29.0). It is no click, and nor is its
  * release (`foreign`, until the buttons are let go). */
 static int foreign;
+static int left_win = -1;                 /* a window the page's pointer left while it was bounded to it */
 
 /* The keyboard came to one of the task's windows: on the desktop that window was brought to the front with it, unless a
  * press in its contents brought the keyboard (such a press raises nothing). Which it was is known
@@ -1159,6 +1163,8 @@ static void take(const ossys_desktop_input_event_t *ie) {
        * send DataSave, or which of its windows the drag ended in; Wimp_GetPointerInfo takes input itself.) */
       if (ev->kind == OSSYS_DESKTOP_EVENT_KIND_POINTER_DOWN || monotonic_cs() - after.at > 100) after.on = 0;
       pointer_in(i, ev->x, ev->y);
+      /* (Kept by the pointer's bounding box in a window, it is that window's, whichever canvas the page gave it to.) */
+      if ((ptr.x != ptr.rx || ptr.y != ptr.ry) && ptr.win >= 0) i = ptr.win;
       win_key_state(0, ie->modifiers, 1);
       int before = held, now = buttons_of(ie->buttons, ie->modifiers);
       held = now; ptr.buttons = now; ptr.mods = ie->modifiers; mouse_buttons = now;
@@ -1181,6 +1187,11 @@ static void take(const ossys_desktop_input_event_t *ie) {
     }
     case OSSYS_DESKTOP_EVENT_KIND_POINTER_ENTER: case OSSYS_DESKTOP_EVENT_KIND_POINTER_LEAVE: {
       if (i < 0) return;
+      /* Leaving a window the pointer is bounded to: on RISC OS it cannot, so the task hears of it when the box is
+         lifted, if the pointer is still out then (bounded_check). Coming back in before that, nothing is said. */
+      if (ev->kind == OSSYS_DESKTOP_EVENT_KIND_POINTER_LEAVE && mouse_bounded() && ptr.win == i) { left_win = i; return; }
+      if (ev->kind == OSSYS_DESKTOP_EVENT_KIND_POINTER_ENTER && left_win == i) { left_win = -1; return; }
+      if (left_win >= 0 && mouse_bounded()) return;               /* (another of its windows, which it cannot reach) */
       uint8_t b[4]; wrw(b, 0, wins[i].handle);
       wimp_push(ev->kind == OSSYS_DESKTOP_EVENT_KIND_POINTER_ENTER ? 5 : 4, b, 4);
       if (ev->kind == OSSYS_DESKTOP_EVENT_KIND_POINTER_LEAVE && ptr.win == i) ptr.win = -1;
@@ -1308,11 +1319,25 @@ static void pump(void) {
     for (uint32_t k = 0; k < list.len; k++) take(&list.items[k]);
 }
 
+/* The pointer's bounding box lifted while the page's pointer is out of the window it was kept in: it is where the page
+ * has it, and the task hears that it left the window. */
+static void bounded_check(void) {
+  if (left_win < 0 || mouse_bounded()) return;
+  int i = left_win; left_win = -1;
+  ptr.x = ptr.rx; ptr.y = ptr.ry; ptr.win = wimp_window_at(ptr.x, ptr.y);
+  mouse_x = ptr.x; mouse_y = ptr.y;
+  if (i < nwins && wins[i].used && ptr.win != i) {
+    uint8_t b[4]; wrw(b, 0, wins[i].handle); wimp_push(4, b, 4);
+    if (ptr.win >= 0 && wins[ptr.win].used) { wrw(b, 0, wins[ptr.win].handle); wimp_push(5, b, 4); }
+  }
+}
+
 /* The keyboard gone from the task for a moment (a twentieth of a second) with none of its windows taking it: Lose_Caret. */
 static void lose_check(void) { if (lose_pending && monotonic_cs() - lose_at >= 5 && !nout) lose_now(); }
 
 static int be_poll(int timeout_ms, BeEvent *e) {
   lose_check();
+  bounded_check();
   if ((lose_pending || raised_win >= 0) && timeout_ms > 50) timeout_ms = 50;
   if (!nout) {
     ossys_desktop_input_event_list_t list; ossys_desktop_error_t err;
