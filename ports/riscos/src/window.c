@@ -147,6 +147,7 @@ int win_open(int w, int h, const char *title) {
   if (ossys_desktop_wimp_create_canvas(wimp, title, (uint32_t)w, (uint32_t)h, &win, &error) != 0) { win = 0; return -1; }
   ossys_desktop_window_id(win, &win_id);
   ossys_desktop_window_set_input(win, true, true);
+  { bool fitted; ossys_desktop_window_set_fit(win, true, &fitted); }  /* the picture scales to the window */
   surface = ossys_surface_create(w, h, OSSYS_SURFACE_RGBX);
   if (surface <= 0 || ossys_surface_attach(win, surface) != 0) { ossys_desktop_window_close(win); win = 0; return -1; }
   cw = w; ch = h;
