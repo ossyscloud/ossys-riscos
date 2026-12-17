@@ -293,7 +293,7 @@ test("the ROM's !Edit in OSSys windows: the icon bar, typing, the menu, saving, 
   await page.keyboard.type("Typed in OSSys\nby RISC OS");
   await expect(edit.locator(".title")).toContainText("*", { timeout: 20_000 });
   // The menu: Edit's own, as an OSSys menu, where Edit puts it; its Save entry leads to the Save box, a dialogue window.
-  await edit.locator("canvas").click({ position: { x: 60, y: 40 }, button: "right" });
+  await edit.locator("canvas").click({ position: { x: 60, y: 40 }, button: "middle" });
   const where = (await edit.locator("canvas").boundingBox())!;
   await expect.poll(async () => Math.round((await page.locator(".menu").first().boundingBox())!.x - where.x)).toBe(60 - 32);
   await page.locator('.menu .entry[data-text="Save"]').first().click();
@@ -334,7 +334,7 @@ test("the ROM's !Edit in OSSys windows: the icon bar, typing, the menu, saving, 
   await page.keyboard.press("Escape");
   await expect(edit).toHaveCount(1, { timeout: 20_000 });
   // The Save box's icon dragged to the viewer saves there, by the name in the box.
-  await edit.locator("canvas").click({ position: { x: 60, y: 40 }, button: "right" });
+  await edit.locator("canvas").click({ position: { x: 60, y: 40 }, button: "middle" });
   await page.locator('.menu .entry[data-text="Save"]').first().click();
   const save = edit.nth(1);
   await expect(save.locator(".title")).toContainText("Save as", { timeout: 20_000 });
@@ -494,7 +494,7 @@ test("two RISC OS tasks in OSSys windows: a save dragged from one Edit to the ot
   await page.mouse.move(size.width - 500, 300, { steps: 5 });
   await page.mouse.up();
   // The first's Save box, its icon dragged to the second's window.
-  await one.locator("canvas").click({ position: { x: 60, y: 40 }, button: "right" });
+  await one.locator("canvas").click({ position: { x: 60, y: 40 }, button: "middle" });
   await page.locator('.menu .entry[data-text="Save"]').first().click();
   const save = edits.filter({ has: page.locator(".title", { hasText: "Save as" }) });
   await expect(save).toHaveCount(1, { timeout: 20_000 });
@@ -505,7 +505,7 @@ test("two RISC OS tasks in OSSys windows: a save dragged from one Edit to the ot
   await page.mouse.up();
   await expect(two.locator(".title")).toContainText("*", { timeout: 20_000 });
   // The second saves what came, by a name typed into its own Save box.
-  await two.locator("canvas").click({ position: { x: 60, y: 40 }, button: "right" });
+  await two.locator("canvas").click({ position: { x: 60, y: 40 }, button: "middle" });
   await page.locator('.menu .entry[data-text="Save"]').first().click();
   await expect(save).toHaveCount(1, { timeout: 20_000 });
   await page.keyboard.press("Control+U");
@@ -557,7 +557,7 @@ test("a save from the ROM's !Edit into OSSys's Edit and back, through a pipe wit
   await page.mouse.up();
   await term.locator(".titlebar .back").click();
   // The ROM's Edit's Save box, its icon dropped on OSSys's Edit.
-  await ro.first().locator("canvas").click({ position: { x: 60, y: 40 }, button: "right" });
+  await ro.first().locator("canvas").click({ position: { x: 60, y: 40 }, button: "middle" });
   await page.locator('.menu .entry[data-text="Save"]').first().click();
   const save = ro.filter({ has: page.locator(".title", { hasText: "Save as" }) });
   await expect(save).toHaveCount(1, { timeout: 20_000 });

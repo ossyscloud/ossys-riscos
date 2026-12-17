@@ -96,6 +96,7 @@ uint32_t sprite_selected(void);
 err_t sprite_plot_at(uint32_t area, uint32_t sprite, int x, int y, int action, uint32_t trans, uint32_t factors, int masked_only);
 err_t sprite_save_screen(const char *name);
 err_t sprite_load_screen(const char *name);
+void sprite_table_made(uint32_t table, uint32_t dest_mode);   /* ColourTrans made a table of bytes for that mode (-1 the current output) */
 
 /* window.c: the OSSys window and its input. */
 int win_open(int w, int h, const char *title);         /* 0, or -1 when there is no desktop */

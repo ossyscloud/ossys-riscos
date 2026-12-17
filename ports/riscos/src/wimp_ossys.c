@@ -1072,9 +1072,11 @@ static void pointer_in(int i, int32_t cx, int32_t cy) {
   ptr.win = i;
   mouse_x = ptr.x; mouse_y = ptr.y; mouse_time = monotonic_cs();
 }
+/* The page's raw buttons (1 left, 2 middle, 4 right) as RISC OS's: Select the left (4), Menu the middle (2), Adjust the
+ * right (1), or the left with Ctrl held, for a mouse with two buttons. */
 static int buttons_of(uint32_t b, uint32_t mods) {
-  int sel = (b & 1) != 0, menu = (b & 6) != 0, ctrl = (mods & 2) != 0;
-  return (sel && !ctrl ? 4 : 0) | (menu ? 2 : 0) | (sel && ctrl ? 1 : 0);
+  int sel = (b & 1) != 0, menu = (b & 2) != 0, adjust = (b & 4) != 0, ctrl = (mods & 2) != 0;
+  return (sel && !ctrl ? 4 : 0) | (menu ? 2 : 0) | (adjust || (sel && ctrl) ? 1 : 0);
 }
 
 static void close_transients(void) {

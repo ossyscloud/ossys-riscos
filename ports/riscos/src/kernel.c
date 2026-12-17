@@ -1499,7 +1499,11 @@ err_t swi_call(uint32_t n) {
   err_t ne = swi_native(num, &native);
   if (native) return ne;
   int found = 0;
+  /* (ColourTrans_SelectTable and GenerateTable: what each table was made for, for its plotting, sprites.c.) */
+  int table = (num == 0x40740u || num == 0x40763u) && cpu.r[4];
+  uint32_t dest = cpu.r[2], at = cpu.r[4];
   err_t e = module_swi(num, &found);
+  if (found && !e && table) sprite_table_made(at, dest);
   if (found) return e;
   return mkerr(0x1E6, "SWI &%X not known", num);
 }

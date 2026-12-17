@@ -121,9 +121,10 @@ static void pointer_at(int x, int y) {
 }
 
 static void buttons_from(uint32_t b, uint32_t mods) {
-  int sel = (b & 1) != 0, menu = (b & 6) != 0;
+  /* (The page's 1 left, 2 middle, 4 right: Select, Menu and Adjust, as on RISC OS; Ctrl with the left is Adjust too.) */
+  int sel = (b & 1) != 0, menu = (b & 2) != 0, adjust = (b & 4) != 0;
   int ctrl = (mods & 2) != 0;
-  mouse_buttons = (sel && !ctrl ? 4 : 0) | (menu ? 2 : 0) | (sel && ctrl ? 1 : 0);
+  mouse_buttons = (sel && !ctrl ? 4 : 0) | (menu ? 2 : 0) | (adjust || (sel && ctrl) ? 1 : 0);
   held_set(9, (mouse_buttons & 4) != 0); held_set(10, (mouse_buttons & 2) != 0); held_set(11, (mouse_buttons & 1) != 0);
 }
 

@@ -3,6 +3,7 @@
  * its mask. Written for OSSys from the Programmer's Reference Manuals.
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #include "screen.h"
+#include "wimp.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -206,6 +207,49 @@ static err_t add_mask(uint32_t area, uint32_t s) {
 
 /* ------------------------------------------------------------------------------------------------ plotting */
 
+/* A table of bytes for a destination of more than 256 colours, as ColourTrans_SelectTable makes it for such a mode
+ * (and so Wimp_ReadPixTrans), and as SpriteExtend reads it: each byte %BBGGRRTT, two bits of each component over the
+ * two of a tint shared by all three. */
+static uint32_t deep_byte_rgb(uint32_t v) {
+  uint32_t t = v & 3, r = ((v >> 2 & 3) << 2 | t) * 17, g = ((v >> 4 & 3) << 2 | t) * 17, b = ((v >> 6 & 3) << 2 | t) * 17;
+  return b << 24 | g << 16 | r << 8;
+}
+static uint32_t deep_byte_of(uint32_t c) {
+  int r = (int)(c >> 8 & 255), g = (int)(c >> 16 & 255), b = (int)(c >> 24 & 255), best = 0; long bd = 0x7FFFFFFF;
+  for (int i = 0; i < 256; i++) {
+    uint32_t q = deep_byte_rgb((uint32_t)i);
+    long dr = r - (int)(q >> 8 & 255), dg = g - (int)(q >> 16 & 255), db = b - (int)(q >> 24 & 255);
+    long d = 2 * dr * dr + 4 * dg * dg + db * db;
+    if (d < bd) { bd = d; best = i; if (!d) break; }
+  }
+  return (uint32_t)best;
+}
+
+/* Translation tables of bytes, by where they were made for: ColourTrans's (made for a mode, -1 the current output, the
+ * screen or a sprite) and Wimp_ReadPixTrans's (the current output's). A table is read in the colours of the
+ * destination it was made for: so a table made while output went to a sprite of 256 colours and then used on a screen
+ * of more, or the other way round, shows the colours meant, as on a screen of the depth the program was written for.
+ * A table not known here is read as SpriteExtend reads one for its destination. */
+static struct { uint32_t at; int log2bpp; } made[32];
+static int nmade;
+static void table_made_for(uint32_t at, int log2bpp) {
+  int k = 0;
+  while (k < nmade && made[k].at != at) k++;
+  if (k == nmade) { if (nmade < 32) nmade++; else { memmove(made, made + 1, sizeof made[0] * 31); k = 31; } }
+  made[k].at = at; made[k].log2bpp = log2bpp;
+}
+void sprite_table_made(uint32_t table, uint32_t dest_mode) {
+  uint32_t l2 = 0;
+  if (dest_mode == 0xFFFFFFFFu) l2 = (uint32_t)tgt.log2bpp;
+  else if (mode_variable(dest_mode, 9, &l2)) return;
+  table_made_for(table, (int)l2);
+}
+/* The depth a table was made for, or -1 if not known. */
+static int table_made(uint32_t at) {
+  for (int k = 0; k < nmade; k++) if (made[k].at == at) return made[k].log2bpp;
+  return -1;
+}
+
 typedef struct { double a, b, c, d, e, f; } Mat;  /* source pixel (x, y up) to destination OS units: (a x + c y + e, b x + d y + f) */
 
 /* Plots through an inverse mapping over the destination's pixels: every destination pixel whose centre maps into
@@ -228,14 +272,22 @@ static void plot_mapped(const Spr *s, const Mat *m, int action, uint32_t trans, 
   if (px1 > gx1) px1 = gx1;
   if (py1 > gy1) py1 = gy1;
   uint32_t pm = tgt.log2bpp >= 5 ? 0xFFFFFF : (1u << (1 << tgt.log2bpp)) - 1;
-  /* Colours: a translation table, else the same depth without a palette as raw values, else through RGB. */
+  /* Colours: a translation table (one of bytes read as made, see made[]), else the same depth without a palette as raw
+   * values, else through RGB. */
   int raw = !trans && s->log2bpp == tgt.log2bpp && (!s->palette || !tgt.is_screen) && s->log2bpp <= 3;
   if (s->log2bpp == tgt.log2bpp && s->log2bpp >= 4) raw = 1;
   uint32_t lut[256]; int have_lut = 0;
   if (!raw && s->log2bpp <= 3) {
     int n = 1 << (1 << s->log2bpp);
     for (int i = 0; i < n; i++) {
-      if (trans && (wide || tgt.log2bpp <= 3)) lut[i] = wide ? mem_rd32(trans + 4 * (uint32_t)i) : mem_rd8(trans + (uint32_t)i);
+      if (trans && wide) lut[i] = mem_rd32(trans + 4 * (uint32_t)i);
+      else if (trans) {
+        uint32_t v = mem_rd8(trans + (uint32_t)i);
+        int l2 = table_made(trans);
+        if (l2 < 0) l2 = tgt.log2bpp > 3 ? 5 : 3;
+        /* (Made for up to 256 colours and plotted into as many: the bytes are the target's colour numbers.) */
+        lut[i] = l2 <= 3 && tgt.log2bpp <= 3 ? v : rgb_to_pixel(&tgt, l2 > 3 ? deep_byte_rgb(v) : default_palette_rgb(l2, v));
+      }
       else lut[i] = rgb_to_pixel(&tgt, spr_rgb(s, (uint32_t)i));
     }
     have_lut = 1;
@@ -371,10 +423,10 @@ static int sprext_reason(uint32_t op) { return op == 17 || (op >= 35 && op <= 38
 
 err_t swi_spriteop(void) {
   uint32_t r0 = cpu.r[0], op = r0 & 255, how = r0 & 0x300;
-  /* (A sprite of a palette plotted into more than 256 colours through a table of bytes, such as Wimp_ReadPixTrans
-   * gives, is plotted here: the table has no room for such colours, and the sprite's own palette says them.) */
-  int bytes_into_truecolour = (op == 52 || op == 56) && tgt.log2bpp > 3 && cpu.r[7] && !(cpu.r[5] & 0x20);
-  if (sprext_reason(op) && !bytes_into_truecolour) {
+  /* (A sprite plotted through a table of bytes into more than 256 colours, or into fewer through one made for more, is
+   * plotted here, the table read as it was made: see made[].) */
+  int table_across = (op == 52 || op == 56) && cpu.r[7] && !(cpu.r[5] & 0x20) && (tgt.log2bpp > 3 || table_made(cpu.r[7]) > 3);
+  if (sprext_reason(op) && !table_across) {
     if (sprext_ready() && call_vector(0x1F)) return (cpu.cpsr & PSR_V) ? cpu.r[0] : 0;
     cpu.r[0] = r0;
   }
@@ -589,7 +641,9 @@ err_t swi_spriteop(void) {
 }
 
 /* Wimp_ReadPixTrans, answered natively until the Wimp is ours: scale factors from the sprite's
- * pixels to the screen's, and a byte table from its colours to the screen's nearest. */
+ * pixels to the screen's, and a byte table from its colours to the screen's nearest: in a mode of more than 256
+ * colours, a byte as ColourTrans gives it for such a mode (deep_byte_rgb). A sprite of up to 16 colours without a
+ * palette is in the Wimp's colours. */
 err_t wimp_read_pix_trans(void) {
   uint32_t how = cpu.r[0] & 0x300, area = how ? cpu.r[1] : system_area(), s;
   if (how == 0x200) s = cpu.r[2];
@@ -602,7 +656,12 @@ err_t wimp_read_pix_trans(void) {
   }
   if (cpu.r[7] && sp.log2bpp <= 3) {
     int n = 1 << (1 << sp.log2bpp); if (n > 16) n = 16;
-    for (int i = 0; i < n; i++) mem_wr8(cpu.r[7] + (uint32_t)i, (uint8_t)(tgt.log2bpp <= 3 ? rgb_to_pixel(&tgt, spr_rgb(&sp, (uint32_t)i)) : (uint32_t)i));
+    static const uint8_t two[4] = { 0, 2, 4, 7 };
+    for (int i = 0; i < n; i++) {
+      uint32_t rgb = sp.palette || sp.log2bpp > 2 ? spr_rgb(&sp, (uint32_t)i) : wimp_rgb(sp.log2bpp == 0 ? (i ? 7 : 0) : sp.log2bpp == 1 ? two[i] : i);
+      mem_wr8(cpu.r[7] + (uint32_t)i, (uint8_t)(tgt.log2bpp <= 3 ? rgb_to_pixel(&tgt, rgb) : deep_byte_of(rgb)));
+    }
+    table_made_for(cpu.r[7], tgt.log2bpp);
   }
   return 0;
 }

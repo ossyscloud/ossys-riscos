@@ -756,6 +756,36 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(readFileSync(join(dir, "ct8res"), "utf8").trim()).toBe("-1 -1 -1 -1");
   }, 60_000);
 
+  // A translation table of bytes is read in the colours of the destination it was made for: one made while output went
+  // to a sprite of 256 colours holds that mode's colour numbers, one made for the screen of 16 million ColourTrans's
+  // %BBGGRRTT. A sprite of 16 colours without a palette, plotted on the screen through either, takes the palette given.
+  it("reads a translation table as made: for a sprite of 256 colours, or for the screen of 16 million", () => {
+    writeFileSync(join(dir, "tab,fff"), [
+      'F%=OPENOUT("$.tabres"):DIM a% 20000,pal% 64,t% 16,u% 16,f% 16',
+      "!a%=20000:a%!8=16:SYS \"OS_SpriteOp\",&109,a%",
+      'SYS "OS_SpriteOp",&10F,a%,"s",0,16,16,28:SYS "OS_SpriteOp",&10F,a%,"p",0,4,4,12',
+      "FOR i%=0 TO 15:pal%!(4*i%)=&0000FF00:NEXT:!f%=1:f%!4=1:f%!8=1:f%!12=1",
+      'SYS "Wimp_Initialise",310,&4B534154,"T"',
+      'SYS "OS_SpriteOp",&13C,a%,"s",0 TO r0%,r1%,r2%,r3%',
+      'SYS "ColourTrans_SelectTable",12,pal%,-1,-1,t%',
+      'SYS "OS_SpriteOp",r0%,r1%,r2%,r3%',
+      'SYS "ColourTrans_SelectTable",12,pal%,-1,-1,u%',
+      'SYS "OS_SpriteOp",&134,a%,"p",100,100,0,f%,t%:SYS "OS_ReadPoint",102,102 TO ,,c%',
+      'SYS "OS_SpriteOp",&134,a%,"p",200,100,0,f%,u%:SYS "OS_ReadPoint",202,102 TO ,,d%',
+      'BPUT#F%,STR$~(t%?0)+" "+STR$~c%+" "+STR$~(u%?0)+" "+STR$~d%',
+      'SYS "Wimp_CloseDown":CLOSE#F%', "",
+    ].join("\n"));
+    const r = runNative(dir, ["BASIC", "-quit", "$.tab"], { RISCOS_WIMP: "screen" });
+    expect(r.stderr).toBe("");
+    const [t, c, u, d] = readFileSync(join(dir, "tabres"), "utf8").trim().split(" ").map((h) => parseInt(h, 16));
+    // The two tables differ, and each plots red (&BBGGRR): read the other way, the first gave an olive.
+    expect(t).not.toBe(u);
+    for (const colour of [c, d]) {
+      expect(colour & 255).toBeGreaterThanOrEqual(0xCC);
+      expect([colour >> 8 & 255, colour >> 16 & 255].every((v) => v <= 0x33)).toBe(true);
+    }
+  }, 60_000);
+
   // Rows and columns: RISC OS 5's kernel gives 31, 32, 45 and 46 to SpriteExtend's 57 and 58 with a count of one, so ours does.
   it("inserts and deletes a sprite's rows and columns, OS_SpriteOp 31, 32, 45, 46, 57 and 58", () => {
     writeFileSync(join(dir, "rows,fff"), [
