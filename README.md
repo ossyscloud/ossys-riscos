@@ -206,6 +206,15 @@ a module's code asks to start the very command its process was started with
 again and becomes the task. The build's runs (`-vars`, `-loaded`) and a
 `riscos` with `RISCOS_TASKS_DIR` empty share nothing.
 
+A task's memory is its own: the ROM modules it uses (about 1 to 1.7 MiB of
+code, each at its ROM address), the RMA's claims, its application space, its
+screen and its dynamic areas. A dynamic area is given memory as it grows
+(OS_ChangeDynamicArea), its address space held to its maximum, so the
+FontManager's cache, which asks for 32 MiB, costs what it holds (tens of KiB).
+`RISCOS_STATS=1` prints, when the program ends, its speed and its memory: each
+region mapped and written, each dynamic area, each module loaded with its place
+and length, and the WebAssembly memory.
+
 ## Tests
 
 Its own tests are in `tests/`: Vitest files (`*.test.ts`, the whole stack in

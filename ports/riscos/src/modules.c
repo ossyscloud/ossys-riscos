@@ -30,6 +30,7 @@ typedef struct Mod {
   int is26;               /* a 26-bit module: its code in the 26-bit modules' heap, entered in the 26-bit SVC mode */
   int instances;          /* instantiations made beyond the first (OS_Module 14): all share the one workspace */
   int from_record;        /* known because another task of the session loaded it (shared.c) */
+  uint32_t len;           /* its code's length, once loaded */
 } Mod;
 
 /* Each a block of its own, so that a module's entry stays where it is while a module's start loads another. */
@@ -303,7 +304,7 @@ static err_t insert(Mod *m, const uint8_t *data, uint32_t len, const char *tail)
   if (m->romaddr) { b = m->romaddr; mem_map(b - 4, len + 4); mem_wr32(b - 4, len + 4); }
   else if (!(b = heap_alloc(m->is26 ? MOD26_BASE : RMA_BASE, len))) return mkerr(0x184, "Not enough room in the RMA for %s", m->title);
   mem_write(b, data, len);
-  m->base = b;
+  m->base = b; m->len = len;
   m->loading = 1;
   err_t e = init_module(m, tail);
   m->loading = 0;
@@ -454,6 +455,18 @@ err_t module_load_file(const char *host, const char *tail, uint32_t *base) {
     char line[16384]; if (!format_line(m, host, line, sizeof line)) shared_module(m->title, line);
   }
   return e;
+}
+
+/* RISCOS_STATS: the modules loaded, each with its place and its code's length; the totals of the ROM's (at their ROM
+ * addresses, the same bytes in every process) and of the rest (in the RMA or the 26-bit modules' heap). */
+void modules_report(FILE *f, uint32_t *rom, uint32_t *own) {
+  *rom = *own = 0;
+  for (int i = 0; i < nmods; i++) {
+    Mod *m = mods[i];
+    if (!m->base || !m->len) continue;
+    fprintf(f, "[riscos]   %-20s &%08X %7u %s\n", m->title, m->base, m->len, m->romaddr ? "rom" : m->is26 ? "26-bit" : "rma");
+    if (m->romaddr) *rom += m->len; else *own += m->len;
+  }
 }
 
 /* ------------------------------------------------------------------------------------------------ SWIs */

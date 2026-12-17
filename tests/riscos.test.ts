@@ -543,7 +543,7 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
   // What older applications ask (an organiser, a database, a BASIC program of the 1990s): the state of an icon the
   // window does not have (-1), pages found and protected where they are, a shrink of a dynamic area by less than its
   // pages, *ADFS, *RMEnsure ADFS and a command's name run into a variable.
-  it("answers an icon a window lacks, the memory map, a dynamic area's shrink, *ADFS and RUN<var>", () => {
+  it("answers an icon a window lacks, the memory map, a dynamic area's shrink and its memory given as it grows, *ADFS and RUN<var>", () => {
     mkdirSync(join(dir, "old"), { recursive: true });
     writeFileSync(join(dir, "old", "p,fff"), [
       'SYS "Wimp_Initialise",200,&4B534154,"T"', "DIM w% 100,b% 40:FOR i%=0 TO 96 STEP 4:w%!i%=0:NEXT",
@@ -556,11 +556,15 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
       'SYS "OS_DynamicArea",0,-1,&3000,-1,&80,&10000,0,0,"Old" TO ,a%',
       'SYS "OS_ChangeDynamicArea",a%,-&1800:SYS "OS_ChangeDynamicArea",a%,-&800:SYS "OS_ReadDynamicArea",a% TO ,s%',
       'PRINT "area &";~s%', 'SYS "OS_DynamicArea",1,a%',
+      'SYS "OS_DynamicArea",0,-1,&1000,-1,&80,&1000000,0,0,"Big" TO ,a%,,d%',
+      'SYS "OS_ValidateAddress",d%+&200000,d%+&200004 TO ;f%:PRINT "beyond its size ";f% AND 2',
+      'SYS "OS_ChangeDynamicArea",a%,&300000:SYS "OS_ValidateAddress",d%+&200000,d%+&200004 TO ;f%:PRINT "grown ";f% AND 2',
+      'SYS "OS_DynamicArea",1,a%',
       'OSCLI "ADFS"', 'OSCLI "RMEnsure ADFS 3.00 Error no ADFS"', 'OSCLI "Set Old$Dir $.old"', 'OSCLI "ECHO<Old$Dir>"', "",
     ].join("\n"));
     const r = runNative(dir, ["BASIC", "-quit", "$.old.p"], { RISCOS_WIMP: "record", RISCOS_WIMP_LOG: join(dir, "old", "log") });
     expect(r.stderr).toBe("");
-    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("icon &800000 13\npages 9 0 -1 3\nprotected 1\nmoved 1\narea &2000\n$.old\n");
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("icon &800000 13\npages 9 0 -1 3\nprotected 1\nmoved 1\narea &2000\nbeyond its size 2\ngrown 0\n$.old\n");
   }, 60_000);
 
   // A Utility file (&FFC) run by a name that is no host path, as an application's !Run runs one of its own outside $:

@@ -41,6 +41,8 @@ static const char *turned_off(void) {
 }
 #endif
 
+static void stats_at_exit(void) { mem_report(stderr); }
+
 static int is_dir(const char *p) { struct stat st; return !stat(p, &st) && S_ISDIR(st.st_mode); }
 
 /* -open: an Obey file in /tmp that runs the application's !Boot (so its Obey$Dir is the application's, which ResFind
@@ -197,6 +199,7 @@ int main(int argc, char **argv) {
   /* An application's !Run, a file opened by an application and a task another started are the desktop's. */
   if (started_by_wimp) in_desktop = 1;
   snprintf(start_command, sizeof start_command, "%s", command);
+  if (getenv("RISCOS_STATS")) atexit(stats_at_exit);
   struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
   int status = kernel_main(*command ? command : 0);
   if (vars_file && vars_save_text(vars_file)) perror(vars_file);

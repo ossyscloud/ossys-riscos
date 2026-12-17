@@ -66,6 +66,14 @@ int heap_free(uint32_t h, uint32_t block) {
   return 1;
 }
 
+/* The bytes a heap has given out and not had back, their size words included. */
+uint32_t heap_used(uint32_t h) {
+  if (!valid(h)) return 0;
+  uint32_t used = rd(h, 8) - FIRST;
+  for (uint32_t f = rd(h, 4); f; f = rd(h, f)) used -= rd(h, f + 4);
+  return used;
+}
+
 static uint32_t block_size(uint32_t h, uint32_t block) { return rd(h, block - 4 - h) - 4; }
 
 err_t swi_heap(void) {

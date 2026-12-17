@@ -901,8 +901,10 @@ static err_t os_dynamic_area(void) {
       areas[nareas].number = num; areas[nareas].base = base; areas[nareas].size = (cpu.r[2] + PAGE4K - 1) & ~(PAGE4K - 1); areas[nareas].max = max;   /* in whole pages */
       areas[nareas].handler = cpu.r[6]; areas[nareas].ws = cpu.r[7] == 0xFFFFFFFFu ? base : cpu.r[7];
       mem_str(areas[nareas].name, 32, cpu.r[8], 1);
-      mem_map(base, max);
       if (areas[nareas].size > max) areas[nareas].size = max;
+      /* Its address space is held to the maximum, but memory is given only as it grows (OS_ChangeDynamicArea): an
+       * area's maximum is often far more than it uses (the FontManager's cache asks for 32 MiB). */
+      mem_map(base, areas[nareas].size ? areas[nareas].size : 1);
       nareas++;
       cpu.r[1] = (uint32_t)num; cpu.r[3] = base; cpu.r[5] = max;
       return 0;
@@ -1002,6 +1004,7 @@ static err_t os_change_dynamic_area(void) {
     if (!change) { cpu.r[1] = 0; return 0; }
     if ((uint64_t)areas[i].size + change > areas[i].max) return not_all_moved(0);
     err_t e = area_handler(i, 0, &change, areas[i].size); if (e) return e;
+    mem_map(areas[i].base, areas[i].size + change);
     areas[i].size += change;
     area_handler(i, 1, &change, areas[i].size);
   } else {
@@ -1446,6 +1449,57 @@ err_t swi_call(uint32_t n) {
   err_t e = module_swi(num, &found);
   if (found) return e;
   return mkerr(0x1E6, "SWI &%X not known", num);
+}
+
+/* RISCOS_STATS, at the end: the guest memory mapped (in the interpreter's pages of 1 MiB) and written (its 4 KiB pages
+ * not all zero, which is what a browser gives real memory to) by region, the modules' code, and the process's memory. */
+static uint32_t touched(uint32_t lo, uint32_t hi, uint32_t *mapped) {
+  uint32_t t = 0; *mapped = 0;
+  for (uint64_t p = lo >> PAGE_SHIFT; p < ((uint64_t)hi + PAGE_SIZE - 1) >> PAGE_SHIFT; p++) {
+    uint8_t *m = mem_page[p]; if (!m) continue;
+    *mapped += PAGE_SIZE;
+    for (uint32_t o = 0; o < PAGE_SIZE; o += PAGE4K) {
+      const uint64_t *w = (const uint64_t *)(m + o); uint64_t any = 0;
+      for (uint32_t k = 0; k < PAGE4K / 8; k++) any |= w[k];
+      if (any) t += PAGE4K;
+    }
+  }
+  return t;
+}
+void mem_report(FILE *f) {
+  static const struct { const char *name; uint32_t lo, hi; } rg[] = {
+    { "application space", 0, MOD26_BASE - MOD26_BELOW }, { "26-bit modules' heap", MOD26_BASE - MOD26_BELOW, APP_MAX },
+    { "application space above", APP_MAX, RMA_BASE }, { "RMA", RMA_BASE, RMA_BASE + RMA_SIZE },
+    { "system heap, buffers", SYSHEAP_BASE, SCREEN_BASE }, { "screen", SCREEN_BASE, SPRITE_DA_BASE },
+    { "system sprites", SPRITE_DA_BASE, RAMDISC_DA_BASE }, { "RAM disc", RAMDISC_DA_BASE, DA_BASE },
+    { "dynamic areas", DA_BASE, IRQ_STACK_BASE }, { "stacks, sound", IRQ_STACK_BASE, 0xFC000000u },
+    { "ROM modules", 0xFC000000u, 0xFFFFFFFFu } };
+  uint32_t all = 0, allt = 0;
+  fprintf(f, "[riscos] memory: region, mapped, written (KiB)\n");
+  for (unsigned i = 0; i < sizeof rg / sizeof *rg; i++) {
+    uint32_t m, t = touched(rg[i].lo, rg[i].hi, &m);
+    if (m) fprintf(f, "[riscos]   %-24s %7u %7u\n", rg[i].name, m >> 10, t >> 10);
+    all += m; allt += t;
+  }
+  fprintf(f, "[riscos]   %-24s %7u %7u\n", "guest memory", all >> 10, allt >> 10);
+  for (int i = 0; i < nareas; i++) {
+    uint32_t m, t = touched(areas[i].base, areas[i].base + areas[i].max, &m);
+    fprintf(f, "[riscos]   area %d \"%s\": size %u, max %u, mapped %u, written %u (KiB)\n", areas[i].number, areas[i].name,
+            areas[i].size >> 10, areas[i].max >> 10, m >> 10, t >> 10);
+  }
+  fprintf(f, "[riscos]   RMA in use %u KiB\n", heap_used(RMA_BASE) >> 10);
+  fprintf(f, "[riscos] modules: title, base, bytes\n");
+  uint32_t rom, own; modules_report(f, &rom, &own);
+  fprintf(f, "[riscos]   ROM modules' code %u KiB, others' %u KiB\n", rom >> 10, own >> 10);
+#ifdef __wasm__
+  { uint32_t end = (uint32_t)__builtin_wasm_memory_size(0) * 65536u, t = 0;
+    for (uint32_t o = PAGE4K; o < end; o += PAGE4K) {
+      const uint64_t *w = (const uint64_t *)(uintptr_t)o; uint64_t any = 0;
+      for (uint32_t k = 0; k < PAGE4K / 8; k++) any |= w[k];
+      if (any) t += PAGE4K;
+    }
+    fprintf(f, "[riscos] wasm memory %u KiB, written %u KiB\n", end >> 10, t >> 10); }
+#endif
 }
 
 /* ------------------------------------------------------------------------------------------------ start */

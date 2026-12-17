@@ -154,6 +154,9 @@ err_t wimp_iconsprites(const char *file);
 uint32_t heap_alloc(uint32_t heap, uint32_t size);
 int heap_free(uint32_t heap, uint32_t block);
 void heap_init(uint32_t heap, uint32_t size);
+uint32_t heap_used(uint32_t heap);
+void modules_report(FILE *f, uint32_t *rom, uint32_t *own);
+void mem_report(FILE *f);
 err_t eval_expression(const char *expr, int *is_string, int32_t *value, char *str, int size); /* vars.c */
 
 /* Files (files.c). */
