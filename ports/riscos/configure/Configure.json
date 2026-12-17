@@ -1,0 +1,13 @@
+{
+  "title": "RISC OS",
+  "sprite": "personality_riscos",
+  "order": 112,
+  "style": "both",
+  "live": false,
+  "controls": [
+    ["heading", "", "RISC OS programs", "", null],
+    ["label", "", "How the RISC OS personality runs its programs (BASIC, applications, games). A change applies to programs started from then on.", "", null],
+    ["tick", "personalities.riscos.map-all", "Give programs all their memory at start", "off", null],
+    ["label", "", "A program is given memory as it uses it, which keeps each task to some 20 MiB. Tick this for one that misbehaves so: each task then has its whole application space, module area, screen and dynamic areas from the start, some 95 to 130 MiB.", "", null]
+  ]
+}

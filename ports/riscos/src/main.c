@@ -39,6 +39,15 @@ static const char *turned_off(void) {
   ossys_drop(p);
   return r == 0 && why.some ? why.value : 0;
 }
+
+/* Configure ▸ RISC OS's "Give programs all their memory at start": the option personalities.riscos.map-all, "on". */
+static int map_all_chosen(void) {
+  ossys_handle w; const char *v = 0;
+  if (ossys_lookup(OSSYS_DESKTOP_WIMP, &w) != 0) return 0;
+  int on = ossys_desktop_wimp_get_option(w, "personalities.riscos.map-all", &v) == 0 && v && !strcmp(v, "on");
+  ossys_drop(w);
+  return on;
+}
 #endif
 
 static void stats_at_exit(void) { mem_report(stderr); }
@@ -158,6 +167,13 @@ int main(int argc, char **argv) {
     l += (size_t)snprintf(command + l, sizeof command - l, "%s%s%s%s", l ? " " : "", sp ? "\"" : "", argv[i], sp ? "\"" : "");
   }
 
+  /* Every region's memory mapped at the start, as before memory was given as used: RISCOS_MAP_ALL (1 or 0) for one
+   * run, else Configure's choice. */
+  const char *all = getenv("RISCOS_MAP_ALL");
+  if (all && *all) mem_all = atoi(all) != 0;
+#ifdef __wasm__
+  else mem_all = map_all_chosen();
+#endif
   vdu_init();
   kernel_init();
   screen_init(mods);                 /* the system font lies beside the modules */

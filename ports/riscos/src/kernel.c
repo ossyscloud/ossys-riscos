@@ -357,6 +357,15 @@ static int vidc20_store(Arm *s, uint32_t pc) {
 }
 
 void kernel_exception(Arm *s, int kind, uint32_t pc, uint32_t addr) {
+  /* A page given memory when first touched: the instruction is done again now that it is there. Any that aborts is
+   * done so again safely (a load or store writes its base back after the transfer, an LDM keeps the base it loads till
+   * last); one moving the user bank's registers had left its mode for the user mode, and goes back to it. */
+  if ((kind == 0 || kind == 1) && mem_lazy(addr)) {
+    uint32_t ins = mem_rd32(pc);
+    if (kind == 0 && (ins & 0x0E400000u) == 0x08400000u && s->ubank_from) { arm_set_mode(s, s->ubank_from); s->ubank_from = 0; }
+    s->r[15] = pc;
+    return;
+  }
   if (kind == 0 && addr - VIDC20_BASE < 0x100000u && vidc20_store(s, pc)) return;
   /* A claimed processor vector: the exception goes to its claimant, as the processor would send it. A data abort's
    * status and address are in CP15's fault registers, as the MMU leaves them (a section translation fault: there is
@@ -904,7 +913,7 @@ static err_t os_dynamic_area(void) {
       if (areas[nareas].size > max) areas[nareas].size = max;
       /* Its address space is held to the maximum, but memory is given only as it grows (OS_ChangeDynamicArea): an
        * area's maximum is often far more than it uses (the FontManager's cache asks for 32 MiB). */
-      mem_map(base, areas[nareas].size ? areas[nareas].size : 1);
+      mem_map(base, mem_all ? max : areas[nareas].size ? areas[nareas].size : 1);
       nareas++;
       cpu.r[1] = (uint32_t)num; cpu.r[3] = base; cpu.r[5] = max;
       return 0;
@@ -1061,6 +1070,7 @@ static err_t os_read_dynamic_area(void) {
 
 /* The most a slot may reach: APP_MAX, or the 26-bit modules' area once it is made. */
 static uint32_t app_cap = APP_MAX;
+static int mod26_made;              /* the 26-bit modules' area is made (given memory as used) */
 
 /* Makes the 26-bit modules' area (MOD26_BASE) when the first 26-bit module loads, so a process that loads none, or
  * one where an emulator of 26-bit RISC OS has the space, never has it. The slot then stops below it. */
@@ -1070,20 +1080,61 @@ err_t mod26_area(void) {
   int held = apl_limit < MOD26_BASE + MOD26_SIZE;
   for (int i = 0; i < nareas && !held; i++) held = areas[i].base < MOD26_BASE + MOD26_SIZE && areas[i].base + areas[i].max > MOD26_BASE - MOD26_BELOW;
   if (held) return mkerr(0x10D, "26-bit modules cannot be loaded here: another module (an emulator of 26-bit RISC OS) holds the space they need, and runs them itself");
-  mem_map(MOD26_BASE - MOD26_BELOW, MOD26_BELOW + MOD26_SIZE);
+  if (mem_all) mem_map(MOD26_BASE - MOD26_BELOW, MOD26_BELOW + MOD26_SIZE);
+  mod26_made = 1;
   heap_init(MOD26_BASE, MOD26_SIZE);
   app_cap = MOD26_BASE - MOD26_BELOW;
   cpu.svc26_lo = MOD26_BASE; cpu.svc26_hi = MOD26_BASE + MOD26_SIZE;
   return 0;
 }
 
-/* Sets the end of application space (a WimpSlot), mapping or unmapping. */
+/* ------------------------------------------------------------------------------------------------ memory given as used
+ * Application space, the RMA, the 26-bit modules' heap, the privileged modes' stacks, the sound's workspace and the
+ * screen are given memory where they are first touched, a page at a time, not mapped whole when they are made: a task
+ * writes a few MiB of them at most. What a program sees is as before: the slot, the RMA and the screen have the sizes
+ * RISC OS gives them, and an address in them reads as zero until written, whether or not memory is behind it yet. The
+ * RMA is mapped as its heap grows and the screen for its area (the mode's banks, or what OS_ChangeDynamicArea gave it);
+ * a page touched past those, or past the slot, is given all the same, as these regions were mapped whole before, and
+ * counted (mem_beyond, which RISCOS_STATS prints). With mem_all (RISCOS_MAP_ALL, or Configure's choice) every one of them
+ * and every dynamic area's maximum is mapped at the start, as before. */
+int mem_all;
+uint32_t mem_beyond[3];             /* pages given past the slot, the RMA's heap, the screen's area */
+static uint32_t app_reach = APP_END; /* application space is given up to the largest slot yet (as it was mapped before) */
+
+static int on_page(uint32_t a, uint32_t page) { return (a >> PAGE_SHIFT) == (page >> PAGE_SHIFT); }
+/* 0 where nothing is given; else the place: 1 application space, 2 the RMA, 3 the screen, 4 any other. */
+static int lazy_place(uint32_t a) {
+  if (a < app_reach) return 1;
+  if (a - RMA_BASE < RMA_SIZE) return 2;
+  if (a - SCREEN_BASE < SCREEN_MAX) return screen_place(a) ? 3 : 0;
+  if (mod26_made && a - (MOD26_BASE - MOD26_BELOW) < MOD26_BELOW + MOD26_SIZE) return 4;
+  if (on_page(a, IRQ_STACK_BASE) || on_page(a, SVC_STACK_BASE) || on_page(a, ABT_STACK_BASE) || on_page(a, UND_STACK_BASE) || on_page(a, SOUND_WS)) return 4;
+  return 0;
+}
+int mem_lazy_has(uint32_t a) { return lazy_place(a) != 0; }
+uint8_t *mem_lazy(uint32_t a) {
+  int k = lazy_place(a);
+  if (!k) return 0;
+  uint32_t hwm = mem_page[RMA_BASE >> PAGE_SHIFT] ? mem_rd32(RMA_BASE + 8) : 0;
+  int beyond = k == 1 ? a >= app_end : k == 2 ? a - RMA_BASE >= hwm : k == 3 ? screen_place(a) == 2 : 0;
+  if (beyond) {
+    mem_beyond[k - 1]++;
+    if (verbose) fprintf(stderr, "[riscos] memory given at &%08X, past the %s, for the instruction at &%08X\n", a,
+                         k == 1 ? "slot" : k == 2 ? "RMA's heap" : "screen's area", cpu.r[15] - 8);
+  }
+  if (k == 3) return screen_reach(a);
+  mem_map(a, 1);
+  return mem_page[a >> PAGE_SHIFT];
+}
+
+/* Sets the end of application space (a WimpSlot). */
 void set_app_end(uint32_t end) {
   end = (end + PAGE4K - 1) & ~(PAGE4K - 1);        /* in whole pages, as the Wimp gives a slot */
   if (end < APP_BASE + 0x8000) end = APP_BASE + 0x8000;
   if (end > app_cap) end = app_cap;
   if (end > apl_limit) end = apl_limit;
-  mem_map(0, end);
+  if (end > app_reach) app_reach = end;
+  if (mem_all) mem_map(0, end);
   app_end = end;
   env[ENV_MEMLIMIT].handler = end;
   env[ENV_APPSPACE].handler = end;
@@ -1488,6 +1539,8 @@ void mem_report(FILE *f) {
             areas[i].size >> 10, areas[i].max >> 10, m >> 10, t >> 10);
   }
   fprintf(f, "[riscos]   RMA in use %u KiB\n", heap_used(RMA_BASE) >> 10);
+  fprintf(f, "[riscos]   pages given past the slot %u, the RMA's heap %u, the screen's area %u%s\n", mem_beyond[0], mem_beyond[1], mem_beyond[2],
+          mem_all ? " (all mapped at the start)" : "");
   fprintf(f, "[riscos] modules: title, base, bytes\n");
   uint32_t rom, own; modules_report(f, &rom, &own);
   fprintf(f, "[riscos]   ROM modules' code %u KiB, others' %u KiB\n", rom >> 10, own >> 10);
@@ -1506,13 +1559,16 @@ void mem_report(FILE *f) {
 
 void kernel_init(void) {
   arm_reset(&cpu);
-  mem_map(0, app_end);
-  mem_map(RMA_BASE, RMA_SIZE);
+  if (mem_all) {
+    mem_map(0, app_end);
+    mem_map(RMA_BASE, RMA_SIZE);
+    mem_map(IRQ_STACK_BASE, PAGE_SIZE); mem_map(SVC_STACK_BASE, PAGE_SIZE); mem_map(ABT_STACK_BASE, PAGE_SIZE); mem_map(UND_STACK_BASE, PAGE_SIZE);
+    mem_map(SOUND_WS, SOUND_WS_SIZE);
+  }
+  mem_map(RMA_BASE, 1);              /* (its heap's header: the rest as the heap grows) */
   mem_map(SYSHEAP_BASE, SYSHEAP_SIZE);
   mem_map(KBUF_BASE, PAGE_SIZE);
-  mem_map(IRQ_STACK_BASE, PAGE_SIZE); mem_map(SVC_STACK_BASE, PAGE_SIZE); mem_map(ABT_STACK_BASE, PAGE_SIZE); mem_map(UND_STACK_BASE, PAGE_SIZE);
   mem_map(KPAGE, PAGE_SIZE);
-  mem_map(SOUND_WS, SOUND_WS_SIZE);
   for (uint32_t i = 0; i < TRAP_COUNT; i++) mem_wr32(TRAP_ADDR(i), 0xEF000000u | (TRAP_SWI_BASE + i));
   mem_wr32(0, 0xEF000000u | (TRAP_SWI_BASE + TRAP_PV_BRANCH0));   /* the branch through zero vector, at 0 */
   hal_init();

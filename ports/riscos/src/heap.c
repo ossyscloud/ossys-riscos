@@ -17,6 +17,10 @@ void heap_init(uint32_t h, uint32_t size) {
   wr(h, 0, MAGIC); wr(h, 4, 0); wr(h, 8, FIRST); wr(h, 12, size);
 }
 
+/* The RMA is mapped as its heap grows past its high-water mark, as RISC OS grows the area for a claim (kernel.c, "memory
+ * given as used"). */
+static void grown(uint32_t h, uint32_t off, uint32_t need) { if (h == RMA_BASE) mem_map(h + off, need); }
+
 static int valid(uint32_t h) { return mem_ptr(h) && rd(h, 0) == MAGIC; }
 
 /* The size word and the bytes, in whole words as RISC OS's heap gives them (a heap's user, the Toolbox, reckons so). */
@@ -40,6 +44,7 @@ uint32_t heap_alloc(uint32_t h, uint32_t size) {
   }
   uint32_t base = rd(h, 8), end = rd(h, 12);
   if (base + need > end) return 0;
+  grown(h, base, need);
   wr(h, base, need); wr(h, 8, base + need);
   return h + base + 4;
 }
@@ -100,7 +105,7 @@ err_t swi_heap(void) {
       if (need <= have) return 0;                  /* shrinking: kept as it is */
       /* At the high-water mark it grows in place. */
       uint32_t off = b - 4 - h;
-      if (off + have == rd(h, 8) && off + need <= rd(h, 12)) { wr(h, off, need); wr(h, 8, off + need); return 0; }
+      if (off + have == rd(h, 8) && off + need <= rd(h, 12)) { grown(h, off, need); wr(h, off, need); wr(h, 8, off + need); return 0; }
       uint32_t n = heap_alloc(h, (uint32_t)want);
       if (!n) return mkerr(0x184, "Not enough memory in heap");
       uint8_t *tmp = malloc(old); mem_read(tmp, b, old); mem_write(n, tmp, old); free(tmp);

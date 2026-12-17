@@ -157,6 +157,7 @@ void heap_init(uint32_t heap, uint32_t size);
 uint32_t heap_used(uint32_t heap);
 void modules_report(FILE *f, uint32_t *rom, uint32_t *own);
 void mem_report(FILE *f);
+extern int mem_all;                 /* every region mapped whole at the start (RISCOS_MAP_ALL, Configure's choice) */
 err_t eval_expression(const char *expr, int *is_string, int32_t *value, char *str, int size); /* vars.c */
 
 /* Files (files.c). */

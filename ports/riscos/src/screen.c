@@ -148,7 +148,10 @@ static int glyph_vdu5;
 static uint32_t pal[256], border;
 static uint8_t font[256][8];
 static int have_font;
+/* The screen's memory: one block, since rows are read and moved across pages, mapped at SCREEN_BASE. It is as long as
+ * the area in whole pages (or as an address touched past it), and grows with the area, which may move it. */
 static uint8_t *screen_mem;
+static uint32_t screen_cap;
 /* The screen's dynamic area (2): its size, and the banks in it, RISC OS's ScreenSize apart from its start: the one
  * the VDU drivers write (OS_Byte 112) and the one shown (OS_Byte 113), each from 1. */
 static uint32_t scr_area = 0x200000u;
@@ -160,12 +163,31 @@ static uint32_t disp_off(void) { return (uint32_t)(disp_bank - 1) * bank_size();
 /* Shadowing (OS_Byte 114 0, or a mode number with bit 7 set, as MODE 128+n): the new mode's VDU drivers and display
  * both in bank 2, the area grown to hold two banks. A program that draws through the driver's address with bank 1
  * shown, then shows bank 2, so shows what it has drawn. */
+static void screen_fit(uint32_t need) {
+  if (mem_all || need > SCREEN_MAX) need = SCREEN_MAX;
+  need = (need + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+  if (screen_mem && need <= screen_cap) return;
+  uint8_t *m = realloc(screen_mem, need);
+  if (!m) { fprintf(stderr, "riscos: no memory for the screen\n"); exit(70); }
+  memset(m + screen_cap, 0, need - screen_cap);
+  if (screen_mem && m != screen_mem) mem_moved++;
+  screen_mem = m; screen_cap = need;
+  for (uint32_t off = 0; off < need; off += PAGE_SIZE) mem_page[(SCREEN_BASE + off) >> PAGE_SHIFT] = m + off;
+}
+int screen_place(uint32_t a) { return !screen_mem ? 0 : a - SCREEN_BASE < scr_area ? 1 : 2; }
+uint8_t *screen_reach(uint32_t a) {
+  if (!screen_mem || a - SCREEN_BASE >= SCREEN_MAX) return 0;
+  screen_fit(a - SCREEN_BASE + 1);
+  return mem_page[a >> PAGE_SHIFT];
+}
+
 static int shadow_state;
 static void mode_shadowed(int shadow) {
   if (!shadow && !shadow_state) return;
   uint32_t two = 2 * bank_size();
   if (two > SCREEN_MAX) return;
   if (two > scr_area) scr_area = two;
+  screen_fit(scr_area);
   memset(screen_mem + bank_size(), 0, bank_size());
   drv_bank = disp_bank = 2;
   screen_tgt.base = SCREEN_BASE + drv_off();
@@ -417,16 +439,11 @@ static err_t set_mode(const Mode *m) {
   uint64_t size = (uint64_t)linelen * (uint64_t)m->yres;
   if (size > SCREEN_MAX || m->xres > 4096 || m->yres > 4096) return mkerr(0x1E6, "Screen mode not available");
   cur_mode = *m;
-  if (!screen_mem) {
-    screen_mem = calloc(1, SCREEN_MAX + PAGE_SIZE);
-    /* Pages of the guest map point into one host block, so the picture is contiguous. */
-    uint8_t *aligned = screen_mem;
-    for (uint32_t off = 0; off < SCREEN_MAX; off += PAGE_SIZE) mem_page[(SCREEN_BASE + off) >> PAGE_SHIFT] = aligned + off;
-  }
-  memset(screen_mem, 0, (size_t)size);
   /* The area grows to what the mode needs, as RISC OS takes it from the free pool; it never shrinks here. */
   uint32_t need = ((uint32_t)size + PAGE4K - 1) & ~(PAGE4K - 1);
   if (need > scr_area) scr_area = need;
+  screen_fit(scr_area);
+  memset(screen_mem, 0, (size_t)size);
   drv_bank = disp_bank = 1;
   screen_tgt.base = SCREEN_BASE; screen_tgt.w = m->xres; screen_tgt.h = m->yres; screen_tgt.log2bpp = m->log2bpp;
   screen_tgt.xeig = m->xeig; screen_tgt.yeig = m->yeig; screen_tgt.linelen = linelen; screen_tgt.ncolour = m->ncolour;
@@ -1428,6 +1445,7 @@ uint32_t screen_area_size(void) { return scr_area; }
 uint32_t screen_area_min(void) { return bank_size(); }
 void screen_area_set(uint32_t size) {
   scr_area = size;
+  if (screen_mem) screen_fit(size);
   /* A bank no longer in the area is the first again. */
   if ((uint64_t)drv_bank * bank_size() > size) { drv_bank = 1; screen_tgt.base = SCREEN_BASE; if (tgt.is_screen) tgt.base = SCREEN_BASE; }
   if ((uint64_t)disp_bank * bank_size() > size) { disp_bank = 1; screen_damage(0, 0, cur_mode.xres - 1, cur_mode.yres - 1); }

@@ -8,6 +8,7 @@
 #include <string.h>
 
 uint8_t *mem_page[1u << (32 - PAGE_SHIFT)];
+uint32_t mem_moved;
 #ifdef ARM_TRACE
 uint32_t arm_trace_ring[ARM_TRACE_N]; unsigned arm_trace_pos;   /* a debugging build's last instructions (-DARM_TRACE) */
 #endif
@@ -23,7 +24,8 @@ void mem_unmap(uint32_t base, uint32_t size) {
 }
 int mem_mapped(uint32_t base, uint32_t size) {
   if (!size) return 1;
-  for (uint32_t p = base >> PAGE_SHIFT; p <= (base + size - 1) >> PAGE_SHIFT; p++) if (!mem_page[p]) return 0;
+  /* (A page given memory when first touched counts as mapped: it is there for the program.) */
+  for (uint32_t p = base >> PAGE_SHIFT; p <= (base + size - 1) >> PAGE_SHIFT; p++) if (!mem_page[p] && !mem_lazy_has(p << PAGE_SHIFT)) return 0;
   return 1;
 }
 uint32_t mem_rd32(uint32_t a) { uint8_t *p = mem_ptr(a & ~3u); uint32_t v = 0; if (p) memcpy(&v, p, 4); return v; }
@@ -273,6 +275,7 @@ void arm_run(Arm *s) {
   pc = R[15];
   uint32_t budget = 1u << 18;
   uint8_t *fpage = 0; uint32_t fbase = 1;   /* the page the PC is in */
+  uint32_t moved = mem_moved;
   for (;;) {
     if (__builtin_expect(!--budget, 0)) {
       s->count += 1u << 18; budget = 1u << 18;
@@ -562,7 +565,7 @@ void arm_run(Arm *s) {
       uint32_t a = start;
       if (op & 1) {
         uint32_t oldmode = s->cpsr & 0x1F;
-        if (user && bank_of(oldmode) | is_fiq(oldmode)) arm_set_mode(s, arm_is26(s) ? MODE_USR26 : MODE_USR);
+        if (user && bank_of(oldmode) | is_fiq(oldmode)) { s->ubank_from = oldmode; arm_set_mode(s, arm_is26(s) ? MODE_USR26 : MODE_USR); }
         /* The base is written back after the loads, so that an abort leaves it as it was (the base-restored model
            OS_PlatformFeatures gives); one that is in the list is loaded last, and the loaded value stands. */
         uint32_t vpc = 0;
@@ -576,7 +579,7 @@ void arm_run(Arm *s) {
           if (list & 0x8000) vpc = ld32a(s, a, addr);
           R[rn] = vrn;
         }
-        if (user) arm_set_mode(s, oldmode);
+        if (user) { arm_set_mode(s, oldmode); s->ubank_from = 0; }
         if (list & 0x8000) {
           uint32_t v = vpc;
           if (arm_is26(s)) pc = pc26(s, v, S);
@@ -585,7 +588,7 @@ void arm_run(Arm *s) {
         }
       } else {
         uint32_t oldmode = s->cpsr & 0x1F;
-        if (S && (bank_of(oldmode) || is_fiq(oldmode))) arm_set_mode(s, arm_is26(s) ? MODE_USR26 : MODE_USR);
+        if (S && (bank_of(oldmode) || is_fiq(oldmode))) { s->ubank_from = oldmode; arm_set_mode(s, arm_is26(s) ? MODE_USR26 : MODE_USR); }
         int first = 1;
         for (int i = 0; i < 16; i++) if (list & (1u << i)) {
           uint32_t v;
@@ -597,7 +600,7 @@ void arm_run(Arm *s) {
           else v = R[i];
           st32(s, a, v, addr); a += 4; first = 0;
         }
-        if (S) arm_set_mode(s, oldmode);
+        if (S) { arm_set_mode(s, oldmode); s->ubank_from = 0; }
         if (op & 2) R[rn] = end;
       }
       continue;
@@ -625,6 +628,7 @@ void arm_run(Arm *s) {
         kernel_swi(s, ins & 0x00FFFFFF);
         pc = R[15];
         if (__builtin_expect(s->stop, 0)) goto out;
+        if (__builtin_expect(mem_moved != moved, 0)) { moved = mem_moved; fpage = 0; }   /* (the screen's memory grown) */
         continue;
       }
       uint32_t cp = (ins >> 8) & 15;

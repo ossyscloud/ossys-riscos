@@ -36,9 +36,12 @@ OSSys's: `fff` text, `b60` PNG, `c85` JPEG, `695` GIF, `faf` HTML, `adf` PDF,
 application) with `boot` (`riscos --boot`, which the Filer starts with such an
 application's directory and a file, to read its `!Boot,feb` and convert its
 sprites, writing plain `filer` lines); `sprites` (`riscos_`, the prefix of
-RISC OS's sprites, kept apart from OSSys's); and `label` (`RISC OS`: Tasks
-shows a `riscos` process by its task's name and "(RISC OS)"). This
-component's manifest is `ports/riscos/personality.json`.
+RISC OS's sprites, kept apart from OSSys's); `label` (`RISC OS`: Tasks
+shows a `riscos` process by its task's name and "(RISC OS)"); and `configure`
+(Configure ▸ RISC OS, the section in `ports/riscos/configure`, which the
+recipe installs in `/usr/lib/personalities/riscos`: Configure lists it only
+while the personality is there, the user's and on). This component's manifest
+is `ports/riscos/personality.json`.
 
 ## How it is built
 
@@ -208,12 +211,27 @@ again and becomes the task. The build's runs (`-vars`, `-loaded`) and a
 
 A task's memory is its own: the ROM modules it uses (about 1 to 1.7 MiB of
 code, each at its ROM address), the RMA's claims, its application space, its
-screen and its dynamic areas. A dynamic area is given memory as it grows
-(OS_ChangeDynamicArea), its address space held to its maximum, so the
-FontManager's cache, which asks for 32 MiB, costs what it holds (tens of KiB).
-`RISCOS_STATS=1` prints, when the program ends, its speed and its memory: each
-region mapped and written, each dynamic area, each module loaded with its place
-and length, and the WebAssembly memory.
+screen and its dynamic areas. Each is given memory as it is used, in the
+interpreter's pages of 1 MiB, not whole when it is made: a dynamic area as it
+grows (OS_ChangeDynamicArea), its address space held to its maximum, so the
+FontManager's cache, which asks for 32 MiB, costs what it holds (tens of KiB);
+the RMA as its heap grows; the screen for its area (the mode's banks, or what
+OS_ChangeDynamicArea gave it); application space, the 26-bit modules' heap and
+the privileged modes' stacks where they are first touched. What a program sees
+is as before: the slot, the RMA and the screen have the sizes RISC OS gives
+them, valid throughout, reading as zero until written; a page touched past the
+slot, the RMA's heap or the screen's area is given too, as those regions were
+mapped whole before, and counted. A task so takes some 18 to 27 MiB of
+WebAssembly memory, where it took 63 to 69 MiB. Configure ▸ RISC OS's "Give
+programs all their memory at start" (the option
+`personalities.riscos.map-all`, read when a task starts), or
+`RISCOS_MAP_ALL=1` for one run (`0` the other way), maps every region and every
+dynamic area's maximum at the start, as before, for a program that misbehaves
+otherwise. `RISCOS_STATS=1` prints, when the program ends, its speed and its
+memory: each region mapped and written, each dynamic area, the pages given past
+what RISC OS says is there, each module loaded with its place and length, and
+the WebAssembly memory (`RISCOS_TRACE` names each such page as it is given, with
+the instruction that touched it).
 
 ## Tests
 

@@ -47,6 +47,7 @@ typedef struct Arm {
    * library calling back into one) kernel_enter26 puts it in the 26-bit SVC mode. */
   uint32_t svc26_lo, svc26_hi;
   uint32_t cp15[16];     /* the system control coprocessor's registers that hold a value (arm_cp15) */
+  uint32_t ubank_from;   /* the mode an LDM or STM of the user bank's registers left (an abort in it goes back to it) */
 } Arm;
 
 /* The processor's ID (CP15 c0): an SA-110, the StrongARM of a Risc PC. */
@@ -84,8 +85,20 @@ void arm_run(Arm *s);
 extern uint32_t arm_trace_ring[ARM_TRACE_N]; extern unsigned arm_trace_pos;
 #endif
 
+/* Where memory is given when first touched (the kernel's: application space, the RMA, the screen...): the page that
+ * holds a, mapped now if it lies in such a place, else null. Reached only where a page is missing: by mem_ptr, and by
+ * the kernel for an abort, which then does the instruction again; so the interpreter's own path is as it was. */
+uint8_t *mem_lazy(uint32_t a);
+int mem_lazy_has(uint32_t a);                       /* whether mem_lazy would give a's page */
+/* Counted up when a page's memory moves (the screen's, which is one block, grown): a fetch then looks its page up again. */
+extern uint32_t mem_moved;
+
 /* Memory, for the kernel. Return null when unmapped. */
-static inline uint8_t *mem_ptr(uint32_t a) { uint8_t *p = mem_page[a >> PAGE_SHIFT]; return p ? p + (a & (PAGE_SIZE - 1)) : 0; }
+static inline uint8_t *mem_ptr(uint32_t a) {
+  uint8_t *p = mem_page[a >> PAGE_SHIFT];
+  if (__builtin_expect(!p, 0) && !(p = mem_lazy(a))) return 0;
+  return p + (a & (PAGE_SIZE - 1));
+}
 void mem_map(uint32_t base, uint32_t size);         /* maps (zeroed) whole pages covering the range */
 void mem_unmap(uint32_t base, uint32_t size);
 int mem_mapped(uint32_t base, uint32_t size);

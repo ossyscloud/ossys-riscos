@@ -2,7 +2,8 @@
 # The RISC OS personality: the riscos program (src/ here), built with ossys-cc, and its manifest. Installed as
 # /usr/bin/riscos and /usr/lib/personalities/riscos.json (personality.json beside this file), which is all the base
 # needs to know of it: the Personalities module reads every manifest in that directory, so the files the manifest
-# recognises are started by the program it names, and Configure ▸ System lists it. The program is built in
+# recognises are started by the program it names, and Configure ▸ System lists it (and shows Configure ▸ RISC OS, the
+# section in configure/ here, installed beside the manifest in /usr/lib/personalities/riscos). The program is built in
 # .cache/riscos/bin/riscos (with fetch.ts's modules and the add-on beside it there) and copied into the ports' tree.
 # With --native, also a build for the build machine itself into .cache/riscos/native/riscos (for quick runs).
 #
@@ -52,7 +53,7 @@ addon_defs=(-DRISCOS_ADDON_URL="\"${OSSYS_RISCOS_ADDON_URL:-}\"" -DRISCOS_ADDON_
 srcs=("$here"/src/*.c)
 c="$repo/packages/c"
 
-if ! up_to_date riscos "${srcs[@]}" "$here"/src/*.h "$here/addon.lock" "$here/personality.json" "$c/ossys.c" "$c/wimp.c" \
+if ! up_to_date riscos "${srcs[@]}" "$here"/src/*.h "$here/addon.lock" "$here/personality.json" "$here"/configure/* "$c/ossys.c" "$c/wimp.c" \
     "$c/include/ossys.h" "$c"/include/ossys/*.h <(printf '%s\n' "${OSSYS_RISCOS_ADDON_URL:-}") \
     || [ ! -f "$work/bin/riscos" ] || [ ! -f "$out/usr/bin/riscos" ]; then
   "$repo/toolchains/musl/ossys-cc" -O2 -ossys-sjlj -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation -Werror -Wl,--strip-all \
@@ -62,6 +63,8 @@ if ! up_to_date riscos "${srcs[@]}" "$here"/src/*.h "$here/addon.lock" "$here/pe
   printf '\000\024\015ossys.confineriscos' >> "$work/bin/riscos"
   install -D -m 755 "$work/bin/riscos" "$out/usr/bin/riscos"
   install -D -m 644 "$here/personality.json" "$out/usr/lib/personalities/riscos.json"
+  # Configure ▸ RISC OS, the section the manifest names (desktop.configure), and its picture.
+  install -D -m 644 -t "$out/usr/lib/personalities/riscos" "$here/configure/Configure.json" "$here/configure/personality_riscos.svg"
   mark_built riscos
   echo "port: riscos -> $out/usr/bin/riscos"
 fi

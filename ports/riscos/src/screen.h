@@ -53,6 +53,8 @@ void screen_present(int force);
 uint32_t screen_area_size(void);                      /* the screen's dynamic area (2): its size */
 uint32_t screen_area_min(void);                       /* the least it may shrink to: one bank of the mode */
 void screen_area_set(uint32_t size);
+int screen_place(uint32_t a);                         /* an address of the screen's: 0 none yet, 1 in its area, 2 past it */
+uint8_t *screen_reach(uint32_t a);                    /* its memory grown to hold a: a's page */
 uint32_t palette_rgb(uint32_t pixel);                 /* the screen's colour of a pixel value, as &BBGGRR00 */
 uint32_t default_palette_rgb(int log2bpp, uint32_t pixel);
 /* icons.c: RGBA pixels as a PNG file (0, or -1); the --sprites and --boot modes, outside the machine. */

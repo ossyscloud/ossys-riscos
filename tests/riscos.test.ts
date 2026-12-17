@@ -664,6 +664,31 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
       "a\nb\n$.r3b.!Ob\n530\nhi");
   }, 60_000);
 
+  // Memory given as it is used: an address deep in the slot, at the end of a large RMA claim and past the screen's area
+  // is valid, reads as zero and keeps what is written, as when each region was mapped whole (an instruction that aborts
+  // there is done again once its page is given); RISCOS_STATS says what was mapped (and what was touched past the area),
+  // and RISCOS_MAP_ALL=1 maps every region whole at the start.
+  it("gives application space, the RMA and the screen memory as they are used, or all of it at the start", () => {
+    writeFileSync(join(dir, "lazy,fff"), [
+      'SYS "OS_ValidateAddress",&C00000,&C00004 TO ;f%:PRINT "valid ";f% AND 2',
+      'PRINT ?&C00000;:?&C00000=7:PRINT " ";?&C00000',
+      'SYS "OS_Module",6,,,&180000 TO ,,b%:PRINT b%?&17FFF0;:b%?&17FFF0=9:PRINT " ";b%?&17FFF0',
+      // (An STM of the user bank's registers, from SVC mode, into a page not yet touched: done again in SVC mode.)
+      'DIM c% 64:P%=c%:[OPT 0:MOV r3,r14:SWI "OS_EnterOS":MOV r1,#&D00000:MOV r0,#42:STMIA r1,{r0,r3}^:MRS r2,CPSR:MSR CPSR_c,#&10:AND r0,r2,#&1F:MOV pc,r3:]',
+      'PRINT "mode ";USR c%;" ";?&D00000',
+      'MODE 28:SYS "OS_ReadDynamicArea",2 TO s%,z%:PRINT s%?(z%+&100000);:s%?(z%+&100000)=5:PRINT " ";s%?(z%+&100000)', "",
+    ].join("\n"));
+    const mapped = (err: string, region: string) => Number(new RegExp(`\\] +${region} +(\\d+)`).exec(err)?.[1]);
+    for (const all of ["", "1"]) {
+      const r = runNative(dir, ["BASIC", "-quit", "$.lazy"], { RISCOS_STATS: "1", RISCOS_MAP_ALL: all });
+      expect(r.stdout.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/ +/g, " ")).toBe("Program renumbered\nvalid 0\n 0 7\n 0 9\nmode 19 42\n 0 5\n");
+      const got = [mapped(r.stderr, "application space"), mapped(r.stderr, "RMA"), mapped(r.stderr, "screen")];
+      if (all) expect(got).toEqual([16384, 12288, 15360]);
+      else got.forEach((kib) => expect(kib).toBeLessThanOrEqual(6144));
+      expect(r.stderr).toContain(all ? "(all mapped at the start)" : "the screen's area 1\n");
+    }
+  }, 60_000);
+
   // OS_SpriteOp 17, which the ROM's !Paint calls on every sprite file it loads: RISC OS 5's SpriteExtend answers it
   // (as ARM code, from the sources), and gives an error, "Unrecognised sprite data", for a bad one: a count that is wrong, a free
   // pointer past the end, a first sprite not at a word, a sprite that runs on past the used part.

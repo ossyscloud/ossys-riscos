@@ -14,6 +14,8 @@ void kernel_exception(Arm *s, int kind, uint32_t pc, uint32_t addr) { (void)addr
 void kernel_poll(Arm *s) { (void)s; }
 void kernel_enter26(Arm *s) { (void)s; }
 void kernel_leave26(Arm *s) { (void)s; }
+uint8_t *mem_lazy(uint32_t a) { (void)a; return 0; }      /* (no memory given when first touched here) */
+int mem_lazy_has(uint32_t a) { (void)a; return 0; }
 
 static int failures, checks;
 static void check(const char *what, uint32_t got, uint32_t want) {

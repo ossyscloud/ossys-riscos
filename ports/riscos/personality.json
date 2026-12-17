@@ -1,7 +1,7 @@
 {
   "name": "riscos",
   "title": "RISC OS programs",
-  "version": "0.9.11",
+  "version": "0.9.12",
   "kind": "confined",
   "group": "riscos",
   "program": "/usr/bin/riscos",
@@ -23,6 +23,7 @@
     "app": "!Run,feb",
     "boot": ["/usr/bin/riscos", "--boot"],
     "start": "/usr/systems/riscos/riscos/!Boot",
+    "configure": "/usr/lib/personalities/riscos/Configure.json",
     "sprites": "riscos_",
     "typed": ",xxx",
     "types": { "fff": "txt", "b60": "png", "c85": "jpg", "695": "gif", "faf": "html", "adf": "pdf", "a91": "zip" }
