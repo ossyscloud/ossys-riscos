@@ -1483,6 +1483,8 @@ static err_t swi_native(uint32_t num, int *found) {
   }
   if ((num & ~63u) == 0x400C0u) return swi_wimp(num);           /* the Wimp is ours (wimp.c): never RISC OS's WindowManager */
   if ((num & ~63u) == 0x40140u) return swi_sound0(num);         /* SoundDMA is ours (sound.c): there is no sound controller */
+  if ((num & ~63u) == 0x41200u) return swi_socket(num);         /* the Internet module's sockets are ours (internet.c): */
+  if ((num & ~63u) == 0x46000u) return swi_resolver(num);       /* the process's own, carried by OSSys's Net module */
   /* TaskManager's, from the task list: in the desktop, where RISC OS's Task Manager is always running, also for a program
    * not yet a task (a module loaded by an application's !Run lists the tasks); outside it, RISC OS's TaskManager answers. */
   if ((num & ~63u) == 0x42680u && (wimp_task_active() || in_desktop)) return swi_taskmanager(num);

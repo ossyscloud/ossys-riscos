@@ -397,6 +397,28 @@ int tasks_list(uint32_t *handles, char names[][32], int max) {
 /* Wimp_StartTask: another riscos process, a task of its own (one process a task), with the same modules and root.
  * As on RISC OS, the starter waits until the new task has polled (its handle is the answer) or has ended (0): a task
  * in the channel names a file the new one writes its handle into at its first Wimp_Poll (tasks_first_poll). */
+/* *Filer_Run in the desktop: RISC OS's Filer runs the file once the caller has gone back to the Wimp, so here a task
+ * that asks it goes on at once, and the file is started at its next Wimp_Poll, which then waits as Wimp_StartTask does
+ * (until the new task has polled, or has ended: a program that never polls has the machine until it ends, as it would
+ * on RISC OS). A caller that is no task yet starts it now. */
+static char *later[8]; static int nlater;
+int tasks_run_later(const char *command) {
+  if (!wimp_task_active() || nlater == (int)(sizeof later / sizeof *later)) { int started; tasks_start(command, &started); return started; }
+  later[nlater++] = strdup(command);
+  return 1;
+}
+void tasks_run_queued(void) {
+  while (nlater) {
+    char *c = later[0];
+    memmove(later, later + 1, sizeof *later * (size_t)--nlater);
+    uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs);
+    int started; tasks_start(c, &started);
+    memcpy(cpu.r, regs, sizeof regs);
+    wlog("  (*Filer_Run: %s%s)", c, started ? "" : ", not started");
+    free(c);
+  }
+}
+
 uint32_t tasks_start(const char *command, int *started) {
   *started = 0;
   char cmd[1024]; snprintf(cmd, sizeof cmd, "%s", command);

@@ -281,6 +281,9 @@ static err_t resolve_in_image(int img, const char *image, const char *base, cons
   return 0;
 }
 
+/* Set while a name is only canonicalised (OS_FSControl 37): as on RISC OS, the directories it names need not exist. */
+static int names_only;
+
 static err_t resolve_in(const char *base_host, const char *rest, Obj *o, int must_exist) {
   /* rest: dot-separated RISC OS components below base_host. */
   char cur[2048]; snprintf(cur, sizeof cur, "%s", base_host);
@@ -306,7 +309,7 @@ static err_t resolve_in(const char *base_host, const char *rest, Obj *o, int mus
       else {
         char h[512]; host_leaf(comp, h, sizeof h);
         size_t l = strlen(cur); snprintf(cur + l, sizeof cur - l, "%s%s", l && cur[l - 1] == '/' ? "" : "/", h);
-        if (must_exist || (dot && !in_auto(cur))) return mkerr(0xD6, "File '%s' not found", comp);
+        if (must_exist || (dot && !in_auto(cur) && !names_only)) return mkerr(0xD6, "File '%s' not found", comp);
       }
     }
     if (!dot) break;
@@ -1134,7 +1137,10 @@ err_t save_block_typed(const char *name, uint32_t type, uint32_t start, uint32_t
 /* ------------------------------------------------------------------------------------------------ OS_FSControl */
 
 static err_t canonical(const char *name, char *out, int size) {
-  Obj o; err_t e = resolve(name, &o, 0, 0); if (e) return e;
+  names_only = 1;
+  Obj o; err_t e = resolve(name, &o, 0, 0);
+  names_only = 0;
+  if (e) return e;
   if (o.res) { snprintf(out, (size_t)size, "Resources:$%s%s", *o.respath ? "." : "", o.respath); return 0; }
   size_t rl = strlen(fs_root);
   if (strcmp(fs_root, "/") && (strncmp(o.host, fs_root, rl) || (o.host[rl] && o.host[rl] != '/'))) {

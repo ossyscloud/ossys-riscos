@@ -143,6 +143,8 @@ err_t swi_wimp(uint32_t n);
 err_t swi_taskmanager(uint32_t n);
 err_t swi_hourglass(uint32_t n);
 err_t swi_sound0(uint32_t n);                                       /* sound.c: SoundDMA's SWIs */
+err_t swi_socket(uint32_t n);                                       /* internet.c: the Internet module's sockets */
+err_t swi_resolver(uint32_t n);                                     /* internet.c: the Resolver's */
 err_t sound_command(const char *name, const char *tail);
 extern int sound_live;                    /* sound is being made: sound_pump is to be called at safe points */
 void sound_pump(int at_wait);             /* the sound interrupt, if due: from the poll (at_wait 0) or a wait of ours (1) */
@@ -150,6 +152,7 @@ int sound_wait_ms(void);                  /* how long a wait may sleep before th
 void sound_touch(void);                   /* a sound SWI: the sound system wakes if it has gone quiet */
 void sound_finish(void);                  /* the program's end: what sounds plays out */
 int wimp_task_active(void);                                        /* wimp.c */
+int tasks_run_later(const char *command);                          /* wimp_tasks.c: a new task, at the next Wimp_Poll */
 err_t wimp_iconsprites(const char *file);
 int wimp_pool_save(const char *dir);                                /* the pool as PNG files (the build's !Boot runs) */
 uint32_t heap_alloc(uint32_t heap, uint32_t size);

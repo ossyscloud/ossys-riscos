@@ -582,6 +582,26 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("10 -50 90 -10\nother 1\n");
   }, 60_000);
 
+  // The Internet module's sockets and the Resolver are the process's own: a listening socket on the loopback found
+  // by Socket_Getsockname (BSD 4.4 addresses: length, family), connected to and accepted, a word sent across, a name
+  // looked up, and a socket that is not one refused with the Internet module's error for EBADF.
+  it("connects, accepts and carries data with Socket_*, looks up a name with the Resolver, and reports a bad socket", () => {
+    writeFileSync(join(dir, "sock,fff"), [
+      "DIM a% 16,b% 64,h% 4:FOR i%=0 TO 12 STEP 4:a%!i%=0:NEXT", "a%?0=16:a%?1=2:a%!4=&0100007F",
+      'SYS "Socket_Creat",2,1,0 TO l%:SYS "Socket_Bind",l%,a%,16:SYS "Socket_Listen",l%,1',
+      '!h%=16:SYS "Socket_Getsockname",l%,a%,h%:PRINT "port ";(a%?2*256+a%?3)>0;" ";a%?1',
+      'SYS "Socket_Creat",2,1,0 TO c%:SYS "Socket_Connect",c%,a%,16',
+      '!h%=16:SYS "Socket_Accept",l%,b%,h% TO s%', 'SYS "Socket_Write",c%,"ping",4 TO n%',
+      'SYS "Socket_Read",s%,b%,64 TO n%:b%?n%=13:PRINT $b%',
+      'SYS "Resolver_GetHost","localhost" TO ,e%:PRINT "host ";e%!8;" ";e%!12;" ";~!(!(e%!16))',
+      'SYS "XSocket_Close",200 TO e%;f%:PRINT "bad ";f% AND 1;" &";~!e%',
+      'SYS "Socket_Close",s%:SYS "Socket_Close",c%:SYS "Socket_Close",l%', "",
+    ].join("\n"));
+    const r = runNative(dir, ["BASIC", "-quit", "$.sock"]);
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("port -1 2\nping\nhost 2 4 100007F\nbad 1 &20E09\n");
+  }, 60_000);
+
   // The pointer's bounding box: OS_Word 21,1 keeps the pointer within it (a position given beyond is brought to its
   // edge, as OS_Mouse then reads), and a drag of a box keeps it where the box stays within the drag's parent, until the
   // drag is cancelled.

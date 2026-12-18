@@ -211,6 +211,7 @@ uint32_t tasks_window_at(int32_t x, int32_t y);  /* another task's open window u
 uint32_t tasks_start(const char *command, int *started);  /* Wimp_StartTask: another riscos process; its task handle once it has polled */
 void tasks_first_poll(uint32_t handle);
 int tasks_offer_open(const char *host);      /* riscos -open: a running task opens the file (DataOpen, or its run action); 1 if one did */
+void tasks_run_queued(void);                 /* in Wimp_Poll: what *Filer_Run asked for */
 void tasks_run_asked(void);                  /* in Wimp_Poll: a run action another process asked of this one */
 
 #endif

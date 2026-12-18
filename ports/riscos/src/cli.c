@@ -118,9 +118,11 @@ err_t cli_run_file(const char *name, const char *tail) {
       uint32_t ws = (size + 3) & ~3u;
       uint32_t b = heap_alloc(RMA_BASE, ws + 1024); if (!b) return mkerr(0x184, "Not enough memory for the utility");
       e = fs_load(name, b, 0, 0); if (e) { heap_free(RMA_BASE, b); return e; }   /* (by its RISC OS name, as its size was) */
-      uint32_t t = heap_alloc(SYSHEAP_BASE, (uint32_t)strlen(tail) + 2); mem_write(t, tail, (uint32_t)strlen(tail)); mem_wr8(t + (uint32_t)strlen(tail), 13);
+      /* (R0 is the whole command, R1 its tail: a self-extracting archive finds where it is from R0.) */
+      uint32_t cl = (uint32_t)strlen(cmdline), at = (uint32_t)(strlen(cmdline) - strlen(tail));
+      uint32_t t = heap_alloc(SYSHEAP_BASE, cl + 2); mem_write(t, cmdline, cl); mem_wr8(t + cl, 13);
       uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs);
-      cpu.r[0] = t; cpu.r[1] = t; cpu.r[12] = b + ws;
+      cpu.r[0] = t; cpu.r[1] = t + at; cpu.r[12] = b + ws;
       uint32_t psr = call_arm(b, MODE_SVC);
       e = (psr & PSR_V) ? cpu.r[0] : 0;
       memcpy(cpu.r, regs, sizeof regs);
@@ -355,6 +357,19 @@ static err_t run_named(const char *t) {
   return cli_run_file(n, r);
 }
 static err_t c_run(const char *t) { return run_named(t); }
+/* *Filer_Run: in the desktop, the Filer runs the file as a new task once the caller has gone back to the Wimp; the
+ * caller goes on at once. Here that task is a process of its own, started at the caller's next Wimp_Poll
+ * (tasks_run_later). Outside the desktop, *Run. */
+static err_t c_filer_run(const char *t) {
+  if (!wimp_task_active() && !in_desktop) return run_named(t);
+  char n[1024], x[1024], canon[1100], line[2300]; const char *r = split(t, n, sizeof n);
+  int l; err_t e = gstrans(n, x, sizeof x - 1, 0x80000000, &l); if (e) return e;
+  x[l] = 0;
+  e = fs_canonical(x, canon, sizeof canon); if (e) return e;
+  snprintf(line, sizeof line, "Run %s %s", canon, r);
+  if (!tasks_run_later(line)) return mkerr(0x1E6, "%s could not be started", canon);
+  return 0;
+}
 static err_t c_obey(const char *t) { return obey(t); }
 static err_t c_modules(const char *t) { (void)t; modules_list(line_out); return 0; }
 static err_t c_rmload(const char *t) { char n[1024]; const char *r = split(t, n, sizeof n); char h[2048]; err_t e = fs_resolve(n, h, sizeof h, 0, 1); if (e) return e; return module_load_file(h, r, 0); }
@@ -643,7 +658,7 @@ static const struct { const char *name; Cmd fn; } commands[] = {
   { "Load", c_load }, { "Quit", c_quit }, { "Key", c_ignore }, { "Configure", c_ignore }, { "Status", c_ignore },
   { "Access", c_ignore }, { "Stamp", c_ignore }, { "Opt", c_ignore }, { "Shut", c_ignore }, { "Spool", c_ignore },
   { "SpoolOn", c_ignore }, { "IconSprites", c_iconsprites }, { "Pointer", c_ignore }, { "Desktop", c_desktop },
-  { "Unplug", c_ignore }, { "RMReInit", c_ignore }, { "RMTidy", c_ignore }, { "Filer_Run", c_run },
+  { "Unplug", c_ignore }, { "RMReInit", c_ignore }, { "RMTidy", c_ignore }, { "Filer_Run", c_filer_run },
   { "WimpTask", c_wimptask }, { "Audio", c_audio }, { "Speaker", c_speaker }, { "Stereo", c_stereo }, { "SoundGain", c_ignore },
   { "Filer_OpenDir", c_filer_opendir }, { "Filer_CloseDir", c_ignore }, { "Filer_Boot", c_filer_boot }, { "ADFS", c_disc_fs },
   { 0, 0 },

@@ -189,8 +189,12 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
         LC_ALL=C sort "$run/vars" | LC_ALL=C comm -13 "$run/base.sorted" - | grep -v '^#' \
           | grep -Eiv '^[0-9]+ (Obey\$Dir|Wimp\$Scrap|Wimp\$ScrapDir|Choices\$Write|Choices\$Path|Sys\$ReturnCode|Sys\$RCLimit) ' \
           | FROM="$run/Resources" TO="$image/riscos/Resources" SYSFROM="$sys/system" SYSTO="$image/system" awk "$swap" > "$boot/Variables"
-        # (And where they are, as RISC OS's boot sets it for !Boot.Resources: some applications look there by name.)
+        # (And where they are, as RISC OS's boot sets it for !Boot.Resources: some applications look there by name. Its
+        # Boot$Dir is the !Boot here, whose Resources is a link to them, so that <Boot$Dir>.Resources names them too, and
+        # <Boot$Dir>.^.Apps and the rest the directories beside it, as on RISC OS's disc.)
         printf '0 BootResources$Dir Unix:%s\n0 BootResources$Path Unix:%s.\n' "$image/riscos/Resources" "$image/riscos/Resources" >> "$boot/Variables"
+        printf '0 Boot$Dir Unix:/%s\n' "$(printf '%s' "${image#/}/riscos/!Boot" | tr '/' '.')" >> "$boot/Variables"
+        ln -sfn ../Resources "$boot/Resources"
         awk -F '\t' '!seen[$1]++' "$run/loaded" | FROM="$run/Resources" TO="$image/riscos/Resources" SYSFROM="$sys/system" SYSTO="$image/system" awk "$swap" > "$boot/Modules"
         [ -s "$boot/Modules" ] || rm -f "$boot/Modules"
         res_run="$run"
