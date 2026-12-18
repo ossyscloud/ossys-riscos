@@ -16,9 +16,11 @@
  * window so, the Wimp copies what stays and asks for the new strips (scroll_by in wimp.c); the bars are put back where
  * the task left the window if it did not.
  *
- * The kinds of window: a title-less one (a pane, Draw's tools) is a popup placed where the task puts it; a dialogue
- * box opened as a menu is a transient window of the one the menu was for; a window without scroll bars or a size
- * icon is fixed in size. Every one asks before it closes, so that the task decides (Close_Window_Request).
+ * The kinds of window: one with neither a title bar nor scroll bars (a pane, Draw's tools) is a popup placed where the
+ * task puts it; any other has the furniture its flags give it, no more (a pane with a scroll bar and no title bar, as
+ * Paint's brush sizes, has no title bar); a dialogue box opened as a menu is a transient window of the one the menu was
+ * for; a window without scroll bars or a size icon is fixed in size. Every one asks before it closes, so that the task
+ * decides (Close_Window_Request).
  *
  * Menus. The tree is walked and shown as one OSSys menu: ticks, greyed entries, separators, writable entries as fields
  * and submenus that are menus. An entry that warns (or leads to a dialogue box) acts when chosen and sends
@@ -332,11 +334,19 @@ static void remake(int i, int sw, int sh) {
 
 /* ------------------------------------------------------------------------------------------------ windows */
 
-typedef struct { int title, vs, hs, resize; } Furn;
+/* A window's furniture by its flags: in the new form (bit 31) each tool has its bit (24 back, 25 close, 26 title, 27
+ * toggle size, 28 vertical scroll bar, 29 adjust size, 30 horizontal scroll bar); in the old form back and close go with
+ * the title bar unless bit 7 leaves them out, toggle size with the title bar, and adjust size with either scroll bar. */
+typedef struct { int title, back, close, toggle, vs, hs, resize; } Furn;
 static Furn furniture(int i) {
   uint32_t f = win_flags(&wins[i]); Furn r;
-  if (f & 0x80000000u) { r.title = (f >> 26) & 1; r.vs = (f >> 28) & 1; r.resize = (f >> 29) & 1; r.hs = (f >> 30) & 1; }
-  else { r.title = f & 1; r.vs = (f >> 2) & 1; r.hs = (f >> 3) & 1; r.resize = r.vs || r.hs; }
+  if (f & 0x80000000u) {
+    r.back = (f >> 24) & 1; r.close = (f >> 25) & 1; r.title = (f >> 26) & 1; r.toggle = (f >> 27) & 1;
+    r.vs = (f >> 28) & 1; r.resize = (f >> 29) & 1; r.hs = (f >> 30) & 1;
+  } else {
+    r.title = f & 1; r.back = r.close = r.title && !(f & 0x80); r.toggle = r.title;
+    r.vs = (f >> 2) & 1; r.hs = (f >> 3) & 1; r.resize = r.vs || r.hs;
+  }
   return r;
 }
 
@@ -432,6 +442,13 @@ static void be_opened(int i, int first) {
     remake(i, sw, sh);
     if (!o->popup) ossys_desktop_window_set_ask_close(o->h, true);
     if (!f.vs && !f.hs && !f.resize && !o->popup) ossys_desktop_window_set_fixed(o->h, true);
+    /* Only the furniture the window's flags give it, as RISC OS draws it: a pane with a scroll bar and no title bar has
+       none. (A popup has none at all.) */
+    if (!o->popup) {
+      ossys_desktop_furniture_t fu = { f.title != 0, f.title && f.back, f.title && f.close, f.title && f.toggle, f.vs != 0, f.hs != 0, f.resize != 0 };
+      bool done = false;
+      ossys_desktop_window_set_furniture(o->h, fu, &done);
+    }
     o->vis = v; o->sx = sx; o->sy = sy;
     wlog("  (OSSys window %u for &%X: %dx%d at %d,%d%s%s)", o->id, w->handle, sw, sh, desk_x(v), desk_y(v), o->popup ? ", a popup" : "", w->as_menu ? ", a dialogue box" : "");
     if (w->as_menu) ossys_desktop_window_focus(o->h);

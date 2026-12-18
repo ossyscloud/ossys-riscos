@@ -735,6 +735,7 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     const mapped = (err: string, region: string) => Number(new RegExp(`\\] +${region} +(\\d+)`).exec(err)?.[1]);
     for (const all of ["", "1"]) {
       const r = runNative(dir, ["BASIC", "-quit", "$.lazy"], { RISCOS_STATS: "1", RISCOS_MAP_ALL: all });
+      // eslint-disable-next-line no-control-regex
       expect(r.stdout.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/ +/g, " ")).toBe("Program renumbered\nvalid 0\n 0 7\n 0 9\nmode 19 42\n 0 5\n");
       const got = [mapped(r.stderr, "application space"), mapped(r.stderr, "RMA"), mapped(r.stderr, "screen")];
       if (all) expect(got).toEqual([16384, 12288, 15360]);
