@@ -821,6 +821,36 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     }
   }, 60_000);
 
+  // Output switched to a sprite's mask with no save area starts from the defaults, so a mask plotted in the foreground
+  // is solid whatever colour was set before; one with a save area keeps its state from one switch to the next. OS_ChangedBox
+  // grows with what is plotted into a sprite, and a mask's pixels are read and written only within the sprite.
+  it("starts a sprite's output from the defaults or its save area, grows OS_ChangedBox, and keeps mask pixels within the sprite", () => {
+    writeFileSync(join(dir, "out,fff"), [
+      'SYS "Wimp_Initialise",310,&4B534154,"T"',
+      'F%=OPENOUT("$.outres"):DIM a% 40000,sv% 1024',
+      "!a%=40000:a%!8=16:SYS \"OS_SpriteOp\",&109,a%",
+      'SYS "OS_SpriteOp",&10F,a%,"d",0,16,16,&301680B5:SYS "OS_SpriteOp",&10F,a%,"b",0,8,8,25',
+      'SYS "OS_SpriteOp",&11D,a%,"d":SYS "OS_SpriteOp",&11D,a%,"b"',
+      'SYS "OS_SpriteOp",&13C,a%,"b",0 TO r0%,r1%,r2%,r3%:GCOL 1:RECTANGLE FILL 0,0,100,100:SYS "OS_SpriteOp",r0%,r1%,r2%,r3%',
+      'SYS "OS_SpriteOp",&13D,a%,"d",0 TO r0%,r1%,r2%,r3%:SYS "OS_SetColour",16,0:CLG:GCOL 0:SYS "OS_SpriteOp",r0%,r1%,r2%,r3%',
+      'SYS "OS_SpriteOp",&13D,a%,"d",0 TO r0%,r1%,r2%,r3%',
+      'SYS "OS_ChangedBox",2:SYS "OS_ChangedBox",1',
+      'SYS "OS_SpriteOp",&132,a%,"b",4,4:SYS "OS_ChangedBox",-1 TO ,cb%',
+      'B$="box "+STR$(cb%!4)+","+STR$(cb%!8)+","+STR$(cb%!12)+","+STR$(cb%!16)',
+      'SYS "OS_SpriteOp",r0%,r1%,r2%,r3%',
+      'SYS "OS_SpriteOp",&12B,a%,"d",4,4 TO ,,,,,m%',
+      '!sv%=0:SYS "OS_SpriteOp",&13C,a%,"d",sv% TO r0%,r1%,r2%,r3%:VDU 29,10;10;:SYS "OS_SetColour",0,&123456:SYS "OS_SpriteOp",r0%,r1%,r2%,r3%',
+      'SYS "OS_SpriteOp",&13C,a%,"d",sv% TO r0%,r1%,r2%,r3%:PLOT 69,0,0:SYS "OS_SpriteOp",r0%,r1%,r2%,r3%',
+      'SYS "OS_SpriteOp",&129,a%,"d",5,5 TO ,,,,,p%',
+      'SYS "XOS_SpriteOp",&12C,a%,"d",-1,4,1 TO e%;f%',
+      'BPUT#F%,"mask "+STR$m%+" "+B$+" pixel "+STR$~p%+" outside "+STR$(f% AND 1)',
+      'SYS "Wimp_CloseDown":CLOSE#F%', "",
+    ].join("\n"));
+    const r = runNative(dir, ["BASIC", "-quit", "$.out"], { RISCOS_WIMP: "screen" });
+    expect(r.stderr).toBe("");
+    expect(readFileSync(join(dir, "outres"), "utf8").trim()).toBe("mask 1 box 2,2,10,10 pixel 123456 outside 1");
+  }, 60_000);
+
   // Rows and columns: RISC OS 5's kernel gives 31, 32, 45 and 46 to SpriteExtend's 57 and 58 with a count of one, so ours does.
   it("inserts and deletes a sprite's rows and columns, OS_SpriteOp 31, 32, 45, 46, 57 and 58", () => {
     writeFileSync(join(dir, "rows,fff"), [

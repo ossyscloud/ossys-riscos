@@ -68,7 +68,8 @@ uint32_t rgb_to_pixel(const Target *t, uint32_t bbggrr00);  /* nearest pixel val
 uint32_t pget(const Target *t, int x, int row);
 void pset(const Target *t, int x, int row, uint32_t v);
 void target_screen(void);                             /* drawing goes to the screen again */
-void screen_set_target(const Target *t);              /* drawing goes to a sprite */
+void screen_set_target(const Target *t, uint32_t save); /* drawing goes to a sprite: its state from a save area, or the defaults */
+void vdu_save_to(uint32_t save);                      /* a sprite's state into its save area, as output leaves it */
 void plot(int code, int x, int y);                    /* OS_Plot, OS units */
 void screen_end(void);                                /* at exit: keep the picture up until the user closes it */
 void screen_text_flush(void);
@@ -78,6 +79,7 @@ void vdu_cursor(int *x, int *y);                      /* the graphics cursor, OS
 void vdu_origin(int *x, int *y);
 void vdu_last_two(int *x0, int *y0, int *x1, int *y1); /* the two points before the newest... the newest two */
 void vdu_gwindow(int *x0, int *y0, int *x1, int *y1);  /* the graphics window, pixels */
+void vdu_changed(int x0, int y0, int x1, int y1);      /* plotted there (pixels, y up): OS_ChangedBox's box grows */
 void vdu_set_gwindow(int x0, int y0, int x1, int y1, int ox, int oy);  /* it and the origin set again as read */
 uint32_t vdu_fg(void);                                 /* the graphics foreground's pixel value */
 void screen_entry(void);

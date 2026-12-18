@@ -313,6 +313,7 @@ static void plot_mapped(const Spr *s, const Mat *m, int action, uint32_t trans, 
       pset(&tgt, px, row, nv & pm);
     }
   }
+  vdu_changed(px0, py0, px1, py1);
   if (tgt.is_screen) screen_damage(px0, tgt.h - 1 - py1, px1, tgt.h - 1 - py0);
 }
 
@@ -569,8 +570,13 @@ err_t swi_spriteop(void) {
       if (sp.log2bpp == 3) { c &= 63; p = (cpu.r[6] >> 6 & 3) | (c & 1) << 2 | (c >> 4 & 1) << 3 | (c >> 1 & 1) << 4 | (c >> 2 & 1) << 5 | (c >> 3 & 1) << 6 | (c >> 5 & 1) << 7; }
       sset(&sp, x, y, p); return 0;
     }
-    case 43: cpu.r[5] = smask(&sp, (int)cpu.r[3], sp.h - 1 - (int)cpu.r[4]) >= 128; return 0;
-    case 44: smask_set(&sp, (int)cpu.r[3], sp.h - 1 - (int)cpu.r[4], cpu.r[5] != 0); return 0;
+    case 43: case 44: {                                  /* a mask's pixel, read or written: within the sprite only */
+      int x = (int)cpu.r[3], y = sp.h - 1 - (int)cpu.r[4];
+      if (x < 0 || x >= sp.w || y < 0 || y >= sp.h) return mkerr(0x1E6, "Invalid sprite coordinates");
+      if (op == 43) cpu.r[5] = smask(&sp, x, y) >= 128;
+      else smask_set(&sp, x, y, cpu.r[5] != 0);
+      return 0;
+    }
     case 48: case 49: case 50: {
       int ox, oy; vdu_origin(&ox, &oy);
       int x = (int32_t)cpu.r[3] + ox, y = (int32_t)cpu.r[4] + oy;
@@ -608,11 +614,12 @@ err_t swi_spriteop(void) {
     case 60: case 61: {
       uint32_t r4 = cpu.r[4], r5 = cpu.r[5];
       uint32_t prev0 = out_state.op, prev1 = out_state.area, prev2 = out_state.sprite, prev3 = out_state.save;
+      if (cpu.r[2] && op == 61 && !sp.has_mask) return mkerr(0x1E6, "Sprite has no mask");
+      vdu_save_to(prev3);
       if (!cpu.r[2]) { target_screen(); out_state.op = 0; out_state.area = 0; out_state.sprite = 0; }
       else {
         Target t = sprite_target(&sp, op == 61);
-        if (op == 61 && !sp.has_mask) return mkerr(0x1E6, "Sprite has no mask");
-        screen_set_target(&t);
+        screen_set_target(&t, cpu.r[3]);
         out_state.op = r0; out_state.area = area; out_state.sprite = s;
       }
       out_state.save = cpu.r[3];

@@ -356,7 +356,19 @@ static void choose(int k) {
   else { pcol = 0; pact = 5; }
 }
 
+/* OS_ChangedBox's box (pixels, y up, inclusive), kept in its block while enabled: what was plotted since it was reset. */
+static int changed_on;
+void vdu_changed(int x0, int y0, int x1, int y1) {
+  if (!changed_on) return;
+  uint32_t b = VDU_ENTRY + 0x100;
+  if (x0 < (int)mem_rd32(b + 4)) mem_wr32(b + 4, (uint32_t)x0);
+  if (y0 < (int)mem_rd32(b + 8)) mem_wr32(b + 8, (uint32_t)y0);
+  if (x1 > (int)mem_rd32(b + 12)) mem_wr32(b + 12, (uint32_t)x1);
+  if (y1 > (int)mem_rd32(b + 16)) mem_wr32(b + 16, (uint32_t)y1);
+}
+
 static void note_damage(int x0, int y0, int x1, int y1) {
+  if (changed_on) vdu_changed(x0, y0, x1, y1);
   if (!tgt.is_screen) return;
   screen_damage(x0, tgt.h - 1 - y1, x1, tgt.h - 1 - y0);
 }
@@ -416,16 +428,55 @@ static void text_geometry(void) {
   tl = 0; tt = 0; tr = cols - 1; tb = rows - 1; cx = cy = 0;
 }
 
+/* The screen's OS_ChangedBox (its block's five words), kept while output goes to a sprite. */
+static uint32_t screen_changed[5];
+static int screen_changed_on;
+
 void target_screen(void) {
-  if (!tgt.is_screen) { tgt = screen_tgt; v = screen_vdu; }
+  if (tgt.is_screen) return;
+  tgt = screen_tgt; v = screen_vdu;
+  mem_write(VDU_ENTRY + 0x100, screen_changed, sizeof screen_changed);
+  changed_on = screen_changed_on;
 }
 
-void screen_set_target(const Target *t) {
-  if (tgt.is_screen) screen_vdu = v;
+/* A sprite's VDU state (its windows, origin, cursors and colours) in a save area of OS_SpriteOp 60 and 61's R3, as
+ * RISC OS's kernel keeps it: "VOTS" then the state, written when output leaves the sprite; 1 is the kernel's own. */
+#define VOTS 0x53544F56u
+static Vdu mos_save;
+static int mos_saved;
+void vdu_save_to(uint32_t area) {
+  if (tgt.is_screen || !area) return;
+  if (area == 1) { mos_save = v; mos_saved = 1; return; }
+  uint32_t w = mem_rd32(area);
+  if ((w == 0 || w == VOTS) && mem_write(area + 4, &v, sizeof v)) mem_wr32(area, VOTS);
+}
+static int vdu_saved_in(uint32_t area) {
+  if (area == 1) { if (mos_saved) v = mos_save; return mos_saved; }
+  return area > 1 && mem_rd32(area) == VOTS && mem_read(&v, area + 4, sizeof v);
+}
+
+/* Output goes to a sprite or its mask. With a save area that holds its state, that state again; else the defaults,
+ * as RISC OS sets them for a save area of 0 or one not yet used: the whole sprite the graphics window, the origin and
+ * cursors at 0, the default colours (white on black; in a mask, solid on transparent) and OS_ChangedBox disabled. */
+void screen_set_target(const Target *t, uint32_t area) {
+  if (tgt.is_screen) {
+    screen_vdu = v;
+    mem_read(screen_changed, VDU_ENTRY + 0x100, sizeof screen_changed);
+    screen_changed_on = changed_on;
+  }
   tgt = *t;
+  if (vdu_saved_in(area)) {
+    if (v.gx1 > tgt.w - 1) v.gx1 = tgt.w - 1;
+    if (v.gy1 > tgt.h - 1) v.gy1 = tgt.h - 1;
+    if (v.gx0 > v.gx1 || v.gy0 > v.gy1) vdu_reset_windows();
+    write_ora_eor();
+    return;
+  }
   vdu_reset_windows();
   for (int i = 0; i < 3; i++) v.px[i] = v.py[i] = 0;
-  remake_colours();
+  v.vdu5 = 0;
+  default_colours();
+  changed_on = 0; mem_wr32(VDU_ENTRY + 0x100, 0);
 }
 
 /* ------------------------------------------------------------------------------------------------ mode change */
@@ -1298,7 +1349,7 @@ err_t swi_screen(uint32_t n) {
     }
     case 0x5A: {                                       /* OS_ChangedBox: a block of ours (enabled, x0, y0, x1, y1) */
       uint32_t b = VDU_ENTRY + 0x100, was = mem_rd32(b);   /* (after the colour block, +0x40 to +0xC0) */
-      if (cpu.r[0] == 0 || cpu.r[0] == 1) mem_wr32(b, cpu.r[0]);
+      if (cpu.r[0] == 0 || cpu.r[0] == 1) { mem_wr32(b, cpu.r[0]); changed_on = (int)cpu.r[0]; }
       else if (cpu.r[0] == 2) { mem_wr32(b + 4, 0x7FFFFFFF); mem_wr32(b + 8, 0x7FFFFFFF); mem_wr32(b + 12, 0x80000000u); mem_wr32(b + 16, 0x80000000u); }
       cpu.r[0] = was; cpu.r[1] = b; return 0;
     }
