@@ -3,8 +3,8 @@
  * which only a process the network is granted to has).
  *
  * A socket is a small number, as RISC OS gives it (the lowest free, up to Socket_Gettsize), each standing for a socket
- * of the process. Addresses are BSD 4.4's (a length byte, then the family byte) going out, and either that or 4.3's
- * (a 16-bit family) coming in; the "_1" SWIs give 4.3's. Errors are the Internet module's: &20E00 plus the BSD error
+ * of the process. Addresses given back are BSD 4.3's (a 16-bit family) from the Internet 4 SWIs, and 4.4's (a length
+ * byte, then the family byte) from the "_1" SWIs Internet 5 added, as RISC OS's module gives them; either is taken in. Errors are the Internet module's: &20E00 plus the BSD error
  * number, with a message. Flags, socket options and ioctls are BSD's and are translated. IPv4 only, as RISC OS's.
  *
  * A name is looked up at once (getaddrinfo, through the Net module): Resolver_GetHost answers found or not found, never
@@ -279,14 +279,14 @@ err_t swi_socket(uint32_t num) {
       if (n < 0) return sockerr(errno);
       fcntl(n, F_SETFD, FD_CLOEXEC);
       host_fd[i] = n; is_async[i] = 0;
-      addr_out(&sa, cpu.r[1], cpu.r[2], k == 0x1B);
+      addr_out(&sa, cpu.r[1], cpu.r[2], k == 0x03);
       cpu.r[0] = (uint32_t)i;
       return 0;
     }
     case 0x04: { struct sockaddr_in sa; if (addr_in(cpu.r[1], cpu.r[2], &sa)) return sockerr(EAFNOSUPPORT);
       return connect(fd, (struct sockaddr *)&sa, sizeof sa) ? sockerr(errno) : 0; }
     case 0x05: return receive(fd, cpu.r[1], cpu.r[2], msg_flags(cpu.r[3]), 0, 0, 0);
-    case 0x06: case 0x1C: return receive(fd, cpu.r[1], cpu.r[2], msg_flags(cpu.r[3]), cpu.r[4], cpu.r[5], k == 0x1C);
+    case 0x06: case 0x1C: return receive(fd, cpu.r[1], cpu.r[2], msg_flags(cpu.r[3]), cpu.r[4], cpu.r[5], k == 0x06);
     case 0x07: case 0x1D: case 0x0A: case 0x1E: {                 /* Recvmsg, Sendmsg: the name, the iovecs */
       uint32_t m = cpu.r[1], name = mem_rd32(m), iov = mem_rd32(m + 8), count = mem_rd32(m + 12);
       int writing = k == 0x0A || k == 0x1E;
@@ -304,7 +304,7 @@ err_t swi_socket(uint32_t num) {
       struct sockaddr_in sa; socklen_t sl = sizeof sa;
       int peer = k == 0x0E || k == 0x1F;
       if ((peer ? getpeername : getsockname)(fd, (struct sockaddr *)&sa, &sl)) return sockerr(errno);
-      addr_out(&sa, cpu.r[1], cpu.r[2], k >= 0x1F);
+      addr_out(&sa, cpu.r[1], cpu.r[2], k < 0x1F);
       return 0;
     }
     case 0x10: close(fd); host_fd[s] = -1; return 0;              /* Close */

@@ -1494,6 +1494,53 @@ static err_t swi_native(uint32_t num, int *found) {
   return 0;
 }
 
+/* ------------------------------------------------------------------------------------------------ the desktop font */
+
+int desktop_outline;                /* Configure ▸ RISC OS's desktop font: Homerton.Medium (1) or the system font (0) */
+
+/* RISC OS 5's default desktop font, Homerton.Medium at 12 point (the size its Wimp gives a font chosen by CMOS), found
+ * in this process's Font Manager once, when first wanted: its handle, or 0 if it cannot be found. */
+uint32_t desktop_font_handle(void) {
+  static uint32_t handle, tried;
+  if (tried) return handle;
+  tried = 1;
+  uint32_t r[16], psr = cpu.cpsr; memcpy(r, cpu.r, sizeof r);
+  static const char name[] = "Homerton.Medium";
+  uint32_t nb = heap_alloc(SYSHEAP_BASE, sizeof name);
+  if (nb) {
+    mem_write(nb, name, sizeof name);
+    cpu.r[1] = nb; cpu.r[2] = cpu.r[3] = 192; cpu.r[4] = cpu.r[5] = 0; cpu.cpsr &= ~PSR_V;
+    err_t fe = swi_call(0x40081u);                             /* Font_FindFont */
+    if (!fe) handle = cpu.r[0];
+    if (verbose) fprintf(stderr, "[riscos] the desktop font, Homerton.Medium: %s\n", fe ? errmsg(fe) : "found");
+    heap_free(SYSHEAP_BASE, nb);
+  }
+  memcpy(cpu.r, r, sizeof r); cpu.cpsr = psr;
+  return handle;
+}
+
+/* A Font_ call refused with "Undefined font handle": if the process has no current font (none was ever set, the Font
+ * Manager's own first handle not being one), the desktop font is made current, as on RISC OS 5, where the current
+ * font a task has not set is the Wimp's outline desktop font (the first font found, the Font Manager's handle 1 at its
+ * start). 1 if it was, so that the call can be made again. */
+static int font_supply(void) {
+  static int busy;                                               /* (its own calls are not supplied for) */
+  if (busy) return 0;
+  busy = 1;
+  uint32_t r[16], psr = cpu.cpsr; memcpy(r, cpu.r, sizeof r);
+  int supplied = 0;
+  cpu.cpsr &= ~PSR_V;                                            /* (the refusal's V, which a handler would keep) */
+  if (!swi_call(0x4008Bu)) {                                     /* Font_CurrentFont */
+    uint32_t h = cpu.r[0];
+    int none = !h || swi_call(0x40084u);                        /* Font_ReadInfo of it (R0): an undefined one refuses */
+    uint32_t d = none ? desktop_font_handle() : 0;
+    if (d) { cpu.r[0] = d; supplied = !swi_call(0x4008Au); }    /* Font_SetFont */
+  }
+  memcpy(cpu.r, r, sizeof r); cpu.cpsr = psr;
+  busy = 0;
+  return supplied;
+}
+
 err_t swi_call(uint32_t n) {
   uint32_t num = n & ~0x20000u;
   if (num < 0x200) return swi_os(num);
@@ -1505,7 +1552,13 @@ err_t swi_call(uint32_t n) {
   /* (ColourTrans_SelectTable and GenerateTable: what each table was made for, for its plotting, sprites.c.) */
   int table = (num == 0x40740u || num == 0x40763u) && cpu.r[4];
   uint32_t dest = cpu.r[2], at = cpu.r[4];
+  int font = (num & ~63u) == 0x40080u;
+  uint32_t in[16], psr = cpu.cpsr; if (font) memcpy(in, cpu.r, sizeof in);
   err_t e = module_swi(num, &found);
+  if (found && e && font && mem_rd32(e) == 0x208 && font_supply()) {   /* "Undefined font handle", with no current font */
+    memcpy(cpu.r, in, sizeof in); cpu.cpsr = psr;
+    e = module_swi(num, &found);
+  }
   if (found && !e && table) sprite_table_made(at, dest);
   if (found) return e;
   return mkerr(0x1E6, "SWI &%X not known", num);
@@ -1574,6 +1627,8 @@ void kernel_init(void) {
     mem_map(IRQ_STACK_BASE, PAGE_SIZE); mem_map(SVC_STACK_BASE, PAGE_SIZE); mem_map(ABT_STACK_BASE, PAGE_SIZE); mem_map(UND_STACK_BASE, PAGE_SIZE);
     mem_map(SOUND_WS, SOUND_WS_SIZE);
   }
+  /* The desktop font by CMOS, as RISC OS 5 configures it: WimpFont 8, the ROM's seventh font, Homerton.Medium. */
+  if (desktop_outline) cmos[0x8C] = (uint8_t)((cmos[0x8C] & ~0x1Eu) | 8u << 1);
   mem_map(RMA_BASE, 1);              /* (its heap's header: the rest as the heap grows) */
   mem_map(SYSHEAP_BASE, SYSHEAP_SIZE);
   mem_map(KBUF_BASE, PAGE_SIZE);

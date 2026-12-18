@@ -233,6 +233,29 @@ int wimp_above(int i) {
   return -1;
 }
 
+/* On the desktop each window is drawn apart, but what RISC OS's Wimp leaves out of a redraw under a window's panes and
+ * the windows nested in them (a toolbar, a pane of details kept over the window) is left out here too: a task may
+ * count on it (a list drawn below its toolbar, from the rectangle's top). Those are the windows directly above it in
+ * the stack that are panes (flag bit 5) or nested in it or in one of them: their outlines, in occ; how many. */
+static int over_panes(int i, Box *occ) {
+  int run[MAXWIN], nrun = 0, n = 0;
+  run[nrun++] = i;
+  for (int k = stack_pos(i) - 1; k >= 0; k--) {
+    int j = stack[k], in = (win_flags(&wins[j]) & 0x20) != 0;
+    for (int q = wins[j].nest_in - 1, d = 0; q >= 0 && d < 16 && !in; q = wins[q].nest_in - 1, d++)
+      for (int r = 0; r < nrun; r++) if (run[r] == q) in = 1;
+    if (!in) break;
+    run[nrun++] = j; occ[n++] = wimp_outline(j);
+  }
+  return n;
+}
+/* A pane, or a nested window, moved off or closed: what it covered of the windows below it is drawn again. */
+static int pane_like(int i) { return (win_flags(&wins[i]) & 0x20) || wins[i].nest_in; }
+static void uncover(int i, Box o) {
+  if (be->shared_screen || !pane_like(i)) return;
+  for (int k = stack_pos(i) + 1; k < nstack; k++) wimp_invalidate(stack[k], o);
+}
+
 /* The pieces of a box of window i that show: within its visible area, below nothing above it (on a shared screen),
  * and under no overlay of the back end's. */
 static int visible_pieces(int i, const Box *from, int nfrom, Box *out, int max) {
@@ -242,6 +265,7 @@ static int visible_pieces(int i, const Box *from, int nfrom, Box *out, int max) 
   for (int k = 0; k < nfrom && na < 512; k++) { Box x = box_and(from[k], vis); if (!box_empty(&x)) a[na++] = x; }
   Box occ[MAXWIN + 32]; int nocc = 0;
   if (be->shared_screen) { int p = stack_pos(i); for (int k = 0; k < p; k++) occ[nocc++] = wimp_outline(stack[k]); }
+  else nocc = over_panes(i, occ);
   if (be->overlays) nocc += be->overlays(occ + nocc, 32);
   for (int o = 0; o < nocc; o++) {
     int nb = 0;
@@ -382,13 +406,16 @@ static void scroll_by(int i, int32_t dx, int32_t dy) {
  * scroll x, scroll y; for an edge 0 the parent's work area origin, 1 its visible area's left or bottom, 2 its right or
  * top; for a scroll offset 0 nothing). */
 static void open_window(int i, uint8_t nb[28]);
-static void move_children(int i, const int32_t was[6]) {
+static void move_children(int i, const int32_t was[6], int first) {
   Win *w = &wins[i];
   int32_t dx0 = rdw(w->def, 0) - was[0], dy0 = rdw(w->def, 4) - was[1], dx1 = rdw(w->def, 8) - was[2], dy1 = rdw(w->def, 12) - was[3];
   int32_t dox = dx0 - (rdw(w->def, 16) - was[4]), doy = dy1 - (rdw(w->def, 20) - was[5]);
-  if (!dx0 && !dy0 && !dx1 && !dy1 && !dox && !doy) return;
+  if (!first && !dx0 && !dy0 && !dx1 && !dy1 && !dox && !doy) return;
   for (int j = 0; j < nwins; j++) {
-    if (j == i || !wins[j].used || !wins[j].open || nest_parent(j) != i) continue;
+    /* (A parent opening: the children opened while it was closed come with it, moved by as much as it has moved since
+       it was last open, where they were placed.) */
+    if (first ? (j == i || !wins[j].used || !wins[j].nest_hidden || wins[j].nest_in != i + 1)
+              : (j == i || !wins[j].used || !wins[j].open || nest_parent(j) != i)) continue;
     uint32_t f = wins[j].nest_flags;
     int32_t dx[3] = { dox, dx0, dx1 }, dy[3] = { doy, dy0, dy1 };
 #define LINK(b) ((int)((f >> (b)) & 3) == 3 ? 0 : (int)((f >> (b)) & 3))
@@ -400,8 +427,9 @@ static void move_children(int i, const int32_t was[6]) {
     if (LINK(24)) wrw(nb, 16, (uint32_t)(rdw(nb, 16) + dx[LINK(24)]));
     if (LINK(26)) wrw(nb, 20, (uint32_t)(rdw(nb, 20) + dy[LINK(26)]));
 #undef LINK
-    if (!memcmp(nb, wins[j].def, 24)) continue;
-    wlog("  (the nested &%X follows &%X to %d,%d,%d,%d)", wins[j].handle, w->handle, rdw(nb, 0), rdw(nb, 4), rdw(nb, 8), rdw(nb, 12));
+    if (first) wins[j].nest_hidden = 0;
+    else if (!memcmp(nb, wins[j].def, 24)) continue;
+    wlog("  (the nested &%X %s &%X to %d,%d,%d,%d)", wins[j].handle, first ? "opens with" : "follows", w->handle, rdw(nb, 0), rdw(nb, 4), rdw(nb, 8), rdw(nb, 12));
     open_window(j, nb);
   }
 }
@@ -459,9 +487,27 @@ static void open_window(int i, uint8_t nb[28]) {
     for (int k = 0; k < n; k++) wimp_invalidate(i, rest[k]);
   } else invalidate_all(i);
   if (be->shared_screen && !first && (!same_place || raised)) { if (!same_place) wimp_expose(oldo); if (raised) invalidate_all(i); }
+  if (!first && !same_place) uncover(i, oldo);
   if (be->opened) be->opened(i, first);
-  if (!first) move_children(i, was);
+  move_children(i, was, first);
   tasks_publish();
+}
+
+/* Wimp_CloseWindow's work: the window off the stack and the desktop; its open nested windows go with it, to come
+ * back when it opens again. */
+static void close_win(int i) {
+  Box o = wimp_outline(i);
+  int was = wins[i].open;
+  wins[i].open = 0; wins[i].ninval = 0;
+  stack_remove(i);
+  if (was && be->closed) be->closed(i);
+  if (was && be->shared_screen) wimp_expose(o);
+  if (was) uncover(i, o);
+  if (rwin == i) rwin = -1;
+  if (caret_win == i) caret_win = -1;
+  if (menu_win == i) menu_win = -1;
+  if (was) for (int j = 0; j < nwins; j++)
+    if (j != i && wins[j].used && wins[j].open && wins[j].nest_in == i + 1) { close_win(j); wins[j].nest_hidden = 1; }
 }
 
 /* A window the back end has moved, sized or scrolled already (OSSys moves first): the Wimp
@@ -1220,16 +1266,12 @@ err_t swi_wimp(uint32_t n) {
     case 3: case 6: {                                             /* DeleteWindow, CloseWindow */
       uint32_t h = mem_rd32(cpu.r[1]); int i = wimp_by_handle(h); if (i < 0) return bad_window(h);
       wlog("Wimp_%s &%X", nm, h);
-      Box o = wimp_outline(i);
-      int was = wins[i].open;
-      wins[i].open = 0; wins[i].ninval = 0;
-      stack_remove(i);
-      if (was && be->closed) be->closed(i);
-      if (was && be->shared_screen) wimp_expose(o);
-      if (rwin == i) rwin = -1;
-      if (k == 3) { wins[i].used = 0; for (int j = 0; j < nwins; j++) if (wins[j].nest_in == i + 1) wins[j].nest_in = 0; }
-      if (caret_win == i) caret_win = -1;
-      if (menu_win == i) menu_win = -1;
+      close_win(i);
+      wins[i].nest_hidden = 0;
+      if (k == 3) {
+        wins[i].used = 0;
+        for (int j = 0; j < nwins; j++) if (wins[j].nest_in == i + 1) { wins[j].nest_in = 0; wins[j].nest_hidden = 0; }
+      }
       tasks_publish();
       return 0;
     }
@@ -1262,6 +1304,15 @@ err_t swi_wimp(uint32_t n) {
         if (cpu.r[4] & 1) wrw(wins[i].def, 28, (mem_rd32(cpu.r[1] + 32) & ~0xF0000u) | (win_flags(&wins[i]) & 0xF0000u));
         wlog("  (nested in &%X, linked &%X)", p >= 0 ? wins[p].handle : 0xFFFFFFFFu, cpu.r[4]);
       }
+      /* A nested window whose parent is closed shows nothing (RISC OS draws no part of it) until the parent opens. */
+      int p = wins[i].nest_in - 1;
+      if (p >= 0 && wins[p].used && !wins[p].open) {
+        close_win(i);
+        memcpy(wins[i].def, nb, 24); wins[i].nest_hidden = 1; wins[i].held = 0;
+        wlog("  (its parent is closed: shown when it opens)");
+        return 0;
+      }
+      wins[i].nest_hidden = 0;
       open_window(i, nb);
       wins[i].held = 0;
       return 0;
@@ -1610,7 +1661,8 @@ err_t swi_wimp(uint32_t n) {
         case 5: cpu.r[0] = wimp_inited ? task_handle : 0; cpu.r[1] = WIMP_VERSION; break;
         case 6: cpu.r[0] = 0; break;
         case 7: cpu.r[0] = WIMP_VERSION; break;
-        case 8: cpu.r[0] = 0; cpu.r[1] = 0; break;                /* the desktop font: the system font */
+        /* The desktop font: the system font (0), or with Configure's Homerton.Medium its handle (no WIMPSymbol font). */
+        case 8: cpu.r[0] = desktop_outline ? desktop_font_handle() : 0; cpu.r[1] = 0; break;
         case 9: cpu.r[0] = 0; cpu.r[1] = 0; break;                /* no tool sprites */
         case 16: cpu.r[0] = 0; break;
         default: cpu.r[0] = 0; break;
@@ -1657,16 +1709,16 @@ err_t swi_wimp(uint32_t n) {
       if (r == 2) {                                               /* paint: the system font at R4, R5 (the baseline) */
         char t[256]; mem_str(t, sizeof t, cpu.r[1], 0);
         wlog("Wimp_TextOp 2 \"%s\" at %d,%d", t, (int32_t)cpu.r[4], (int32_t)cpu.r[5]);
-        /* Into a sprite, when output is switched to one (a task drawing its icon so), in the colour TextOp 0 set. */
+        /* In the colour TextOp 0 set; into a sprite, when output is switched to one (a task drawing its icon so). */
         if (!tgt.is_screen) { draw_text_sprite((int32_t)cpu.r[4], (int32_t)cpu.r[5] - 8, t, (int)strlen(t), textop_fg); return 0; }
         int32_t g0, g1, g2, g3; vdu_gwindow(&g0, &g1, &g2, &g3);
         ensure_screen();
         clip = (Box){ g0 << cur_mode.xeig, g1 << cur_mode.yeig, (g2 + 1) << cur_mode.xeig, (g3 + 1) << cur_mode.yeig };
-        draw_text((int32_t)cpu.r[4], (int32_t)cpu.r[5] - 8, t, (int)strlen(t), wimp_palette[7]);
+        draw_text((int32_t)cpu.r[4], (int32_t)cpu.r[5] - 8, t, (int)strlen(t), textop_fg);
         return 0;
       }
       if (r == 0) textop_fg = cpu.r[1] == 0xFFFFFFFFu ? 0 : cpu.r[1] & 0xFFFFFF00u;   /* the colours: R1 the text's (&BBGGRR00) */
-      wlog("Wimp_TextOp %u", r);
+      wlog("Wimp_TextOp %u &%X &%X", r, cpu.r[1], cpu.r[2]);
       return 0;
     }
     case 59: {                                                    /* Extend */

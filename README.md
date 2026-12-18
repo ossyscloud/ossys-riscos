@@ -233,6 +233,16 @@ what RISC OS says is there, each module loaded with its place and length, and
 the WebAssembly memory (`RISCOS_TRACE` names each such page as it is given, with
 the instruction that touched it).
 
+The desktop font is the system font, as RISC OS reports it (Wimp_ReadSysInfo 8
+gives 0). A program that paints or measures on the current font (handle 0)
+without ever setting one is given RISC OS 5's desktop font, Homerton.Medium at
+12 point, made current in its Font Manager, as on RISC OS 5, where the current
+font a task has not set is the Wimp's. Configure ▸ RISC OS's "Desktop font"
+(`personalities.riscos.desktop-font`, read when a task starts; or
+`RISCOS_DESKTOP_FONT=1` for one run, `0` the other way) makes Homerton.Medium
+the desktop font that Wimp_ReadSysInfo 8 and CMOS's WimpFont report; icon text
+is drawn in the system font either way.
+
 ## Tests
 
 Its own tests are in `tests/`: Vitest files (`*.test.ts`, the whole stack in

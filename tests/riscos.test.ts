@@ -604,13 +604,14 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
   }, 60_000);
 
   // The Internet module's sockets and the Resolver are the process's own: a listening socket on the loopback found
-  // by Socket_Getsockname (BSD 4.4 addresses: length, family), connected to and accepted, a word sent across, a name
-  // looked up, and a socket that is not one refused with the Internet module's error for EBADF.
+  // by Socket_Getsockname (Internet 4's SWI: a BSD 4.3 address, a 16-bit family) and its _1 (Internet 5's: 4.4's,
+  // length and family), connected to and accepted, a word sent across, a name looked up, and a socket that is not one
+  // refused with the Internet module's error for EBADF.
   it("connects, accepts and carries data with Socket_*, looks up a name with the Resolver, and reports a bad socket", () => {
     writeFileSync(join(dir, "sock,fff"), [
       "DIM a% 16,b% 64,h% 4:FOR i%=0 TO 12 STEP 4:a%!i%=0:NEXT", "a%?0=16:a%?1=2:a%!4=&0100007F",
       'SYS "Socket_Creat",2,1,0 TO l%:SYS "Socket_Bind",l%,a%,16:SYS "Socket_Listen",l%,1',
-      '!h%=16:SYS "Socket_Getsockname",l%,a%,h%:PRINT "port ";(a%?2*256+a%?3)>0;" ";a%?1',
+      '!h%=16:SYS "Socket_Getsockname",l%,a%,h%:PRINT "port ";(a%?2*256+a%?3)>0;" ";a%?0;" ";a%?1;:!h%=16:SYS "Socket_Getsockname_1",l%,a%,h%:PRINT " ";a%?0;" ";a%?1',
       'SYS "Socket_Creat",2,1,0 TO c%:SYS "Socket_Connect",c%,a%,16',
       '!h%=16:SYS "Socket_Accept",l%,b%,h% TO s%', 'SYS "Socket_Write",c%,"ping",4 TO n%',
       'SYS "Socket_Read",s%,b%,64 TO n%:b%?n%=13:PRINT $b%',
@@ -620,7 +621,25 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     ].join("\n"));
     const r = runNative(dir, ["BASIC", "-quit", "$.sock"]);
     expect(r.stderr).toBe("");
-    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("port -1 2\nping\nhost 2 4 100007F\nbad 1 &20E09\n");
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("port -1 2 0 16 2\nping\nhost 2 4 100007F\nbad 1 &20E09\n");
+  }, 60_000);
+
+  // The desktop font: a Font_ call on the current font (handle 0) when none was ever set is given RISC OS 5's desktop
+  // font, Homerton.Medium at 12 point, made current, where it would fail with "Undefined font handle"; the Wimp reports
+  // the system font (0) unless Configure (here RISCOS_DESKTOP_FONT) chose Homerton.Medium, which CMOS's WimpFont then says.
+  it("makes the desktop font current for a Font_ call on handle 0 with none set; reports it as the desktop font when chosen", () => {
+    writeFileSync(join(dir, "dfont,fff"), [
+      "DIM b% 64",
+      'SYS "Wimp_ReadSysInfo",8 TO d%:SYS "OS_Byte",161,&8C TO ,,c%:PRINT "desk ";d%>0;" ";(c%>>1) AND 15',
+      'SYS "XFont_ScanString",0,"Hello",&100,&7FFFFFFF,&7FFFFFFF TO ,,,x%;f%:PRINT "scan ";f% AND 1;" ";x%>0',
+      'SYS "Font_CurrentFont" TO h%:SYS "Font_ReadDefn",h%,b% TO ,,x%,y%:i%=0:WHILE b%?i%>31:i%+=1:ENDWHILE:b%?i%=13',
+      'PRINT $b%;" ";x%;" ";y%;" ";d%=0 OR d%=h%', "",
+    ].join("\n"));
+    for (const [chosen, desk] of [["", "0 0"], ["1", "-1 8"]]) {
+      const r = runNative(dir, ["BASIC", "-quit", "$.dfont"], { RISCOS_DESKTOP_FONT: chosen });
+      expect(r.stderr).toBe("");
+      expect(r.stdout.replace(/Program renumbered\n/, "")).toBe(`desk ${desk}\nscan 0 -1\nHomerton.Medium 192 192 -1\n`);
+    }
   }, 60_000);
 
   // The pointer's bounding box: OS_Word 21,1 keeps the pointer within it (a position given beyond is brought to its

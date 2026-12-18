@@ -42,13 +42,15 @@ static const char *turned_off(void) {
   return r == 0 && why.some ? why.value : 0;
 }
 
-/* Configure ▸ RISC OS's "Give programs all their memory at start": the option personalities.riscos.map-all, "on". */
-static int map_all_chosen(void) {
-  ossys_handle w; const char *v = 0;
-  if (ossys_lookup(OSSYS_DESKTOP_WIMP, &w) != 0) return 0;
-  int on = ossys_desktop_wimp_get_option(w, "personalities.riscos.map-all", &v) == 0 && v && !strcmp(v, "on");
+/* Configure ▸ RISC OS's choices, those not given for this run: "Give programs all their memory at start" (the option
+ * personalities.riscos.map-all, "on") and "Desktop font" (personalities.riscos.desktop-font, "Homerton.Medium", or
+ * unset for the system font). */
+static void configure_chosen(int *map_all, int *desktop_font) {
+  ossys_handle w; const char *v;
+  if (ossys_lookup(OSSYS_DESKTOP_WIMP, &w) != 0) return;
+  v = 0; if (map_all) *map_all = ossys_desktop_wimp_get_option(w, "personalities.riscos.map-all", &v) == 0 && v && !strcmp(v, "on");
+  v = 0; if (desktop_font) *desktop_font = ossys_desktop_wimp_get_option(w, "personalities.riscos.desktop-font", &v) == 0 && v && !strcmp(v, "Homerton.Medium");
   ossys_drop(w);
-  return on;
 }
 #endif
 
@@ -171,11 +173,13 @@ int main(int argc, char **argv) {
   }
 
   /* Every region's memory mapped at the start, as before memory was given as used: RISCOS_MAP_ALL (1 or 0) for one
-   * run, else Configure's choice. */
-  const char *all = getenv("RISCOS_MAP_ALL");
+   * run, else Configure's choice. The desktop font: RISCOS_DESKTOP_FONT (1 Homerton.Medium, 0 the system font) for
+   * one run, else Configure's. */
+  const char *all = getenv("RISCOS_MAP_ALL"), *df = getenv("RISCOS_DESKTOP_FONT");
   if (all && *all) mem_all = atoi(all) != 0;
+  if (df && *df) desktop_outline = atoi(df) != 0;
 #ifdef __wasm__
-  else mem_all = map_all_chosen();
+  if (!(all && *all) || !(df && *df)) configure_chosen(all && *all ? 0 : &mem_all, df && *df ? 0 : &desktop_outline);
 #endif
   vdu_init();
   kernel_init();

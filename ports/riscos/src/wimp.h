@@ -36,6 +36,7 @@ typedef struct {
   int32_t desk[4];                   /* the visible area the desktop last gave it (moved or sized by the user there) */
   int nest_in;                       /* a nested window: its parent's index + 1 (0: none) */
   uint32_t nest_flags;               /* and how its edges and scroll offsets follow the parent's (Wimp_OpenWindow's R4) */
+  int nest_hidden;                   /* opened while its parent is closed: not shown, until the parent opens */
 } Win;
 
 extern Win wins[MAXWIN];

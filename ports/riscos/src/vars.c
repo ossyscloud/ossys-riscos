@@ -139,6 +139,22 @@ static int code_value(const Var *v, char *out, int size) {
   if (!strcasecmp(v->name, "Sys$Time")) return snprintf(out, (size_t)size, "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
   if (!strcasecmp(v->name, "Sys$Date")) return (int)strftime(out, (size_t)size, "%a,%d %b", &tm);
   if (!strcasecmp(v->name, "Sys$Year")) return snprintf(out, (size_t)size, "%d", tm.tm_year + 1900);
+  /* The name servers: in OSSys the Net module's own, which answers DNS datagrams at 127.0.0.53 (the reach has no
+   * /etc); on the machine, its resolv.conf's. */
+  if (!strcasecmp(v->name, "Inet$Resolvers")) {
+#ifdef __wasm__
+    return snprintf(out, (size_t)size, "127.0.0.53");
+#else
+    int o = 0; char line[256]; FILE *f = fopen("/etc/resolv.conf", "r");
+    if (f) {
+      while (fgets(line, sizeof line, f) && o < size - 1) {
+        char a[64]; if (sscanf(line, " nameserver %63s", a) == 1 && !strchr(a, ':')) o += snprintf(out + o, (size_t)(size - o), "%s%s", o ? " " : "", a);
+      }
+      fclose(f);
+    }
+    return o < size ? o : size - 1;
+#endif
+  }
   return snprintf(out, (size_t)size, "%s", v->value);
 }
 
@@ -501,6 +517,7 @@ void vars_init(void) {
   set_raw("Sys$Time", VT_CODE, "", 0);
   set_raw("Sys$Date", VT_CODE, "", 0);
   set_raw("Sys$Year", VT_CODE, "", 0);
+  set_raw("Inet$Resolvers", VT_CODE, "", 0);                  /* (as RISC OS's Internet configuration sets it) */
   vars_set("Sys$DateFormat", "%24:%mi:%se %dy-%m3-%ce%yr", VT_LITERAL);
   vars_set("Sys$ReturnCode", "0", VT_NUMBER);
   vars_set("Sys$RCLimit", "256", VT_NUMBER);
