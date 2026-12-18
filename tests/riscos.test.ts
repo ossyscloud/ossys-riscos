@@ -351,8 +351,10 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
   }, 120_000);
 
   // A window of no background that its task fills (an organiser's): the icons drawn over what the task drew, as RISC
-  // OS's Wimp draws them, the task's graphics window not left at an icon's, and Wimp_ReadPixTrans of the Wimp's area 1.
-  it("draws a window's icons over its task's drawing, and keeps the task's graphics window", () => {
+  // OS's Wimp draws them, in a redraw and then in an update that fills it again (the Toolbox shows a display field's new
+  // text by an update that draws nothing itself), the task's graphics window not left at an icon's, and
+  // Wimp_ReadPixTrans of the Wimp's area 1.
+  it("draws a window's icons over its task's drawing, in a redraw and in an update, and keeps the task's graphics window", () => {
     writeFileSync(join(dir, "ic,fff"), [
       "DIM w% 200,b% 300,f% 16,t% 16:FOR i%=0 TO 124 STEP 4:w%!i%=0:NEXT",
       'SYS "XWimp_ReadPixTrans",&100,1,"directory",,,,f%,t% TO ;fl%:PRINT "pixtrans ";fl% AND 1',
@@ -363,6 +365,8 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
       'SYS "Wimp_CreateWindow",,w% TO h%:!b%=h%:SYS "Wimp_GetWindowState",,b%:SYS "Wimp_OpenWindow",,b%',
       'REPEAT:SYS "Wimp_Poll",0,b% TO r%:IF r%=1 THEN PROCr', "UNTIL r%=0", 'SYS "Wimp_CloseDown":END',
       'DEF PROCr:SYS "Wimp_RedrawWindow",,b% TO m%:WHILE m%:SYS "ColourTrans_SetGCOL",&0000FF00,,,0,0',
+      'RECTANGLE FILL 200,200,800,600:SYS "Wimp_GetRectangle",,b% TO m%:ENDWHILE',
+      'b%!4=0:b%!8=-600:b%!12=800:b%!16=0:SYS "Wimp_UpdateWindow",,b% TO m%:WHILE m%:SYS "ColourTrans_SetGCOL",&0000FF00,,,0,0',
       'RECTANGLE FILL 200,200,800,600:SYS "Wimp_GetRectangle",,b% TO m%:ENDWHILE:ENDPROC', "",
     ].join("\n"));
     writeFileSync(join(dir, "ic.script"), "null\nnull\nnull\n");
@@ -375,7 +379,7 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(red(980, 220)).toBe(true);                                 // and to its far corner, not clipped to the icon
     let icon = 0;
     for (let y = 682; y < 780; y += 4) for (let x = 222; x < 320; x += 4) if (!red(x, y)) icon++;
-    expect(icon).toBeGreaterThan(20);                                 // the icon's sprite, over the fill
+    expect(icon).toBeGreaterThan(20);                                 // the icon's sprite, over the update's fill
   }, 60_000);
 
   // What a 26-bit emulator such as Aemulor asks of the OS: a processor vector claimed and a data abort taken into it

@@ -341,10 +341,11 @@ static void draw_icons_in(int i, Box r) {
 }
 
 /* Hands out the next rectangle: the graphics window set to it and the background filled (a redraw, not an update).
- * The icons of the rectangle before are drawn first, over what the task drew there, as RISC OS's Wimp draws them.
- * 0 when there are no more. */
+ * The icons of the rectangle before are drawn first, over what the task drew there, as RISC OS's Wimp draws them, in
+ * an update as in a redraw: the Toolbox shows a gadget's new text (a display field's) by an update of its box that
+ * draws nothing itself. 0 when there are no more. */
 static int redraw_next(uint32_t blk) {
-  if (rhave && rfill && rwin >= 0) draw_icons_in(rwin, rcur);
+  if (rhave && rwin >= 0) draw_icons_in(rwin, rcur);
   if (rhave && be->present) be->present(rwin, &rcur);
   rhave = 0;
   if (rwin < 0 || rpos >= rn) { vdu_wrch(26); rwin = -1; return 0; }
