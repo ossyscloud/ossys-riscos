@@ -34,6 +34,8 @@ typedef struct {
   int held;                          /* moved by the desktop: redrawn once the task has had the Open_Window_Request
                                         (1), and a poll since (2), as RISC OS's order is: open, then redraw */
   int32_t desk[4];                   /* the visible area the desktop last gave it (moved or sized by the user there) */
+  int nest_in;                       /* a nested window: its parent's index + 1 (0: none) */
+  uint32_t nest_flags;               /* and how its edges and scroll offsets follow the parent's (Wimp_OpenWindow's R4) */
 } Win;
 
 extern Win wins[MAXWIN];
@@ -157,6 +159,8 @@ void ensure_screen(void);
 extern int wimp_scr_w, wimp_scr_h;     /* the screen's pixels, before ensure_screen opens it */
 void wimp_reopen(int i, const int32_t g[7]);  /* moved, sized or scrolled by the back end: taken, then told the task */
 void wimp_stack_top(int i);           /* brought to the front by the user */
+int wimp_top(void);                   /* the window at the top of the stack, its nested windows aside (-1: none) */
+int wimp_above(int i);                /* the window just above i among its parent's (or the top level's), -1 none */
 void wimp_set_caret(int i, int icon, int32_t x, int32_t y, int32_t h, int32_t index);  /* with Lose_ and Gain_Caret */
 
 /* Drawing into the framebuffer (wimp_draw.c), clipped to a box. */

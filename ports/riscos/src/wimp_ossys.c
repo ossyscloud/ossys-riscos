@@ -363,13 +363,13 @@ static int desk_y(Box v) { return roomh - (v.y1 >> 1); }
 
 /* A geometry block for the task: the visible area, the scroll offsets, and the window above it in the stack. */
 static void geom(int i, Box v, int32_t sx, int32_t sy, int32_t g[7]) {
-  g[0] = v.x0; g[1] = v.y0; g[2] = v.x1; g[3] = v.y1; g[4] = sx; g[5] = sy; g[6] = -1;
-  for (int k = 1; k < nstack; k++) if (stack[k] == i) g[6] = (int32_t)wins[stack[k - 1]].handle;
+  g[0] = v.x0; g[1] = v.y0; g[2] = v.x1; g[3] = v.y1; g[4] = sx; g[5] = sy;
+  int a = wimp_above(i); g[6] = a >= 0 ? (int32_t)wins[a].handle : -1;
 }
 
-static void tops(void) { for (int j = 0; j < nwins; j++) ow[j].top = nstack && stack[0] == j; }
+static void tops(void) { int t = wimp_top(); for (int j = 0; j < nwins; j++) ow[j].top = t == j; }
 
-/* A pane (a popup with RISC OS's pane flag, bit 5: Draw's tools, Paint's colours) is stacked on the desktop with the
+/* A pane (a popup with RISC OS's pane flag, bit 5, as Draw's tools, or a nested window, as Paint's colour panel) is stacked on the desktop with the
  * window below it in the task's stack, directly above it, going up and down with it (set-pane-of, desktop 0.29.0),
  * as RISC OS keeps a pane just in front of its window. Worked out again after each open, since
  * a task opens a pane before its window. */
@@ -378,12 +378,14 @@ static void panes(void) {
     int p = stack[k]; OWin *o = &ow[p];
     if (!o->h || !o->popup || wins[p].as_menu) continue;
     uint32_t parent = 0;
-    /* A pane by its flag goes with the first ordinary window below it; a window without furniture that lies in the
-     * outline of an ordinary window below it (Paint's colour panel, in the sprite window's scroll bar) goes with that
-     * one: as its task keeps them on RISC OS. */
+    /* A nested window goes with its parent (the nearest of its ancestors with furniture), wherever that goes. */
+    for (int q = wins[p].nest_in - 1, d = 0; q >= 0 && d < 16 && !parent; q = wins[q].nest_in - 1, d++)
+      if (wins[q].used && wins[q].open && ow[q].h && !ow[q].popup) parent = ow[q].id;
+    /* A pane by its flag goes with the first ordinary window below it; another window without furniture that lies in
+     * the outline of an ordinary window below it goes with that one: as its task keeps them on RISC OS. */
     int pane = (win_flags(&wins[p]) & 0x20) != 0;
     Box v = win_visible(&wins[p]);
-    for (int j = k + 1; j < nstack && !parent; j++) {
+    for (int j = k + 1; j < nstack && !parent && !wins[p].nest_in; j++) {
       int q = stack[j];
       if (!ow[q].h || ow[q].popup || wins[q].as_menu) continue;
       Box out = wimp_outline(q);
@@ -455,7 +457,7 @@ static void be_opened(int i, int first) {
   } else {
     if (sw != o->sw || sh != o->sh) { remake(i, sw, sh); ossys_desktop_window_set_size(o->h, (uint32_t)sw, (uint32_t)sh); }
     if (abs(v.x0 - o->vis.x0) > 1 || abs(v.y1 - o->vis.y1) > 1) { ossys_desktop_window_set_position(o->h, desk_x(v), desk_y(v)); asked_at(o, desk_x(v), desk_y(v)); if (fb_owner == i) fb_owner = -1; }
-    if (nstack && stack[0] == i && !o->top) ossys_desktop_window_raise(o->h);
+    if (wimp_top() == i && !o->top) ossys_desktop_window_raise(o->h);
   }
   if (ew != o->ew || eh != o->eh) {
     bool done = false;
@@ -471,7 +473,7 @@ static void be_opened(int i, int first) {
      tool bars it keeps in front of it, as RISC OS tasks open their panes) comes under them, those above it raised again,
      nearest first. (A new window comes to the front of the desktop, and one moved down the stack stays where it was.) */
   int p = -1; for (int k = 0; k < nstack; k++) if (stack[k] == i) { p = k; break; }
-  int above = p > 0 ? stack[p - 1] : -1;
+  int above = wimp_above(i);
   if (p > 0 && (created || above != o->above))
     for (int k = p - 1; k >= 0; k--) { int q = stack[k]; if (ow[q].h && !ow[q].popup && !wins[q].as_menu) ossys_desktop_window_raise(ow[q].h); }
   o->above = above;
@@ -1203,7 +1205,7 @@ static int raised_win = -1; static uint32_t raised_at;
 static void raised_check(void) {
   if (raised_win < 0 || monotonic_cs() - raised_at < 5) return;
   if (wins[raised_win].used && wins[raised_win].open) {
-    int i = raised_win, below = nstack && stack[0] != i;
+    int i = raised_win, below = wimp_top() != i;
     wlog("  (&%X raised on the desktop: on top of the task's stack)", wins[i].handle); wimp_stack_top(i); tops();
     /* Brought up from under others of the task's: it is asked to open on top (Open_Window_Request, behind -1), as the
        Wimp asks when its title bar is clicked, so that a task that keeps tool bars in front of it opens them again. */

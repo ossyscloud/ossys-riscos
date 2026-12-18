@@ -191,6 +191,7 @@ int wimp_window_at(int32_t x, int32_t y) {
   return -1;
 }
 
+static void stack_group(void);
 static void stack_remove(int i) {
   for (int k = 0; k < nstack; k++) if (stack[k] == i) { memmove(stack + k, stack + k + 1, sizeof stack[0] * (size_t)(nstack - k - 1)); nstack--; return; }
 }
@@ -205,8 +206,32 @@ static void stack_place(int i, int32_t behind) {
   else if (behind != -1) { int j = wimp_by_handle((uint32_t)behind); for (int k = 0; k < nstack; k++) if (stack[k] == j) at = k + 1; }
   memmove(stack + at + 1, stack + at, sizeof stack[0] * (size_t)(nstack - at));
   stack[at] = i; nstack++;
+  stack_group();
 }
 static int stack_pos(int i) { for (int k = 0; k < nstack; k++) if (stack[k] == i) return k; return -1; }
+
+/* Nested windows (Wimp_OpenWindow with "TASK" in R2): a window's children are stacked among themselves directly above
+ * it, wherever it goes in the stack, as RISC OS keeps them within their parent. A child whose parent is not open stands
+ * where it is. */
+static int nest_parent(int i) { int p = wins[i].nest_in - 1; return p >= 0 && wins[p].used && wins[p].open ? p : -1; }
+static int grouped[MAXWIN], ngrouped;
+static void group_put(int i, int depth) {
+  for (int k = 0; k < nstack && depth < 8; k++) if (nest_parent(stack[k]) == i) group_put(stack[k], depth + 1);
+  grouped[ngrouped++] = i;
+}
+static void stack_group(void) {
+  int any = 0; for (int k = 0; k < nstack; k++) if (wins[stack[k]].nest_in) any = 1;
+  if (!any) return;
+  ngrouped = 0;
+  for (int k = 0; k < nstack; k++) if (nest_parent(stack[k]) < 0) group_put(stack[k], 0);
+  if (ngrouped == nstack) memcpy(stack, grouped, sizeof stack[0] * (size_t)nstack);
+}
+int wimp_top(void) { for (int k = 0; k < nstack; k++) if (nest_parent(stack[k]) < 0) return stack[k]; return -1; }
+int wimp_above(int i) {
+  int p = nest_parent(i);
+  for (int k = stack_pos(i) - 1; k >= 0; k--) if (nest_parent(stack[k]) == p) return stack[k];
+  return -1;
+}
 
 /* The pieces of a box of window i that show: within its visible area, below nothing above it (on a shared screen),
  * and under no overlay of the back end's. */
@@ -320,11 +345,11 @@ static void state_block(int i, uint32_t blk) {
   mem_wr32(blk, w->handle);
   mem_write(blk + 4, w->def, 28);
   /* Behind: the task's own window above it, or -1 at the top. */
-  int p = stack_pos(i);
-  mem_wr32(blk + 28, p > 0 ? wins[stack[p - 1]].handle : 0xFFFFFFFFu);
+  int a = wimp_above(i);
+  mem_wr32(blk + 28, a >= 0 ? wins[a].handle : 0xFFFFFFFFu);
   uint32_t flags = win_flags(w);
   if (w->open) flags |= 0x10000u; else flags &= ~0x30000u;
-  if (w->open && p == 0) flags |= 0x20000u; else flags &= ~0x20000u;
+  if (w->open && a < 0) flags |= 0x20000u; else flags &= ~0x20000u;
   mem_wr32(blk + 32, flags);
 }
 
@@ -350,6 +375,35 @@ static void scroll_by(int i, int32_t dx, int32_t dy) {
     }
   }
   if (!ok) invalidate_all(i);
+}
+
+/* A parent moved, sized or scrolled (from was: visible x0, y0, x1, y1, scroll x, y): its nested windows follow, each
+ * edge and scroll offset as R4 linked it when it was opened (bits 16 to 27, two bits each: left, bottom, right, top,
+ * scroll x, scroll y; for an edge 0 the parent's work area origin, 1 its visible area's left or bottom, 2 its right or
+ * top; for a scroll offset 0 nothing). */
+static void open_window(int i, uint8_t nb[28]);
+static void move_children(int i, const int32_t was[6]) {
+  Win *w = &wins[i];
+  int32_t dx0 = rdw(w->def, 0) - was[0], dy0 = rdw(w->def, 4) - was[1], dx1 = rdw(w->def, 8) - was[2], dy1 = rdw(w->def, 12) - was[3];
+  int32_t dox = dx0 - (rdw(w->def, 16) - was[4]), doy = dy1 - (rdw(w->def, 20) - was[5]);
+  if (!dx0 && !dy0 && !dx1 && !dy1 && !dox && !doy) return;
+  for (int j = 0; j < nwins; j++) {
+    if (j == i || !wins[j].used || !wins[j].open || nest_parent(j) != i) continue;
+    uint32_t f = wins[j].nest_flags;
+    int32_t dx[3] = { dox, dx0, dx1 }, dy[3] = { doy, dy0, dy1 };
+#define LINK(b) ((int)((f >> (b)) & 3) == 3 ? 0 : (int)((f >> (b)) & 3))
+    uint8_t nb[28]; memcpy(nb, wins[j].def, 24); wrw(nb, 24, (uint32_t)-3);
+    wrw(nb, 0, (uint32_t)(rdw(nb, 0) + dx[LINK(16)]));
+    wrw(nb, 4, (uint32_t)(rdw(nb, 4) + dy[LINK(18)]));
+    wrw(nb, 8, (uint32_t)(rdw(nb, 8) + dx[LINK(20)]));
+    wrw(nb, 12, (uint32_t)(rdw(nb, 12) + dy[LINK(22)]));
+    if (LINK(24)) wrw(nb, 16, (uint32_t)(rdw(nb, 16) + dx[LINK(24)]));
+    if (LINK(26)) wrw(nb, 20, (uint32_t)(rdw(nb, 20) + dy[LINK(26)]));
+#undef LINK
+    if (!memcmp(nb, wins[j].def, 24)) continue;
+    wlog("  (the nested &%X follows &%X to %d,%d,%d,%d)", wins[j].handle, w->handle, rdw(nb, 0), rdw(nb, 4), rdw(nb, 8), rdw(nb, 12));
+    open_window(j, nb);
+  }
 }
 
 /* Wimp_OpenWindow's work: the visible area kept within the extent, as the Wimp does; what has to be drawn again (on a
@@ -389,6 +443,7 @@ static void open_window(int i, uint8_t nb[28]) {
   int same_place = !first && !memcmp(nb, w->def, 16);
   int32_t dsx = sx - rdw(w->def, 16), dsy = sy - rdw(w->def, 20);
   int oldpos = stack_pos(i);
+  int32_t was[6]; memcpy(was, w->def, 24);
   memcpy(w->def, nb, 24);
   w->open = 1;
   stack_place(i, rdw(nb, 24));
@@ -405,6 +460,7 @@ static void open_window(int i, uint8_t nb[28]) {
   } else invalidate_all(i);
   if (be->shared_screen && !first && (!same_place || raised)) { if (!same_place) wimp_expose(oldo); if (raised) invalidate_all(i); }
   if (be->opened) be->opened(i, first);
+  if (!first) move_children(i, was);
   tasks_publish();
 }
 
@@ -1171,7 +1227,7 @@ err_t swi_wimp(uint32_t n) {
       if (was && be->closed) be->closed(i);
       if (was && be->shared_screen) wimp_expose(o);
       if (rwin == i) rwin = -1;
-      if (k == 3) wins[i].used = 0;
+      if (k == 3) { wins[i].used = 0; for (int j = 0; j < nwins; j++) if (wins[j].nest_in == i + 1) wins[j].nest_in = 0; }
       if (caret_win == i) caret_win = -1;
       if (menu_win == i) menu_win = -1;
       tasks_publish();
@@ -1197,6 +1253,15 @@ err_t swi_wimp(uint32_t n) {
       uint32_t h = mem_rd32(cpu.r[1]); int i = wimp_by_handle(h); if (i < 0) return bad_window(h);
       uint8_t nb[28]; mem_read(nb, cpu.r[1] + 4, 28);
       wlog("Wimp_OpenWindow &%X at %d,%d,%d,%d scroll %d,%d behind %d%s", h, rdw(nb, 0), rdw(nb, 4), rdw(nb, 8), rdw(nb, 12), rdw(nb, 16), rdw(nb, 20), rdw(nb, 24), wins[i].open ? "" : " (opening)");
+      /* Nested (RISC OS 4's form): R3 the parent (-1 the top level), R4 how it follows the parent, bit 0 the flags at
+         R1+32 taken as the window's. */
+      if (cpu.r[2] == 0x4B534154u) {
+        int p = (int32_t)cpu.r[3] == -1 ? -1 : wimp_by_handle(cpu.r[3]);
+        for (int q = p, d = 0; q >= 0 && d < 16; q = wins[q].nest_in - 1, d++) if (q == i) p = -1;   /* (never its own) */
+        wins[i].nest_in = p + 1; wins[i].nest_flags = p >= 0 ? cpu.r[4] : 0;
+        if (cpu.r[4] & 1) wrw(wins[i].def, 28, (mem_rd32(cpu.r[1] + 32) & ~0xF0000u) | (win_flags(&wins[i]) & 0xF0000u));
+        wlog("  (nested in &%X, linked &%X)", p >= 0 ? wins[p].handle : 0xFFFFFFFFu, cpu.r[4]);
+      }
       open_window(i, nb);
       wins[i].held = 0;
       return 0;
@@ -1231,6 +1296,7 @@ err_t swi_wimp(uint32_t n) {
     case 11: {                                                    /* GetWindowState */
       uint32_t h = mem_rd32(cpu.r[1]); int i = wimp_by_handle(h); if (i < 0) return bad_window(h);
       state_block(i, cpu.r[1]);
+      if (cpu.r[2] == 0x4B534154u) { int p = nest_parent(i); cpu.r[3] = p >= 0 ? wins[p].handle : 0xFFFFFFFFu; cpu.r[4] = p >= 0 ? wins[i].nest_flags : 0; }
       wlog("Wimp_GetWindowState &%X", h);
       return 0;
     }

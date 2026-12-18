@@ -582,6 +582,27 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("10 -50 90 -10\nother 1\n");
   }, 60_000);
 
+  // A nested window (Wimp_OpenWindow with "TASK", its parent and how it is linked): stacked with its parent, which is
+  // still at the top of the stack with it above, and moved with it by the edges it is linked to.
+  it("keeps a nested window with its parent, in the stack and where it goes", () => {
+    writeFileSync(join(dir, "nest,fff"), [
+      'SYS "Wimp_Initialise",310,&4B534154,"T"', "DIM w% 100,b% 40:FOR i%=0 TO 96 STEP 4:w%!i%=0:NEXT",
+      "w%!0=100:w%!4=100:w%!8=300:w%!12=300:w%!24=-1:w%!28=&80000002:w%!44=-200:w%!48=200", 'SYS "Wimp_CreateWindow",,w% TO p%',
+      "w%!4=60:w%!8=140:w%!12=100:w%!28=&80800040:w%!44=-40:w%!48=40", 'SYS "Wimp_CreateWindow",,w% TO c%',
+      "w%!0=500:w%!4=100:w%!8=700:w%!12=300:w%!28=&80000002:w%!44=-200:w%!48=200", 'SYS "Wimp_CreateWindow",,w% TO o%',
+      '!b%=p%:SYS "Wimp_GetWindowState",,b%:SYS "Wimp_OpenWindow",,b%',
+      '!b%=c%:SYS "Wimp_GetWindowState",,b%:SYS "Wimp_OpenWindow",,b%,&4B534154,p%,&5550000',
+      '!b%=o%:SYS "Wimp_GetWindowState",,b%:SYS "Wimp_OpenWindow",,b%',
+      '!b%=p%:SYS "Wimp_GetWindowState",,b%:b%!4+=100:b%!8+=40:b%!12+=100:b%!16+=40:b%!28=-1:SYS "Wimp_OpenWindow",,b%',
+      '!b%=c%:SYS "Wimp_GetWindowState",,b%,&4B534154 TO ,,,q%,f%:PRINT ;b%!4;" ";b%!8;" ";q%=p%;" ";~f%;" ";b%!28',
+      '!b%=p%:SYS "Wimp_GetWindowState",,b%:PRINT ;b%!28', '!b%=o%:SYS "Wimp_GetWindowState",,b%:PRINT ;b%!28=p%',
+      'SYS "Wimp_CloseDown"', "",
+    ].join("\n"));
+    const r = runNative(dir, ["BASIC", "-quit", "$.nest"], { RISCOS_WIMP: "record" });
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("200 100 -1 5550000 -1\n-1\n-1\n");
+  }, 60_000);
+
   // The Internet module's sockets and the Resolver are the process's own: a listening socket on the loopback found
   // by Socket_Getsockname (BSD 4.4 addresses: length, family), connected to and accepted, a word sent across, a name
   // looked up, and a socket that is not one refused with the Internet module's error for EBADF.
