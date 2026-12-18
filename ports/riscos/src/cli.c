@@ -237,7 +237,7 @@ static ObeyFrame obey_stack[16]; static int obey_depth;
 void obey_abandon(int base) { while (obey_depth > base) free(obey_stack[--obey_depth].text); }
 int obey_pending(void) { return obey_depth > 0; }
 
-/* Programs for an emulator of 26-bit RISC OS that a module may have claimed CliV for (Aemulor, say). The personality
+/* Programs for an emulator of 26-bit RISC OS that a module may have claimed CliV for. The personality
  * runs 26-bit programs itself, and a command that runs one is not offered to the claimant unless the user has listed
  * the program in Choices:Emulated: a text file, a name a line (with * and # as wildcards; | starts a comment), matched
  * against the program's canonical name and each directory it lies in, so that *.!App names an application wherever it

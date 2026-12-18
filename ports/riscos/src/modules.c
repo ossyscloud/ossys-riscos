@@ -302,7 +302,7 @@ static err_t insert(Mod *m, const uint8_t *data, uint32_t len, const char *tail)
     err_t e = mod26_area(); if (e) return e;
   }
   /* A ROM module is preceded by its length (plus the word's own 4), as the ROM's module chain is laid out: what reads
-   * a module's size from the word before it, as from an RMA block's, finds it so (Aemulor copying BASIC). */
+   * a module's size from the word before it, as from an RMA block's, finds it so (an emulator copying BASIC). */
   if (m->romaddr) { b = m->romaddr; mem_map(b - 4, len + 4); mem_wr32(b - 4, len + 4); }
   else if (!(b = heap_alloc(m->is26 ? MOD26_BASE : RMA_BASE, len))) return mkerr(0x184, "Not enough room in the RMA for %s", m->title);
   mem_write(b, data, len);
