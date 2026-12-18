@@ -114,8 +114,10 @@ static int internal_of(const char *code) {
   return -1;
 }
 
-/* A key that types something RISC OS gives as a code of its own (the text keys come as text-input). */
-static int special_key(const char *key, uint32_t mods) {
+/* A key that types something RISC OS gives as a code of its own (the text keys come as text-input). For the Wimp
+ * (wimp set) the function keys, the cursor keys, Copy, Insert and the page keys are &100 more, as the Wimp gives them
+ * from the keyboard buffer's 0 and code, and Tab is one of them (&18A); in the buffer Tab is 9. */
+static int special_key(const char *key, uint32_t mods, int wimp) {
   int shift = mods & 1, ctrl = (mods & 2) != 0, add = (shift ? 0x10 : 0) | (ctrl ? 0x20 : 0);
   static const struct { const char *k; int c, mod; } t[] = {
     { "Enter", 13, 0 }, { "Backspace", 8, 0 }, { "Tab", 9, 0 }, { "Escape", 27, 0 }, { "Delete", 127, 0 },
@@ -123,7 +125,8 @@ static int special_key(const char *key, uint32_t mods) {
     { "ArrowLeft", 0x8C, 1 }, { "ArrowRight", 0x8D, 1 }, { "ArrowDown", 0x8E, 1 }, { "ArrowUp", 0x8F, 1 },
     { "F1", 0x81, 1 }, { "F2", 0x82, 1 }, { "F3", 0x83, 1 }, { "F4", 0x84, 1 }, { "F5", 0x85, 1 }, { "F6", 0x86, 1 },
     { "F7", 0x87, 1 }, { "F8", 0x88, 1 }, { "F9", 0x89, 1 }, { "F10", 0xCA, 1 }, { "F11", 0xCB, 1 }, { 0, 0, 0 } };
-  for (int i = 0; t[i].k; i++) if (!strcmp(t[i].k, key)) return t[i].c + (t[i].mod ? add : 0);
+  if (wimp && !strcmp(key, "Tab")) return 0x18A + add;
+  for (int i = 0; t[i].k; i++) if (!strcmp(t[i].k, key)) return t[i].mod ? (wimp ? 0x100 : 0) + t[i].c + add : t[i].c;
   /* Ctrl with a letter types a control code, and gives no text. */
   if (ctrl && !(mods & 4) && key[0] && !key[1] && ((key[0] >= 'a' && key[0] <= 'z') || (key[0] >= 'A' && key[0] <= 'Z') || key[0] == '@' || key[0] == '[' || key[0] == '\\' || key[0] == ']'))
     return key[0] & 31;
@@ -160,7 +163,7 @@ int win_suppressed;
 void (*win_poll_hook)(void);
 
 /* For a back end of its own (wimp_ossys.c): a key's RISC OS code (or -1), and the keys held, as here. */
-int win_key_code(const char *key, uint32_t mods) { return special_key(key, mods); }
+int win_key_code(const char *key, uint32_t mods) { return special_key(key, mods, 1); }
 void win_key_state(const char *code, uint32_t mods, int down) {
   int k = code ? internal_of(code) : -1;
   if (k >= 0) held_set(k, down);
@@ -225,7 +228,7 @@ void win_poll(int timeout_ms) {
         if (e->modifiers & 1) held[0] = 1;
         if (e->modifiers & 2) held[1] = 1;
         if (e->modifiers & 4) held[2] = 1;
-        int c = special_key(e->key, e->modifiers);
+        int c = special_key(e->key, e->modifiers, win_wimp_mode);
         if (c == 27 && escape_enabled && !win_wimp_mode) { escape_pending = 1; break; }
         if (c >= 0) key_put(c);
         break;

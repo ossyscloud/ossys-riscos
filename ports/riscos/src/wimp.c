@@ -593,6 +593,9 @@ static int writable(const uint8_t *ic) { uint32_t f = (uint32_t)rdw(ic, 16); ret
  * the one that gets it. */
 static void caret_to(int i, int icon, int32_t x, int32_t y, int32_t h, int32_t index, int notify) {
   caret_hide();
+  /* In an icon, a height of -1 is the Wimp's to work out (with the place, from the index): a caret of the icon's
+   * text, seen, not one whose flags (bit 25 invisible among them) are all set. */
+  if (i >= 0 && icon >= 0 && h == -1) h = 0x1000028;
   if (notify && i != caret_win) {
     uint8_t b[24];
     if (caret_win >= 0) { wrw(b, 0, wins[caret_win].handle); wrw(b, 4, (uint32_t)caret_icon); wrw(b, 8, (uint32_t)caret_x); wrw(b, 12, (uint32_t)caret_y); wrw(b, 16, (uint32_t)caret_h); wrw(b, 20, (uint32_t)caret_index); wimp_push(11, b, 24); }

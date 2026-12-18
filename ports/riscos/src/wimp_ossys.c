@@ -8,11 +8,13 @@
  * drawn (fetch) and out after (present), and handed to its surface at Wimp_Poll (flush). A window is where OSSys shows
  * it: the RISC OS screen's top left is the top left of the room windows have.
  *
- * OSSys moves first and tells afterwards: a move, a resize or a scroll by the user is taken
- * at once (wimp_reopen) and the task hears an Open_Window_Request; what it opens the window as, if different, is put
- * back on the desktop (set-position, set-size, set-scroll). A window with scroll bars has a work area on the desktop
- * the size of its extent (set-extent on a surface, desktop 0.28.0): the desktop draws the bars and scrolls with the
- * wheel, and the Wimp copies what stays and asks the task for the new strips (scroll_by in wimp.c).
+ * OSSys moves first and tells afterwards: a move or a resize by the user is taken at once (wimp_reopen) and the task
+ * hears an Open_Window_Request; what it opens the window as, if different, is put back on the desktop (set-position,
+ * set-size, set-scroll). A window with scroll bars has a work area on the desktop the size of its extent (set-extent on
+ * a surface, desktop 0.28.0): the desktop draws the bars and scrolls with them and the wheel. A scroll is only asked
+ * of the task, as RISC OS's Wimp asks (Scroll_Request or Open_Window_Request, scroll_asked): when the task opens the
+ * window so, the Wimp copies what stays and asks for the new strips (scroll_by in wimp.c); the bars are put back where
+ * the task left the window if it did not.
  *
  * The kinds of window: a title-less one (a pane, Draw's tools) is a popup placed where the task puts it; a dialogue
  * box opened as a menu is a transient window of the one the menu was for; a window without scroll bars or a size
@@ -57,6 +59,7 @@ typedef struct {
   uint32_t pane;                          /* a pane: the OSSys window it is stacked with (0: none) */
   int above;                              /* the task's window just above it in its stack when last opened (-1: none) */
   uint32_t scrolled_at; int32_t told_x, told_y;   /* a scroll asked of the desktop: its own reports of older ones are stale */
+  int scroll_asked;                       /* the user scrolled it and the task was asked: put back at Wimp_Poll if not opened so */
   int32_t moved_x[4], moved_y[4]; int nmoved;     /* places asked of the desktop, oldest first: its reports of them are echoes */
 } OWin;
 
@@ -243,7 +246,62 @@ static const uint32_t *with_box(int i) {
   return comp;
 }
 
+static void geom(int i, Box v, int32_t sx, int32_t sy, int32_t g[7]);
+
+/* The desktop's scroll bars put back where the Wimp has the window: a scroll the user made that the task did not take
+ * (it opened the window elsewhere, or not at all, as an editor that scrolls its text itself keeps its window still). */
+static void scroll_back(int i) {
+  OWin *o = &ow[i]; Win *w = &wins[i];
+  int32_t sx = rdw(w->def, 16), sy = rdw(w->def, 20);
+  if (!o->h || !o->ew || (abs(sx - o->sx) <= 1 && abs(sy - o->sy) <= 1)) return;
+  o->told_x = (sx - rdw(w->def, 40)) >> 1; o->told_y = (rdw(w->def, 52) - sy) >> 1; o->scrolled_at = monotonic_cs();
+  ossys_desktop_window_set_scroll(o->h, o->told_x, o->told_y);
+  o->sx = sx; o->sy = sy;
+}
+
+/* A scroll the step of an arrow (24 pixels) or a page (what is seen) one way: the Scroll_Request it is (1 or 2, signed);
+ * 0 for none, 9 for some other amount (a drag of the slider, the wheel). */
+static int scroll_step(int32_t d, int32_t page) {
+  if (!d) return 0;
+  int s = d < 0 ? -1 : 1; d = abs(d);
+  return d == 48 ? s : abs(d - page) <= 2 ? 2 * s : 9;
+}
+
+/* The wheel's scroll as RISC OS 5's extended Scroll_Request: 4 a notch (the page's notch about 100 pixels), signed. */
+static int wheel_ticks(int32_t d) {
+  if (!d) return 0;
+  int n = (abs(d) + 100) / 200; if (n < 1) n = 1;
+  return (d < 0 ? -4 : 4) * n;
+}
+
+/* The user scrolled a window on the desktop: as on RISC OS, the Wimp moves nothing and asks the task. A window that
+ * asks for Scroll_Request (flags bits 8 and 9) hears it for an arrow or a page, and for the wheel (the pointer is over
+ * the window then, not over its scroll bars) as RISC OS 5's extended one; for the rest, Open_Window_Request with the
+ * new scroll. What the task opens the window as is what the desktop then shows (scroll_back). */
+static void scroll_asked(int i, int32_t sx, int32_t sy) {
+  OWin *o = &ow[i]; Win *w = &wins[i];
+  o->sx = sx; o->sy = sy; o->scroll_asked = 1;
+  Box v = win_visible(w);
+  BeEvent e; memset(&e, 0, sizeof e); e.win = i;
+  int32_t g[7]; geom(i, v, rdw(w->def, 16), rdw(w->def, 20), g);
+  if (win_flags(w) & 0x300) {
+    int ux = scroll_step(sx - g[4], v.x1 - v.x0), uy = scroll_step(sy - g[5], v.y1 - v.y0);
+    if (ptr.win == i) { ux = wheel_ticks(sx - g[4]); uy = wheel_ticks(sy - g[5]); }
+    if (ux != 9 && uy != 9 && (ux || uy)) {
+      e.kind = BE_SCROLL; memcpy(e.geom, g, sizeof g); e.x = ux; e.y = uy;
+      wlog("  (the desktop scrolled &%X by %d,%d: Scroll_Request %d,%d)", w->handle, sx - g[4], sy - g[5], ux, uy);
+      emit(&e);
+      return;
+    }
+  }
+  g[4] = sx; g[5] = sy;
+  wlog("  (the desktop scrolled &%X to %d,%d: Open_Window_Request)", w->handle, sx, sy);
+  e.kind = BE_OPEN; memcpy(e.geom, g, sizeof g);
+  emit(&e);
+}
+
 static void be_flush(void) {
+  for (int i = 0; i < nwins; i++) if (ow[i].scroll_asked) { ow[i].scroll_asked = 0; if (wins[i].used && wins[i].open) scroll_back(i); }
   for (int i = 0; i < nwins; i++) {
     OWin *o = &ow[i];
     if (!o->h || o->surf <= 0 || o->dx1 < 0) continue;
@@ -1262,7 +1320,7 @@ static void take(const ossys_desktop_input_event_t *ie) {
       ow[i].scrolled_at = 0;
       int32_t sx = rdw(wins[i].def, 40) + 2 * ev->x, sy = rdw(wins[i].def, 52) - 2 * ev->y;
       if (abs(sx - ow[i].sx) <= 1 && abs(sy - ow[i].sy) <= 1) return;
-      told(i, win_visible(&wins[i]), sx, sy);
+      scroll_asked(i, sx, sy);
       return;
     }
     case OSSYS_DESKTOP_EVENT_KIND_ICON_CLICK: {

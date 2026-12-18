@@ -290,7 +290,13 @@ test("the ROM's !Edit in OSSys windows: the icon bar, typing, the menu, saving, 
   await expect(edit).toHaveCount(1, { timeout: 30_000 });
   await expect(edit.locator(".title")).toContainText("untitled");
   await edit.locator("canvas").click({ position: { x: 40, y: 20 } });
-  await page.keyboard.type("Typed in OSSys\nby RISC OS");
+  // (The cursor keys are the Wimp's codes, &18C for Left: Edit moves its caret and types nothing for them. Ctrl-Down
+  // takes it to the end again.)
+  await page.keyboard.type("Typed in OSSys\nby RISCOS");
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.type(" ");
+  await page.keyboard.press("Control+ArrowDown");
   await expect(edit.locator(".title")).toContainText("*", { timeout: 20_000 });
   // The menu: Edit's own, as an OSSys menu, where Edit puts it; its Save entry leads to the Save box, a dialogue window.
   await edit.locator("canvas").click({ position: { x: 60, y: 40 }, button: "middle" });

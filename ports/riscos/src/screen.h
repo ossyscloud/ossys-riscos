@@ -116,7 +116,7 @@ extern int screen_taken;                                 /* a Wimp task has the 
 extern int screen_wimp_selecting;                        /* the Wimp is selecting its own mode */
 void screen_give_back(void);                             /* the screen the Wimp's again, if a task had taken it */
 extern void (*win_poll_hook)(void);                      /* then win_poll (OS_Mouse, INKEY) asks the back end for input */
-int win_key_code(const char *key, uint32_t mods);       /* a key as RISC OS codes it, or -1 (text comes as text) */
+int win_key_code(const char *key, uint32_t mods);       /* a key as the Wimp codes it (&18C for Left), or -1 (text comes as text) */
 void win_key_state(const char *code, uint32_t mods, int down);  /* keys held (code null and up: none) */
 int win_input(WinInput *e);                              /* raw input for a Wimp task's screen, or 0 */
 int key_take(void);                                     /* a key from the window's buffer, or -1 */
