@@ -546,8 +546,7 @@ void screen_activate(void) {
   if (!screen_mem || !cur_mode.xres) { Mode m; mode_from_number(28, &m); set_mode(&m); }
   screen_on = 1;
   vdu_flush();
-  extern char env_cmdline[];
-  char title[80]; snprintf(title, sizeof title, "%.60s", env_cmdline[0] ? env_cmdline : "RISC OS");
+  char title[80]; cli_title(title, sizeof title);
   win_open(win_w, win_h, title);
   screen_damage(0, 0, cur_mode.xres - 1, cur_mode.yres - 1);
 }
@@ -1541,8 +1540,8 @@ void screen_end(void) {
   if (save && *save) { target_screen(); sprite_save_screen(save); }
   if (!win_is_open() || getenv("RISCOS_SCREEN_NOWAIT")) { win_close(); return; }
   /* The picture stays up, as a single-tasking program's screen does, until the window is closed or a key pressed. */
-  extern char env_cmdline[];
-  char title[120]; snprintf(title, sizeof title, "%.60s (finished: close, or press a key)", env_cmdline[0] ? env_cmdline : "RISC OS");
+  char name[80]; cli_title(name, sizeof name);
+  char title[120]; snprintf(title, sizeof title, "%.60s (finished: close, or press a key)", name);
   win_set_title(title);
   while (key_take() >= 0) {}
   for (;;) {

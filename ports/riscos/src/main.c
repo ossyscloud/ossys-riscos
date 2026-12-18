@@ -167,10 +167,12 @@ int main(int argc, char **argv) {
     }
   }
   if (quit) l += (size_t)snprintf(command, sizeof command, "BASIC -quit");
+  const char *program = quit && i < argc ? argv[i] : 0;
   for (; i < argc && l < sizeof command - 2; i++) {
     int sp = strchr(argv[i], ' ') != 0;
     l += (size_t)snprintf(command + l, sizeof command - l, "%s%s%s%s", l ? " " : "", sp ? "\"" : "", argv[i], sp ? "\"" : "");
   }
+  if (program) cli_run_note(strrchr(program, '/') ? strrchr(program, '/') + 1 : program, command);   /* (a file's run: titled by it) */
 
   /* Every region's memory mapped at the start, as before memory was given as used: RISCOS_MAP_ALL (1 or 0) for one
    * run, else Configure's choice. The desktop font: RISCOS_DESKTOP_FONT (1 Homerton.Medium, 0 the system font) for

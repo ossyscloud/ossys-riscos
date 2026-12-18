@@ -32,6 +32,57 @@ static const char *split(const char *s, char *word, int size) {
 
 /* ------------------------------------------------------------------------------------------------ running files */
 
+/* The name a program's own windows (the screen it draws on without the Wimp) are titled by: the leaf of the file the
+ * command runs when it is a file's run (*Run, a file type's run action, an Absolute or Utility file), as a task window is
+ * named, else the leaf of the command's first word. A run is known by the command it gave (a run action's expansion,
+ * which the program it starts takes as its command line) or by the command line staying as it was (Obey, a Utility). A
+ * file in an application (!Run, !RunImage) gives the application's name. */
+static char run_leaf[64], run_cmd[2048], run_env[1024];
+
+static int same_command(const char *a, const char *b) {
+  while (*a == ' ' || *a == '*') a++;
+  while (*b == ' ' || *b == '*') b++;
+  for (;;) {
+    int sa = 0, sb = 0;
+    while (*a == ' ' || *a == '\t') { a++; sa = 1; }
+    while (*b == ' ' || *b == '\t') { b++; sb = 1; }
+    if (!*a || !*b) return !*a && !*b;
+    if (sa != sb || tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+    a++; b++;
+  }
+}
+
+static const char *leaf_of(const char *s, const char *end) {
+  const char *l = s;
+  for (const char *c = s; c < end; c++) if (*c == '.' || *c == ':' || *c == '/') l = c + 1;
+  return l;
+}
+
+void cli_run_note(const char *name, const char *command) {
+  if (!name) { run_leaf[0] = 0; return; }
+  const char *end = name + strlen(name);
+  const char *l = leaf_of(name, end);
+  if (l[0] == '!' && l > name + 1) {
+    /* (A file in an application: the application, without its "!") */
+    const char *d = leaf_of(name, l - 1);
+    if (d[0] == '!' && d + 1 < l - 1) { snprintf(run_leaf, sizeof run_leaf, "%.*s", (int)(l - 1 - d - 1), d + 1); goto noted; }
+  }
+  snprintf(run_leaf, sizeof run_leaf, "%s", l);
+  { char *comma = strrchr(run_leaf, ','); if (comma && strlen(comma) == 4) *comma = 0; }   /* (a host name's ,xxx) */
+noted:
+  snprintf(run_cmd, sizeof run_cmd, "%s", command ? command : "");
+  snprintf(run_env, sizeof run_env, "%s", env_cmdline);
+}
+
+void cli_title(char *out, size_t size) {
+  if (run_leaf[0] && (same_command(env_cmdline, run_env) || (run_cmd[0] && same_command(env_cmdline, run_cmd)))) {
+    snprintf(out, size, "%s", run_leaf); return;
+  }
+  char w[1024]; split(env_cmdline, w, sizeof w);
+  const char *l = leaf_of(w, w + strlen(w));
+  snprintf(out, size, "%s", *l ? l : "RISC OS");
+}
+
 static uint32_t parse_size(const char *s) {
   char *end; unsigned long v = strtoul(s, &end, 10);
   if (*end == 'K' || *end == 'k') v *= 1024; else if (*end == 'M' || *end == 'm') v *= 1024 * 1024;
@@ -71,6 +122,7 @@ err_t cli_run_file(const char *name, const char *tail) {
     e = fs_load(name, load, 0, 0); if (e) return e;
     task_is26 = own26() && !getenv("RISCOS_32BIT");
     snprintf(env_cmdline, sizeof env_cmdline, "%s%s%s", name, *tail ? " " : "", tail);
+    cli_run_note(name, env_cmdline);
     if (verbose) fprintf(stderr, "[riscos] running %s at &%X (%s-bit)\n", host, exec, task_is26 ? "26" : "32");
     env_defaults(); shim26_reset();
     enter_user(exec, task_is26 ? MODE_USR26 : MODE_USR);
@@ -107,6 +159,7 @@ err_t cli_run_file(const char *name, const char *tail) {
       if (getenv("RISCOS_32BIT") || !own26()) is26 = 0;
       task_is26 = is26;
       snprintf(env_cmdline, sizeof env_cmdline, "%s", cmdline);
+      cli_run_note(name, env_cmdline);
       if (verbose) fprintf(stderr, "[riscos] running %s (%s-bit)\n", host, is26 ? "26" : "32");
       env_defaults(); shim26_reset();
       enter_user(entry, is26 ? MODE_USR26 : MODE_USR);
@@ -123,6 +176,7 @@ err_t cli_run_file(const char *name, const char *tail) {
       uint32_t t = heap_alloc(SYSHEAP_BASE, cl + 2); mem_write(t, cmdline, cl); mem_wr8(t + cl, 13);
       uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs);
       cpu.r[0] = t; cpu.r[1] = t + at; cpu.r[12] = b + ws;
+      cli_run_note(name, 0);   /* (kept after it returns: what it drew is shown afterwards) */
       uint32_t psr = call_arm(b, MODE_SVC);
       e = (psr & PSR_V) ? cpu.r[0] : 0;
       memcpy(cpu.r, regs, sizeof regs);
@@ -139,6 +193,7 @@ err_t cli_run_file(const char *name, const char *tail) {
       char t[1024]; snprintf(t, sizeof t, "%s", tmpl);
       char args[2048]; snprintf(args, sizeof args, "%s%s%s", name, *tail ? " " : "", tail);
       char out[2048]; e = substitute_args(args, t, out, sizeof out); if (e) return e;
+      cli_run_note(name, out);
       return os_cli(out);
     }
   }
@@ -723,6 +778,7 @@ void cli_supervisor(void) {
     if (cpu.cpsr & PSR_C) { cpu.r[0] = 126; swi_call(0x06); printf_vdu("\nEscape\n"); continue; }
     char line[260]; uint32_t n = cpu.r[1]; if (n > 255) n = 255;
     mem_read(line, buf, n); line[n] = 0;
+    cli_run_note(0, 0);
     err_t e = os_cli(line);
     if (e) printf_vdu("%s\n", errmsg(e));
   }

@@ -125,6 +125,8 @@ int cli_offer(const char *line);                  /* whether a command is offere
 extern int cli_claimant_depth;                    /* inside a *command of a module that has claimed CliV */
 void cli_predesk(void);                           /* the modules of Choices:Boot.PreDesk, at a process's start */
 err_t cli_run_file(const char *name, const char *tail);
+void cli_run_note(const char *name, const char *command);   /* the file a command runs, which titles its windows */
+void cli_title(char *out, size_t size);              /* the name a program's own windows are titled by */
 int cli_loads_module(const char *line);
 void cli_supervisor(void);
 err_t vars_set(const char *name, const char *value, int type);   /* vars.c: type 0 string, 1 number, 2 macro, 4 literal */

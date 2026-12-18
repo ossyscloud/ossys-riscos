@@ -411,11 +411,14 @@ static void move_children(int i, const int32_t was[6], int first) {
   int32_t dx0 = rdw(w->def, 0) - was[0], dy0 = rdw(w->def, 4) - was[1], dx1 = rdw(w->def, 8) - was[2], dy1 = rdw(w->def, 12) - was[3];
   int32_t dox = dx0 - (rdw(w->def, 16) - was[4]), doy = dy1 - (rdw(w->def, 20) - was[5]);
   if (!first && !dx0 && !dy0 && !dx1 && !dy1 && !dox && !doy) return;
-  for (int j = 0; j < nwins; j++) {
-    /* (A parent opening: the children opened while it was closed come with it, moved by as much as it has moved since
-       it was last open, where they were placed.) */
-    if (first ? (j == i || !wins[j].used || !wins[j].nest_hidden || wins[j].nest_in != i + 1)
-              : (j == i || !wins[j].used || !wins[j].open || nest_parent(j) != i)) continue;
+  /* (A parent opening: the children it had open when it closed, and those opened while it was closed, come with it,
+     moved by as much as it has moved since, in the order they were stacked in: the lowest first, each opened on top.) */
+  int order[MAXWIN], n = 0;
+  for (int j = 0; j < nwins; j++) if (first && j != i && wins[j].used && wins[j].nest_hidden && wins[j].nest_in == i + 1) order[n++] = j;
+  for (int a = 1; a < n; a++) for (int b = a; b > 0 && wins[order[b - 1]].nest_order < wins[order[b]].nest_order; b--) { int t = order[b]; order[b] = order[b - 1]; order[b - 1] = t; }
+  for (int jj = 0; jj < (first ? n : nwins); jj++) {
+    int j = first ? order[jj] : jj;
+    if (!first && (j == i || !wins[j].used || !wins[j].open || nest_parent(j) != i)) continue;
     uint32_t f = wins[j].nest_flags;
     int32_t dx[3] = { dox, dx0, dx1 }, dy[3] = { doy, dy0, dy1 };
 #define LINK(b) ((int)((f >> (b)) & 3) == 3 ? 0 : (int)((f >> (b)) & 3))
@@ -494,7 +497,9 @@ static void open_window(int i, uint8_t nb[28]) {
 }
 
 /* Wimp_CloseWindow's work: the window off the stack and the desktop; its open nested windows go with it, to come
- * back when it opens again. */
+ * back when it opens again in the order they were stacked in. As on RISC OS they stay open within it (their task hears
+ * nothing, and Wimp_GetWindowState says they are open), only not shown. */
+static int hidden_seq;
 static void close_win(int i) {
   Box o = wimp_outline(i);
   int was = wins[i].open;
@@ -506,8 +511,10 @@ static void close_win(int i) {
   if (rwin == i) rwin = -1;
   if (caret_win == i) caret_win = -1;
   if (menu_win == i) menu_win = -1;
-  if (was) for (int j = 0; j < nwins; j++)
-    if (j != i && wins[j].used && wins[j].open && wins[j].nest_in == i + 1) { close_win(j); wins[j].nest_hidden = 1; }
+  if (!was) return;
+  int kids[MAXWIN], n = 0;
+  for (int k = 0; k < nstack; k++) { int j = stack[k]; if (j != i && wins[j].used && wins[j].nest_in == i + 1) { kids[n++] = j; wins[j].nest_order = k; } }
+  for (int k = 0; k < n; k++) { close_win(kids[k]); wins[kids[k]].nest_hidden = 1; }
 }
 
 /* A window the back end has moved, sized or scrolled already (OSSys moves first): the Wimp
@@ -1268,6 +1275,9 @@ err_t swi_wimp(uint32_t n) {
       wlog("Wimp_%s &%X", nm, h);
       close_win(i);
       wins[i].nest_hidden = 0;
+      /* (Closed by its task, a nested window leaves its parent, as RISC OS's Wimp does: it does not come back with it,
+         and a Wimp_OpenWindow without "TASK" opens it at the top level.) */
+      wins[i].nest_in = 0; wins[i].nest_flags = 0;
       if (k == 3) {
         wins[i].used = 0;
         for (int j = 0; j < nwins; j++) if (wins[j].nest_in == i + 1) { wins[j].nest_in = 0; wins[j].nest_hidden = 0; }
@@ -1308,7 +1318,7 @@ err_t swi_wimp(uint32_t n) {
       int p = wins[i].nest_in - 1;
       if (p >= 0 && wins[p].used && !wins[p].open) {
         close_win(i);
-        memcpy(wins[i].def, nb, 24); wins[i].nest_hidden = 1; wins[i].held = 0;
+        memcpy(wins[i].def, nb, 24); wins[i].nest_hidden = 1; wins[i].held = 0; wins[i].nest_order = -++hidden_seq;
         wlog("  (its parent is closed: shown when it opens)");
         return 0;
       }
@@ -1347,7 +1357,12 @@ err_t swi_wimp(uint32_t n) {
     case 11: {                                                    /* GetWindowState */
       uint32_t h = mem_rd32(cpu.r[1]); int i = wimp_by_handle(h); if (i < 0) return bad_window(h);
       state_block(i, cpu.r[1]);
-      if (cpu.r[2] == 0x4B534154u) { int p = nest_parent(i); cpu.r[3] = p >= 0 ? wins[p].handle : 0xFFFFFFFFu; cpu.r[4] = p >= 0 ? wins[i].nest_flags : 0; }
+      /* (One open within a closed parent is open, with that parent, as on RISC OS.) */
+      if (wins[i].nest_hidden && wins[i].nest_in) mem_wr32(cpu.r[1] + 32, mem_rd32(cpu.r[1] + 32) | 0x10000u);
+      if (cpu.r[2] == 0x4B534154u) {
+        int p = wins[i].nest_hidden && wins[i].nest_in ? wins[i].nest_in - 1 : nest_parent(i);
+        cpu.r[3] = p >= 0 ? wins[p].handle : 0xFFFFFFFFu; cpu.r[4] = p >= 0 ? wins[i].nest_flags : 0;
+      }
       wlog("Wimp_GetWindowState &%X", h);
       return 0;
     }
