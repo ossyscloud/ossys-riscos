@@ -124,9 +124,11 @@ void tasks_leave(void) {
 
 /* ------------------------------------------------------------------------------------------------ sending */
 
+/* (MSG_NOSIGNAL: a peer that has just ended, a task window's child gone before its receipt, is an error here, not
+ * SIGPIPE ending this task.) */
 static int write_all(int fd, const void *p, size_t n) {
   const uint8_t *b = p;
-  while (n) { ssize_t w = write(fd, b, n); if (w < 0) { if (errno == EINTR || errno == EAGAIN) continue; return -1; } b += w; n -= (size_t)w; }
+  while (n) { ssize_t w = send(fd, b, n, MSG_NOSIGNAL); if (w < 0) { if (errno == EINTR || errno == EAGAIN) continue; return -1; } b += w; n -= (size_t)w; }
   return 0;
 }
 
