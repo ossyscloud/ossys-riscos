@@ -1519,10 +1519,10 @@ uint32_t desktop_font_handle(void) {
   return handle;
 }
 
-/* A Font_ call refused with "Undefined font handle": if the process has no current font (none was ever set, the Font
- * Manager's own first handle not being one), the desktop font is made current, as on RISC OS 5, where the current
- * font a task has not set is the Wimp's outline desktop font (the first font found, the Font Manager's handle 1 at its
- * start). 1 if it was, so that the call can be made again. */
+/* A Font_ call on the current font (handle 0) refused with "Undefined font handle": if the process has no current font
+ * (none was ever set, the Font Manager's own first handle not being one), the desktop font is made current, as on
+ * RISC OS 5, where the current font a task has not set is the Wimp's outline desktop font (the first font found, the
+ * Font Manager's handle 1 at its start). 1 if it was, so that the call can be made again. */
 static int font_supply(void) {
   static int busy;                                               /* (its own calls are not supplied for) */
   if (busy) return 0;
@@ -1555,7 +1555,12 @@ err_t swi_call(uint32_t n) {
   int font = (num & ~63u) == 0x40080u;
   uint32_t in[16], psr = cpu.cpsr; if (font) memcpy(in, cpu.r, sizeof in);
   err_t e = module_swi(num, &found);
-  if (found && e && font && mem_rd32(e) == 0x208 && font_supply()) {   /* "Undefined font handle", with no current font */
+  /* "Undefined font handle", on the current font (handle 0, or a call that takes none) with none set: a call given a
+   * handle of its own that is lost or invalid keeps RISC OS's error. */
+  uint32_t fn = num & 63u;
+  /* ReadDefn, ReadInfo, CharBBox, ReadFontMetrics take a handle in R0; Paint and ScanString only with R2's bit 8. */
+  int by_handle = font && (fn == 3 || fn == 4 || fn == 0xE || fn == 0x1F || ((fn == 6 || fn == 0x21) && (in[2] & 0x100)));
+  if (found && e && font && mem_rd32(e) == 0x208 && (!by_handle || !in[0]) && font_supply()) {
     memcpy(cpu.r, in, sizeof in); cpu.cpsr = psr;
     e = module_swi(num, &found);
   }

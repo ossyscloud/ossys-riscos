@@ -581,6 +581,7 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     writeFileSync(join(dir, "dfont,fff"), [
       "DIM b% 64",
       'SYS "Wimp_ReadSysInfo",8 TO d%:SYS "OS_Byte",161,&8C TO ,,c%:PRINT "desk ";d%>0;" ";(c%>>1) AND 15',
+      'SYS "XFont_ScanString",99,"Hello",&100,&7FFFFFFF,&7FFFFFFF TO ,,,x%;f%:PRINT "lost ";f% AND 1',
       'SYS "XFont_ScanString",0,"Hello",&100,&7FFFFFFF,&7FFFFFFF TO ,,,x%;f%:PRINT "scan ";f% AND 1;" ";x%>0',
       'SYS "Font_CurrentFont" TO h%:SYS "Font_ReadDefn",h%,b% TO ,,x%,y%:i%=0:WHILE b%?i%>31:i%+=1:ENDWHILE:b%?i%=13',
       'PRINT $b%;" ";x%;" ";y%;" ";d%=0 OR d%=h%', "",
@@ -588,7 +589,7 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     for (const [chosen, desk] of [["", "0 0"], ["1", "-1 8"]] as const) {
       const r = runNative(dir, ["BASIC", "-quit", "$.dfont"], { RISCOS_DESKTOP_FONT: chosen });
       expect(r.stderr).toBe("");
-      expect(r.stdout.replace(/Program renumbered\n/, "")).toBe(`desk ${desk}\nscan 0 -1\nHomerton.Medium 192 192 -1\n`);
+      expect(r.stdout.replace(/Program renumbered\n/, "")).toBe(`desk ${desk}\nlost 1\nscan 0 -1\nHomerton.Medium 192 192 -1\n`);
     }
   }, 60_000);
 
