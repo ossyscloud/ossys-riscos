@@ -984,7 +984,7 @@ static void auto_redraws(void) {
 #define AS_DEFAULT_PAUSE 50             /* cs: the configured drag delay, half a second */
 #define AS_DELAY 8                      /* cs between steps at the least */
 static struct {
-  uint32_t state, handle, rout, ws;
+  uint32_t state, handle, rout, ws, urout;
   int32_t pz[4], pause;
   int scrolling, pausing;
   uint32_t next_t, last_t;
@@ -1030,12 +1030,66 @@ static void as_status(void) {
   as.state = s;
 }
 
+/* The Wimp's own pointer routine (1), as RISC OS 5's: while it scrolls towards a side there is more work area on, the
+ * pointer is the Wimp's autoscroll pointer for the directions asked for (ptr_autoscrh horizontal, ptr_autoscrv
+ * vertical, ptr_autoscr both, from its sprites), its hot spot in the middle, in the pointer's colours (the Wimp's
+ * palette's last three: cyan, dark blue, red; colour 0 shows through); otherwise the task's own again. The sprites are
+ * two bits a pixel; each pixel is as big as one of a mode with square pixels at 90 dpi, scaled as for the mode. */
+static int as_shown;
+static void as_pointer(uint32_t st) {
+  int on = (st & 0x100) && (st & (st << 4) & 0xF0000u) && (st & 3);
+  if (on == as_shown) return;
+  as_shown = on;
+  if (!on) { wlog("  (the pointer: the task's own again)"); if (be->shape) be->shape(0, 0, 0, 0, 0); return; }
+  static const char *names[3] = { "ptr_autoscrh", "ptr_autoscrv", "ptr_autoscr" };
+  static const uint32_t colours[4] = { 0, 0xFFFF00u, 0x990000u, 0x0000FFu };   /* &BBGGRR */
+  const char *name = names[(st & 3) - 1];
+  uint32_t a = sprite_address(name);
+  if (!a) { wlog("  (the pointer: no %s)", name); return; }
+  uint32_t ww = mem_rd32(a + 16) + 1, hh = mem_rd32(a + 20) + 1, fb = mem_rd32(a + 24) & 31, lb = mem_rd32(a + 28) & 31;
+  uint32_t io = mem_rd32(a + 32), mode = mem_rd32(a + 40), l2 = 0, xe = 1, ye = 1;
+  mode_variable(mode, 9, &l2); mode_variable(mode, 4, &xe); mode_variable(mode, 5, &ye);
+  int w = (int)((ww * 32 - fb - (31 - lb)) >> 1), h = (int)hh;
+  int sx = xe > 1 ? 1 << (xe - 1) : 1, sy = ye > 1 ? 1 << (ye - 1) : 1;
+  if (l2 != 1 || w < 1 || w * sx > 128 || h * sy > 128) { wlog("  (the pointer: %s is no pointer shape)", name); return; }
+  uint8_t *rgba = calloc((size_t)(w * sx * h * sy), 4);
+  if (!rgba) return;
+  for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+    uint32_t bit = fb + 2 * (uint32_t)x, p = mem_rd8(a + io + (uint32_t)y * ww * 4 + (bit >> 3)) >> (bit & 7) & 3;
+    if (!p) continue;
+    for (int j = 0; j < sy; j++) for (int i = 0; i < sx; i++) {
+      uint8_t *d = rgba + (((size_t)(y * sy + j) * (size_t)(w * sx)) + (size_t)(x * sx + i)) * 4;
+      d[0] = (uint8_t)colours[p]; d[1] = (uint8_t)(colours[p] >> 8); d[2] = (uint8_t)(colours[p] >> 16); d[3] = 255;
+    }
+  }
+  int hx = w / 2 * sx, hy = h / 2 * sy;
+  wlog("  (the pointer: %s, %d x %d, hot spot %d,%d)", name, w * sx, h * sy, hx, hy);
+  if (be->shape) be->shape(rgba, w * sx, h * sy, hx, hy);
+  free(rgba);
+}
+
+int wimp_autoscrolling(void) { return (as.state & 3) != 0; }
+
+/* While autoscrolling is on the pointer counts as over no window for Pointer_Leaving/Entering_Window, as on RISC OS:
+ * the window it was over hears that it left at the next poll after autoscrolling is turned on, and the one it is over
+ * that it entered at the next after it is turned off (the back end says nothing between). */
+static int as_away;
+static void as_enter_leave(void) {
+  as_away = !as_away;
+  PointerInfo p = { 640, 512, 0, 0xFFFFFFFFu, -1 };
+  if (be->pointer) be->pointer(&p);
+  if (wimp_by_handle(p.window) < 0) return;
+  uint8_t b[4]; wrw(b, 0, p.window); wimp_push(as_away ? 4 : 5, b, 4);
+}
+
 /* A new state: the pointer routine is called when it changes (R0 the new, R1 the old). */
 static void as_update(uint32_t s) {
   uint32_t old = as.state;
   as.state = s;
   as_status();
-  if (as.state == old || as.rout < 0x8000) return;
+  if (as.state == old) return;
+  if (as.rout == 1) { as_pointer(as.state); return; }
+  if (as.rout < 0x8000) return;
   uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs); uint32_t psr = cpu.cpsr;
   cpu.r[0] = as.state; cpu.r[1] = old; cpu.r[12] = as.ws;
   call_arm(as.rout, MODE_SVC);
@@ -1051,7 +1105,7 @@ static err_t autoscroll_swi(void) {
     if (as.state & 3) {
       mem_wr32(blk, as.handle);
       for (int k = 0; k < 4; k++) mem_wr32(blk + 4 + 4 * k, (uint32_t)as.pz[k]);
-      mem_wr32(blk + 20, (uint32_t)as.pause); mem_wr32(blk + 24, as.rout); mem_wr32(blk + 28, as.ws);
+      mem_wr32(blk + 20, (uint32_t)as.pause); mem_wr32(blk + 24, as.urout); mem_wr32(blk + 28, as.ws);
     }
     return 0;
   }
@@ -1067,7 +1121,7 @@ static err_t autoscroll_swi(void) {
   as_update(0);                                       /* (any autoscroll there was, off) */
   as.handle = h; memcpy(as.pz, pz, sizeof pz);
   as.pause = pause == -1 ? AS_DEFAULT_PAUSE : pause;
-  as.rout = rout >= 0x8000 ? rout : 0; as.ws = ws;   /* (the Wimp's own routine, 1, changes the pointer's shape: not here) */
+  as.urout = rout; as.rout = rout >= 0x8000 ? rout : rout & 1; as.ws = ws;   /* (any odd number below &8000: the Wimp's own) */
   as_update(f & 7);
   wlog("Wimp_AutoScroll &%X window &%X zones %d,%d,%d,%d pause %d -> &%X", f, h, pz[0], pz[1], pz[2], pz[3], pause, as.state);
   cpu.r[0] = as.state;
@@ -1156,6 +1210,7 @@ static err_t poll(int idle) {
     tasks_run_asked();                                      /* (a file another process asked this one to open) */
     tasks_run_queued();                                     /* (what *Filer_Run asked for) */
     auto_redraws();
+    if (as_away != ((as.state & 3) != 0)) as_enter_leave();
     if (pw_first && mem_rd32(pw)) { reason = 13; wrw(b, 0, pw); wrw(b, 4, mem_rd32(pw)); }
     if (reason == 0xFFFFFFFFu && !(mask & 2)) for (int k = 0; k < nstack; k++) { int i = stack[k]; if (wins[i].ninval && !wins[i].held) { reason = 1; wrw(b, 0, wins[i].handle); break; } }
     /* Messages that keep coming (a task window's output) would hold back the screen and the keyboard, which are
@@ -1773,7 +1828,7 @@ err_t swi_wimp(uint32_t n) {
         tasks_broadcast(17, m, 20);
       }
       tasks_leave();
-      as.state = 0; as.scrolling = as.pausing = 0;
+      as.state = 0; as.scrolling = as.pausing = 0; as_pointer(0); as_away = 0;
       wimp_inited = 0; vars_set("Wimp$State", "commands", 0);
       return 0;
     }

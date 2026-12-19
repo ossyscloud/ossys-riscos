@@ -164,6 +164,7 @@ static void size_of(uint32_t sprite, uint32_t *w, uint32_t *h) {
 }
 
 int sprite_size(const char *name, uint32_t *w, uint32_t *h) { return sprite_size_in(name, 0, w, h); }
+uint32_t sprite_address(const char *name) { uint32_t a, s; return sprite_find(name, 0, &a, &s) ? 0 : s; }
 int sprite_size_in(const char *name, uint32_t area, uint32_t *w, uint32_t *h) {
   uint32_t a, s;
   if (sprite_find(name, area, &a, &s)) return -1;

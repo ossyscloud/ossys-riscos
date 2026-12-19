@@ -123,6 +123,8 @@ typedef struct {
   int (*deliver)(uint32_t reason, uint8_t *msg, int size, uint32_t to, int32_t icon);
   uint32_t (*report)(uint32_t error, uint32_t flags, const char *title, uint32_t extra);
   void (*busy)(int on);
+  /* The pointer as a picture (red, green, blue, alpha; its hot spot at hx, hy), or the task's own again (rgba 0). */
+  void (*shape)(const uint8_t *rgba, int w, int h, int hx, int hy);
   /* Wimp_TransferBlock to the back end's stand-in task (a RAM transfer into another OSSys program): 0 if taken. */
   int (*transfer)(uint32_t dest, const uint8_t *data, uint32_t n);
 } WimpBackend;
@@ -138,6 +140,7 @@ extern char task_name[64];
 extern uint8_t baricons[MAXBAR][36];  /* the position word, then the icon block */
 extern int nbaricons;
 extern uint32_t menu_tree;            /* the menu shown, or 0 */
+int wimp_autoscrolling(void);         /* Wimp_AutoScroll is on: the pointer is over no window for Pointer_Entering/Leaving */
 extern int menu_win;                  /* a dialogue box opened as a menu */
 extern uint32_t pool, rompool;        /* the Wimp's sprite pool, and RISC OS 5's own sprites */
 extern const uint32_t wimp_palette[16];
@@ -176,6 +179,7 @@ void draw_text(int32_t x, int32_t y, const char *s, int n, uint32_t rgb);  /* th
 void draw_text_sprite(int32_t x, int32_t y, const char *s, int n, uint32_t rgb);  /* the same into the sprite output goes to */
 int draw_sprite(const char *name, int32_t x, int32_t y, int half, uint32_t *w, uint32_t *h);  /* from the pools; 0 if found */
 int sprite_size(const char *name, uint32_t *w, uint32_t *h);   /* OS units; 0 if found */
+uint32_t sprite_address(const char *name);                    /* a sprite of the pools, its header; 0 if none */
 int wimp_pool_has(const char *name);                            /* the Wimp's pools have the sprite (wimp.c) */
 int sprite_size_in(const char *name, uint32_t area, uint32_t *w, uint32_t *h);   /* in an area of the task's (0: the pools) */
 int draw_sprite_in(const char *name, uint32_t area, int32_t x, int32_t y, uint32_t *w, uint32_t *h);

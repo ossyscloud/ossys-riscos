@@ -715,14 +715,15 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
   // Wimp_AutoScroll: the pointer held in the bottom pause zone of a window with work area below what shows. Its state
   // says so; then (no pause) an Open_Window_Request scrolls it down, behind itself so that it stays under the window
   // above it; with Scroll_Requests asked for, one of no direction as scrolling starts and then -3 down; none with the
-  // pointer back in the centre; turned off, the state is 0.
+  // pointer back in the centre; turned off, the state is 0. With the Wimp's pointer routine (1) the pointer is its
+  // vertical autoscroll pointer while it scrolls, and the task's own again when it stops.
   it("scrolls a window while the pointer is held near its edge, Wimp_AutoScroll", () => {
     writeFileSync(join(dir, "auto,fff"), [
       'SYS "Wimp_Initialise",310,&4B534154,"T"', "DIM w% 100,b% 256,a% 32,p% 12:FOR i%=0 TO 96 STEP 4:w%!i%=0:NEXT",
       "w%!0=100:w%!4=100:w%!8=500:w%!12=500:w%!24=-1:w%!28=&80000002:w%!44=-2000:w%!48=400", 'SYS "Wimp_CreateWindow",,w% TO h%',
       "w%!0=600:w%!8=700", 'SYS "Wimp_CreateWindow",,w% TO o%',
       '!b%=h%:SYS "Wimp_GetWindowState",,b%:SYS "Wimp_OpenWindow",,b%:!b%=o%:SYS "Wimp_GetWindowState",,b%:SYS "Wimp_OpenWindow",,b%',
-      "PROCat(300,110):!a%=h%:a%!4=40:a%!8=40:a%!12=40:a%!16=40:a%!20=0:a%!24=0:a%!28=0",
+      "PROCat(300,110):!a%=h%:a%!4=40:a%!8=40:a%!12=40:a%!16=40:a%!20=0:a%!24=1:a%!28=0",
       'SYS "Wimp_AutoScroll",2,a% TO s%:PRINT ;~s%', "PROCpoll(2):PRINT ;b%!24<0;\" \";b%!28=h%",
       'SYS "Wimp_OpenWindow",,b%:!b%=h%:SYS "Wimp_GetWindowState",,b%:PRINT ;b%!28=o%',
       'SYS "Wimp_AutoScroll",6,a%:PROCpoll(10):PRINT ;b%!32;" ";b%!36;:PROCpoll(10):PRINT " ";b%!32;" ";b%!36',
@@ -732,9 +733,11 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
       'DEF PROCat(x%,y%):?p%=3:p%?1=x%:p%?2=x%>>8:p%?3=y%:p%?4=y%>>8:SYS "OS_Word",21,p%:ENDPROC',
       'DEF PROCpoll(e%):REPEAT:SYS "Wimp_Poll",2,b% TO r%:UNTIL r%=e%:ENDPROC', "",
     ].join("\n"));
-    const r = runNative(dir, ["BASIC", "-quit", "$.auto"], { RISCOS_WIMP: "record" });
+    const r = runNative(dir, ["BASIC", "-quit", "$.auto"], { RISCOS_WIMP: "record", RISCOS_WIMP_LOG: join(dir, "auto.log") });
     expect(r.stderr).toBe("");
     expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("22402\n-1 -1\n-1\n0 0 0 -3\nA0806\n0\n0\n");
+    const on = "(the pointer: ptr_autoscrv, 9 x 31, hot spot 4,15)", off = "(the pointer: the task's own again)";
+    expect(readFileSync(join(dir, "auto.log"), "utf8").split("\n").filter((l) => l.includes("(the pointer")).map((l) => l.trim())).toEqual([on, off, on, off]);
   }, 60_000);
 
   // A file found by a path string (OS_File 12, OS_Find with bits 0 and 1 set to 1), as an overlay manager loads its

@@ -399,6 +399,8 @@ static void panes(void) {
   }
 }
 
+static void pointer_of(int i);
+static int busy_on; static uint8_t *shape_rgba;
 static void be_opened(int i, int first) {
   (void)first;
   Win *w = &wins[i]; OWin *o = &ow[i];
@@ -438,6 +440,7 @@ static void be_opened(int i, int first) {
     if (ossys_desktop_wimp_create_canvas_with(desk, t, (uint32_t)sw, (uint32_t)sh, opt, &o->h, &err) != 0) { o->h = 0; wlog("  (no window for &%X)", w->handle); return; }
     ossys_desktop_window_id(o->h, &o->id);
     ossys_desktop_window_set_input(o->h, true, true);
+    if (busy_on || shape_rgba) pointer_of(i);
     /* A click in a RISC OS window raises nothing: the task opens it on top when it wants. */
     if (!o->popup) ossys_desktop_window_set_click_raise(o->h, false);
     o->sw = o->sh = 0; o->surf = 0; o->ew = o->eh = 0;
@@ -1138,7 +1141,22 @@ static uint32_t be_report(uint32_t error, uint32_t flags, const char *title, uin
   return codes[box_answer >= 0 && box_answer < n ? box_answer : 0];
 }
 
-static void be_busy(int on) { for (int i = 0; i < nwins; i++) if (ow[i].h) ossys_desktop_window_set_pointer(ow[i].h, on ? "wait" : ""); }
+/* The pointer over the task's windows: the hourglass while it is busy, else the picture the Wimp set (its autoscroll
+ * pointer), else OSSys's own. */
+static int shape_w, shape_h, shape_hx, shape_hy;
+static void pointer_of(int i) {
+  if (!ow[i].h) return;
+  if (busy_on || !shape_rgba) { ossys_desktop_window_set_pointer(ow[i].h, busy_on ? "wait" : ""); return; }
+  ossys_desktop_pixels_t px = { (uint32_t)shape_w, (uint32_t)shape_h, { shape_rgba, (uint32_t)(shape_w * shape_h * 4) } };
+  ossys_desktop_error_t err;
+  ossys_desktop_window_set_pointer_image(ow[i].h, px, (uint32_t)shape_hx, (uint32_t)shape_hy, &err);
+}
+static void be_busy(int on) { busy_on = on; for (int i = 0; i < nwins; i++) pointer_of(i); }
+static void be_shape(const uint8_t *rgba, int w, int h, int hx, int hy) {
+  free(shape_rgba); shape_rgba = 0;
+  if (rgba && (shape_rgba = malloc((size_t)(w * h * 4)))) { memcpy(shape_rgba, rgba, (size_t)(w * h * 4)); shape_w = w; shape_h = h; shape_hx = hx; shape_hy = hy; }
+  for (int i = 0; i < nwins; i++) pointer_of(i);
+}
 
 /* ------------------------------------------------------------------------------------------------ input */
 
@@ -1272,6 +1290,7 @@ static void take(const ossys_desktop_input_event_t *ie) {
       if (ev->kind == OSSYS_DESKTOP_EVENT_KIND_POINTER_LEAVE && mouse_bounded() && ptr.win == i) { left_win = i; return; }
       if (ev->kind == OSSYS_DESKTOP_EVENT_KIND_POINTER_ENTER && left_win == i) { left_win = -1; return; }
       if (left_win >= 0 && mouse_bounded()) return;               /* (another of its windows, which it cannot reach) */
+      if (wimp_autoscrolling()) { if (ev->kind == OSSYS_DESKTOP_EVENT_KIND_POINTER_LEAVE && ptr.win == i) ptr.win = -1; return; }
       uint8_t b[4]; wrw(b, 0, wins[i].handle);
       wimp_push(ev->kind == OSSYS_DESKTOP_EVENT_KIND_POINTER_ENTER ? 5 : 4, b, 4);
       if (ev->kind == OSSYS_DESKTOP_EVENT_KIND_POINTER_LEAVE && ptr.win == i) ptr.win = -1;
@@ -1506,7 +1525,7 @@ const WimpBackend wimp_ossys_backend = {
   .name = "ossys", .shared_screen = 0, .start = be_start, .opened = be_opened, .closed = be_closed, .retitle = be_retitle,
   .fetch = be_fetch, .present = be_present, .flush = be_flush, .poll = be_poll, .menu = be_menu, .submenu = be_submenu,
   .iconbar = be_iconbar, .pointer = be_pointer, .drag = be_drag, .focus = be_focus, .deliver = be_deliver,
-  .report = be_report, .busy = be_busy, .transfer = be_transfer,
+  .report = be_report, .busy = be_busy, .shape = be_shape, .transfer = be_transfer,
 };
 
 #else
