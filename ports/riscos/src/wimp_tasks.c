@@ -20,7 +20,9 @@
  * A file opened from OSSys's Filer by a RISC OS application (riscos -open) is offered to the running tasks first, as
  * RISC OS's Filer offers a double-clicked file: Message_DataOpen, recorded, to each task in turn; a task that
  * acknowledges it (or answers it) has the file. The process offering it is no task: it listens on <dir>/o<pid>.sock
- * for the message coming back (nobody took it) or a task's word that it did (F_TAKEN). If nobody takes it, each task
+ * for the message coming back (nobody took it) or a task's word that it did (F_TAKEN). A task that has been given it
+ * says so (F_GIVEN), and is then waited for as long as it is there, as RISC OS's Filer waits: it may answer only once it
+ * has loaded the file, after a box of its own has waited for the user. If nobody takes it, each task
  * is asked in turn whether the file's run action, as it is set in that task's process, is a command of a module the
  * process loaded from a file (F_RUN): RISC OS would run the action wherever the file is double-clicked, as its modules
  * are everyone's, and here they are the process's that loaded them (SparkFS's SparkFSFiler_OpenDir is one: SparkFS
@@ -45,7 +47,7 @@ extern char **environ;
 
 #define MAXSLOT 127
 #define MAGIC 0x4B535452u                       /* "RTSK" */
-enum { F_MSG = 1, F_BOUNCE = 2, F_XFER = 3, F_TAKEN = 4, F_RUN = 5, F_RECEIPT_MSG = 6, F_RECEIPT = 7 };
+enum { F_MSG = 1, F_BOUNCE = 2, F_XFER = 3, F_TAKEN = 4, F_RUN = 5, F_RECEIPT_MSG = 6, F_RECEIPT = 7, F_GIVEN = 8 };
 /* A sender that is no task, a process offering a file: OUTSIDE + its pid. */
 #define OUTSIDE 0x10000
 
@@ -356,6 +358,8 @@ void tasks_delivered(const uint8_t *block, uint32_t reason) {
     break;
   }
   p->given = 1;
+  /* (A process offering a file hears that a task has it, and waits for its answer however long it takes.) */
+  if (p->sender >= OUTSIDE) { uint32_t me = (uint32_t)slot; send_frame(p->sender, F_GIVEN, &me, 1, 0, 0); }
 }
 
 void tasks_acked(uint32_t your_ref) {
@@ -567,19 +571,20 @@ void tasks_run_asked(void) {
   }
 }
 
-/* The kind of the next frame that comes to a listening socket within `ms`, or 0. */
-static uint32_t next_kind(int l, int ms) {
+/* The kind of the next frame that comes to a listening socket within `ms`, or 0; its first word in *word. */
+static uint32_t next_kind(int l, int ms, uint32_t *word) {
   struct pollfd pf = { l, POLLIN, 0 };
   if (poll(&pf, 1, ms) <= 0) return 0;
   int c = accept(l, 0, 0); if (c < 0) return 0;
-  uint32_t h[3] = { 0, 0, 0 }; size_t got = 0;
+  uint32_t h[4] = { 0, 0, 0, 0 }; size_t got = 0;
   for (struct pollfd q = { c, POLLIN, 0 }; got < sizeof h && poll(&q, 1, ms) > 0;) {
     ssize_t r = read(c, (uint8_t *)h + got, sizeof h - got);
     if (r <= 0) break;
     got += (size_t)r;
   }
   close(c);
-  return got == sizeof h && h[0] == MAGIC ? h[1] : 0;
+  if (word) *word = h[3];
+  return got >= 3 * sizeof h[0] && h[0] == MAGIC ? h[1] : 0;
 }
 
 int tasks_offer_open(const char *host) {
@@ -612,14 +617,21 @@ int tasks_offer_open(const char *host) {
   memcpy(m + 44, name, nl + 1);
   int taken = 0, sent = 0;
   for (int k = 0; k < c && !sent; k++) sent = !send_msg(all[k], F_MSG, 18, 0, -1, me, all + k + 1, c - k - 1, m, rdw(m, 0));
-  /* (Each task has it at its next poll and passes it on at the one after: a task busy for long is not waited for.) */
-  if (sent) for (uint32_t kind; (kind = next_kind(l, 4000));) { if (kind == F_TAKEN) { taken = 1; break; } if (kind == F_BOUNCE) break; }
+  /* Each task has it at its next poll and passes it on at the one after. A task busy for long before it polls is not
+   * waited for; one that has been given it is, while it is there (a task that ends with it does not answer). */
+  for (int holder = 0; sent;) {
+    uint32_t word = 0, kind = next_kind(l, 4000, &word);
+    if (kind == F_TAKEN) { taken = 1; break; }
+    if (kind == F_BOUNCE) break;
+    if (kind == F_GIVEN) holder = (int)word;
+    else if (!kind && (!holder || !tasks_alive(holder))) break;
+  }
   if (verbose) fprintf(stderr, "[riscos] Message_DataOpen for %s to %d tasks: %s\n", name, c, !sent ? "none reached" : taken ? "taken" : "not taken");
   /* Nobody took it: a task whose run action for it is its module's. */
   for (int k = 0; k < c && !taken; k++) {
     uint32_t head[1] = { (uint32_t)me };
     if (send_frame(all[k], F_RUN, head, 1, (const uint8_t *)name, (uint32_t)nl)) continue;
-    taken = next_kind(l, 2000) == F_TAKEN;
+    taken = next_kind(l, 2000, 0) == F_TAKEN;
   }
   close(l); unlink(a.sun_path);
   for (int k = 0; k <= MAXSLOT; k++) if (outfd[k] >= 0) { close(outfd[k]); outfd[k] = -1; }

@@ -457,7 +457,10 @@ static void be_opened(int i, int first) {
   } else {
     if (sw != o->sw || sh != o->sh) { remake(i, sw, sh); ossys_desktop_window_set_size(o->h, (uint32_t)sw, (uint32_t)sh); }
     if (abs(v.x0 - o->vis.x0) > 1 || abs(v.y1 - o->vis.y1) > 1) { ossys_desktop_window_set_position(o->h, desk_x(v), desk_y(v)); asked_at(o, desk_x(v), desk_y(v)); if (fb_owner == i) fb_owner = -1; }
-    if (wimp_top() == i && !o->top) ossys_desktop_window_raise(o->h);
+    /* (A pane raised raises the window the desktop stacks it with: that window is worked out again first, since the
+       task's stack has changed since. A tool bar opened on top just after its window was opened above it would
+       otherwise raise the window it was last stacked with, another document.) */
+    if (wimp_top() == i && !o->top) { if (o->popup) panes(); ossys_desktop_window_raise(o->h); }
   }
   if (ew != o->ew || eh != o->eh) {
     bool done = false;
