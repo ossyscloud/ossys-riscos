@@ -214,6 +214,7 @@ int module_loaded_command(const char *name);
 int module_file_command(const char *name);             /* of a module loaded from a file */
 int module_has_command(const char *name);              /* loaded or not */
 int module_running(const char *title);                 /* loaded and started (not just known) */
+int module_extent(const char *title, uint32_t *base, uint32_t *len);   /* a loaded module's code; 0 if not loaded */
 int module_file_is26(const char *host);
 extern char modules_dir[1024];
 

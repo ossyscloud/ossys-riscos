@@ -51,6 +51,12 @@ static Mod *by_title(const char *t) {
 }
 
 int module_running(const char *title) { Mod *m = by_title(title); return m && m->base && !m->loading; }
+int module_extent(const char *title, uint32_t *base, uint32_t *len) {
+  Mod *m = by_title(title);
+  if (!m || !m->base) return 0;
+  *base = m->base; *len = m->len;
+  return 1;
+}
 
 /* Reads a module's header from a host buffer: title, SWI chunk and names, commands. */
 static void describe(Mod *m, const uint8_t *d, uint32_t len) {
