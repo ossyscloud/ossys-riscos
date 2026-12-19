@@ -22,6 +22,16 @@ static int last;                    /* the last byte sent */
 static int disabled;                /* VDU 21 */
 static uint8_t queue[16]; static int qwant, qhave;
 
+/* OS_Byte 218: the bytes the VDU queue still wants, as RISC OS keeps them, negated in a byte (0 when it is empty); a
+ * program that passes on VDU output (a task window's) reads it to tell a control code from a parameter. Written 0, the
+ * queue is emptied. */
+uint32_t vdu_queue_byte(uint32_t x, uint32_t y) {
+  uint32_t old = qwant ? (uint32_t)(-(qwant - qhave)) & 0xFF : 0, now = ((old & y) ^ x) & 0xFF;
+  if (now == 0) qwant = 0;
+  else if (now != old) { qwant = 256 - (int)now; qhave = 0; if (qwant > 15) qwant = 15; }
+  return old;
+}
+
 static void out_bytes(const char *s, int n) {
   for (int i = 0; i < n; i++) { if (olen == sizeof obuf) vdu_flush(); obuf[olen++] = s[i]; }
 }
@@ -106,6 +116,7 @@ static void dispatch(uint8_t code) {
 }
 
 void vdu_wrch(uint8_t c) {
+  if (taskwin_on) { taskwin_out(c); return; }   /* (a task window's: to the task showing it) */
   if (qwant) {
     queue[qhave++] = c;
     if (qhave == qwant) { uint8_t code = queue[15]; qwant = 0; if (!disabled) dispatch(code); }
@@ -140,10 +151,14 @@ static int read_byte(int timeout_cs) {
 }
 
 static int from_window;          /* the last key came from the screen's window, already as RISC OS gives it */
+/* Whether what is typed is echoed by the reader: at a terminal's prompt, and in a task window (whose task shows only
+ * what the program writes). */
+static int vdu_echoes(void) { return is_tty_in || taskwin_on; }
 
 static int read_byte_wait(int timeout_cs) {
   from_window = 0;
   if (npending) { int c = pending_in[0]; memmove(pending_in, pending_in + 1, sizeof(int) * (size_t)--npending); return c; }
+  if (taskwin_on) return taskwin_in(timeout_cs);
   vdu_flush();
   if (win_is_open()) {
     /* The window's keys, and the terminal's too: whichever comes first. */
@@ -213,6 +228,7 @@ int vdu_rdch(int timeout_cs) {
 
 static err_t read_line(uint32_t buf, uint32_t max, uint32_t lo, uint32_t hi, uint32_t flags, uint32_t echo_char) {
   uint32_t len = 0;
+  int is_tty_in = vdu_echoes();
   for (;;) {
     int c = vdu_rdch(INT_MAX);
     if (c == 27 && escape_enabled) {
@@ -268,7 +284,14 @@ err_t swi_vdu(uint32_t n) {
       }
       return 0;
     }
-    case 0x31: case 0x36: case 0x37: case 0x45: case 0x56: case 0x5A: case 0x61: case 0x64: case 0x1C: case 0x3F:
+    case 0x45:
+      if (taskwin_on) {                                        /* OS_Plot with the output redirected: as VDU 25 */
+        vdu_wrch(25); vdu_wrch((uint8_t)cpu.r[0]);
+        vdu_wrch((uint8_t)cpu.r[1]); vdu_wrch((uint8_t)(cpu.r[1] >> 8)); vdu_wrch((uint8_t)cpu.r[2]); vdu_wrch((uint8_t)(cpu.r[2] >> 8));
+        return 0;
+      }
+      return swi_screen(n);
+    case 0x31: case 0x36: case 0x37: case 0x56: case 0x5A: case 0x61: case 0x64: case 0x1C: case 0x3F:
     case 0x2F: case 0x32: case 0x65: case 0x2E:
       return swi_screen(n);
     case 0x5D: return 0;

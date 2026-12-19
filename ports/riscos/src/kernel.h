@@ -154,6 +154,14 @@ int sound_wait_ms(void);                  /* how long a wait may sleep before th
 void sound_touch(void);                   /* a sound SWI: the sound system wakes if it has gone quiet */
 void sound_finish(void);                  /* the program's end: what sounds plays out */
 int wimp_task_active(void);                                        /* wimp.c */
+/* taskwin.c: *TaskWindow, a program run as a task whose output and keys go by messages to the task showing it. */
+extern int taskwin_on;
+err_t taskwin_command(const char *tail);
+void taskwin_out(uint8_t c);                   /* every byte OS_WriteC is given, while on */
+int taskwin_in(int timeout_cs);                /* a key: -1 when the time ran out, -2 Escape */
+void taskwin_poll(void);                       /* now and then while the program runs */
+void taskwin_error(const char *msg);
+void taskwin_finished(void);                   /* the command has ended: the prompt, or the task ends */
 int tasks_run_later(const char *command);                          /* wimp_tasks.c: a new task, at the next Wimp_Poll */
 err_t wimp_iconsprites(const char *file);
 int wimp_pool_save(const char *dir);                                /* the pool as PNG files (the build's !Boot runs) */
@@ -213,6 +221,7 @@ extern char modules_dir[1024];
 void vdu_init(void);
 void vdu_end(void);
 void vdu_wrch(uint8_t c);
+uint32_t vdu_queue_byte(uint32_t x, uint32_t y);       /* OS_Byte 218 */
 int vdu_rdch(int timeout_cs);       /* -1 on timeout; 27 for Escape */
 void vdu_flush(void);
 extern volatile int escape_pending;

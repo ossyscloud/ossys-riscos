@@ -681,6 +681,18 @@ void wimp_push(uint32_t reason, const void *b, int n) {
   nqueue++;
 }
 
+int wimp_queue_room(void) { return 64 - nqueue; }
+
+int wimp_take_message(uint32_t *reason, uint8_t block[256]) {
+  for (int k = 0; k < nqueue; k++) if (queue[k].reason >= 17 && queue[k].reason <= 19) {
+    *reason = queue[k].reason; memcpy(block, queue[k].block, 256);
+    memmove(queue + k, queue + k + 1, sizeof queue[0] * (size_t)(nqueue - k - 1)); nqueue--;
+    return 1;
+  }
+  nqueue = 0;                                   /* (nothing else is waited for here) */
+  return 0;
+}
+
 int wimp_which_icon(int i, int32_t x, int32_t y) {
   Win *w = &wins[i];
   int32_t lx = x - win_wx(w), ly = y - win_wy(w);
@@ -1189,7 +1201,7 @@ static err_t send_message(void) {
 /* ------------------------------------------------------------------------------------------------ the SWIs */
 
 /* A task is in the desktop: keys come from the Wimp's events, never from the terminal. */
-int wimp_task_active(void) { return wimp_inited; }
+int wimp_task_active(void) { return wimp_inited && !taskwin_on; }   /* (a task window's program is no task itself) */
 
 err_t swi_wimp(uint32_t n) {
   wimp_setup();

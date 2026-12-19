@@ -243,16 +243,42 @@ static void frame(const uint8_t *p, uint32_t kind, uint32_t len) {
   deliver_here(reason, block, (int)size, sender, route, nroute);
 }
 
+static int has_frame(const Conn *c) {
+  if (c->len < 12) return 0;
+  uint32_t h[3]; memcpy(h, c->buf, 12);
+  return h[0] != MAGIC || c->len >= 12 + (size_t)h[2];
+}
+
+static int take_frames(void) {
+  int taken = 0;
+  for (int k = 0; k < nconns; k++) {
+    Conn *c = &conns[k];
+    if (c->fd < 0) continue;
+    while (c->len >= 12 && wimp_queue_room() >= 2) {
+      uint32_t h[3]; memcpy(h, c->buf, 12);
+      if (h[0] != MAGIC) { c->len = 0; break; }
+      if (c->len < 12 + (size_t)h[2]) break;
+      frame(c->buf + 12, h[1], h[2]);
+      taken++;
+      memmove(c->buf, c->buf + 12 + h[2], c->len - 12 - h[2]); c->len -= 12 + h[2];
+    }
+  }
+  return taken;
+}
+
 int tasks_receive(int timeout_ms) {
   if (slot == 0xF || lfd < 0) {
     if (timeout_ms > 0) { struct timespec t = { 0, (long)timeout_ms * 1000000L }; nanosleep(&t, 0); }
     return 0;
   }
-  int taken = 0;
+  /* Frames are taken into the queue only while it has room; the rest wait, read or unread, so that a task that sends
+   * much (a task window's output) is held back by its socket rather than having its messages lost. */
+  int taken = take_frames();
+  if (wimp_queue_room() < 4) return taken;
   struct pollfd pf[65]; int np = 0;
   pf[np].fd = lfd; pf[np].events = POLLIN; np++;
-  for (int k = 0; k < nconns; k++) { pf[np].fd = conns[k].fd; pf[np].events = POLLIN; np++; }
-  if (poll(pf, (nfds_t)np, timeout_ms) <= 0) return 0;
+  for (int k = 0; k < nconns; k++) { pf[np].fd = conns[k].fd; pf[np].events = has_frame(&conns[k]) ? 0 : POLLIN; np++; }
+  if (poll(pf, (nfds_t)np, taken ? 0 : timeout_ms) <= 0) return taken;
   if (pf[0].revents & POLLIN) for (;;) {
     int c = accept(lfd, 0, 0);
     if (c < 0) break;
@@ -264,18 +290,11 @@ int tasks_receive(int timeout_ms) {
     Conn *c = &conns[k - 1];
     uint8_t tmp[16384];
     ssize_t r = read(c->fd, tmp, sizeof tmp);
-    if (r <= 0) { close(c->fd); free(c->buf); c->fd = -1; continue; }
+    if (r <= 0) { if (!has_frame(c)) { close(c->fd); free(c->buf); c->fd = -1; } continue; }
     if (c->len + (size_t)r > c->cap) { c->cap = (c->len + (size_t)r) * 2; c->buf = realloc(c->buf, c->cap); }
     memcpy(c->buf + c->len, tmp, (size_t)r); c->len += (size_t)r;
-    while (c->len >= 12) {
-      uint32_t h[3]; memcpy(h, c->buf, 12);
-      if (h[0] != MAGIC) { c->len = 0; break; }
-      if (c->len < 12 + (size_t)h[2]) break;
-      frame(c->buf + 12, h[1], h[2]);
-      taken++;
-      memmove(c->buf, c->buf + 12 + h[2], c->len - 12 - h[2]); c->len -= 12 + h[2];
-    }
   }
+  taken += take_frames();
   int j = 0; for (int k = 0; k < nconns; k++) if (conns[k].fd >= 0) conns[j++] = conns[k];
   nconns = j;
   return taken;

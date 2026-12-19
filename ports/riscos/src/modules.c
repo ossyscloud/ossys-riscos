@@ -345,7 +345,7 @@ static err_t ensure_loaded(Mod *m) {
   if (!strcmp(m->title, "WindowManager")) return mkerr(0x101, "WindowManager is the personality's own");
   if (!strcmp(m->title, "SoundDMA")) return mkerr(0x101, "SoundDMA is the personality's own");
   if (!strcmp(m->title, "ADFS")) return mkerr(0x101, "ADFS is the personality's own: its files are the disc");
-  if (!strcmp(m->title, "TaskWindow")) return mkerr(0x101, "TaskWindow needs RISC OS's WindowManager");
+  if (!strcmp(m->title, "TaskWindow")) return mkerr(0x101, "TaskWindow is the personality's own");
   /* Modules with no SWIs are started for those that need them: the ROM's fonts (in ResourceFS) for the FontManager. */
   if (!strcmp(m->title, "FontManager")) module_ensure("ROMFonts");
   uint32_t len; uint8_t *d = read_host(m->file, &len);

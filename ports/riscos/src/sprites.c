@@ -184,6 +184,7 @@ static err_t create(uint32_t area, const char *name, int pal, int w, int h, uint
     uint32_t c = tgt.is_screen && bpp == tgt.log2bpp ? palette_rgb(i) : default_palette_rgb(bpp, i);
     mem_wr32(s + 44 + 8 * i, c); mem_wr32(s + 48 + 8 * i, c);
   }
+  for (uint32_t o = 44 + 8 * npal; o < size; o += 4) mem_wr32(s + o, 0);   /* the image cleared to 0, as RISC OS makes it */
   if (out) *out = s;
   return 0;
 }

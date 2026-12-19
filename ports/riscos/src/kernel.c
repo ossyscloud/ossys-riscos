@@ -38,6 +38,7 @@ const char *start_app;
  * (an applet's !Install run by its application, an application's !Run), in an error box, as RISC OS's Wimp reports
  * an error that ends such a task. */
 static void oneshot_error(err_t e) {
+  if (taskwin_on) { taskwin_error(errmsg(e)); return; }         /* (in a task window: where its output goes) */
   if (started_by_wimp) {
     cpu.r[0] = e; cpu.r[1] = 1; cpu.r[2] = 0;
     if (!swi_call(0x600DFu)) return;                            /* XWimp_ReportError */
@@ -518,6 +519,7 @@ void kernel_poll(Arm *s) {
     uint32_t now = monotonic_cs();
     if (now - last >= 2) { last = now; screen_present(0); win_poll(0); }
   }
+  if (taskwin_on) taskwin_poll();
   if (escape_pending) escape_event();
   if (sound_live) sound_pump(0);
 }
@@ -588,7 +590,7 @@ static err_t os_byte(void) {
       if (a == 229) escape_enabled = osbyte_vars[a] == 0;
       cpu.r[1] = old; cpu.r[2] = osbyte_vars[a + 1]; return 0;
     }
-    case 218: cpu.r[1] = 0; cpu.r[2] = 0; return 0;          /* the VDU queue is always empty */
+    case 218: cpu.r[1] = vdu_queue_byte(x, y); cpu.r[2] = 0; return 0;
     case 220: cpu.r[1] = 27; return 0;
     default:
       if (a >= 166) {
@@ -1489,7 +1491,7 @@ static err_t swi_native(uint32_t num, int *found) {
    * not yet a task (a module loaded by an application's !Run lists the tasks); outside it, RISC OS's TaskManager answers. */
   if ((num & ~63u) == 0x42680u && (wimp_task_active() || in_desktop)) return swi_taskmanager(num);
   if ((num & ~63u) == 0x406C0u && wimp_task_active()) return swi_hourglass(num);  /* Hourglass: the desktop's busy pointer */
-  if (num == 0x43380u) { cpu.r[0] = 0; return 0; }               /* TaskWindow_TaskInfo: a task is never in a task window */
+  if (num == 0x43380u) { cpu.r[0] = taskwin_on && cpu.r[0] == 0; return 0; }   /* TaskWindow_TaskInfo 0: whether the program runs in a task window */
   *found = 0;
   return 0;
 }
@@ -1666,6 +1668,7 @@ int kernel_main(const char *command) {
     arm_set_mode(&cpu, MODE_SVC); reset_stacks();
     err_t e = obey_continue();
     vdu_flush();
+    if (taskwin_on) { if (e) taskwin_error(errmsg(e)); taskwin_finished(); }
     if (oneshot) { if (e) { oneshot_error(e); return 1; } return 0; }
     if (e) { const char *m = errmsg(e); for (const char *p = m; *p; p++) vdu_wrch((uint8_t)*p); vdu_wrch(10); vdu_wrch(13); }
     cli_supervisor();
@@ -1688,6 +1691,7 @@ int kernel_main(const char *command) {
       if (e) { oneshot_error(e); return 1; }
       return 0;
     }
+    if (taskwin_on) { env_defaults(); task_is26 = 0; shim26_reset(); arm_set_mode(&cpu, MODE_SVC); reset_stacks(); taskwin_finished(); }
     if (oneshot) { vdu_flush(); return top_status; }
     env_defaults(); shim26_reset();
   }

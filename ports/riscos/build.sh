@@ -216,7 +216,7 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
       avenv=(RISCOS_CHOICES="$av/choices" RISCOS_SCRAP="$av/scrap" RISCOS_MODULES="$avsys/s/system/System/Modules" RISCOS_ROOT="$av/home" RISCOS_SHADOW_TREE="$avsys/s" RISCOS_APPVARS=)
       if [ -n "${res_run:-}" ]; then cp "$res_run/vars" "$av/vars"; else env "${avenv[@]}" timeout 20 "$native" -vars "$av/vars" Echo >/dev/null 2>&1 || true; fi
       LC_ALL=C sort "$av/vars" > "$av/start"
-      : > "$av/set"; : > "$av/booted"
+      : > "$av/set"; : > "$av/booted"; : > "$av/loaded"
       cp "$av/vars" "$av/vars0"
       app_boots=0 app_failed=0 started=$SECONDS
       while IFS= read -r -d '' app; do
@@ -224,7 +224,7 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
         rel="${app#"$sys/riscos/"}"
         LC_ALL=C sort "$av/vars" > "$av/before"
         pool=$(pool_of "$rel"); mkdir -p "${pool%/*}"
-        env "${avenv[@]}" timeout 10 "$native" -vars "$av/vars" -sprites "$pool" -run "$avsys/s/riscos/$rel/!Boot,feb" >/dev/null 2>&1 || app_failed=$((app_failed + 1))
+        env "${avenv[@]}" timeout 10 "$native" -vars "$av/vars" -loaded "$av/loaded" -sprites "$pool" -run "$avsys/s/riscos/$rel/!Boot,feb" >/dev/null 2>&1 || app_failed=$((app_failed + 1))
         LC_ALL=C sort "$av/vars" | LC_ALL=C comm -13 "$av/before" - | sed "s|^|$rel\t|" >> "$av/set"
         printf '%s\0' "$rel" >> "$av/booted"
         app_boots=$((app_boots + 1))
@@ -254,6 +254,15 @@ if [ "${OSSYS_RISCOS_MODULES:-}" = 1 ]; then
         cp "$av/lazy" "$boot/AppVariables"
         # (Which names it holds, in the file read at every start: a variable not found that it cannot hold reads nothing.)
         "$native" --lazy-filter "$boot/AppVariables" >> "$boot/Variables"
+      fi
+      # And the modules they loaded from their own files (a helper, a replacement for a system command an alias they set
+      # names), as RISC OS keeps them once the Filer has run the !Boot: in !Boot/Modules after the resources' own, known
+      # at every start and loaded when first used. (The first of a title wins.)
+      if [ -s "$av/loaded" ]; then
+        { [ ! -f "$boot/Modules" ] || cat "$boot/Modules"
+          FROM="$avsys/s" TO="$image" awk "$ro_paths"' { print paths($0, ENVIRON["FROM"], ENVIRON["TO"]) }' "$av/loaded"; } \
+          | awk -F '\t' '!seen[$1]++' > "$av/modules"
+        mv "$av/modules" "$boot/Modules"
       fi
       echo "port: riscos: $app_boots applications' !Boot run ($app_failed ended with an error or not in time, $((SECONDS - started)) s): $( [ -f "$av/lazy" ] && wc -l < "$av/lazy" || echo 0) variables when first asked for, $( [ -f "$av/eager" ] && wc -l < "$av/eager" || echo 0) changed at every start, $(cat "$av/dropped") left out"
       if [ -s "$av/clashes" ]; then

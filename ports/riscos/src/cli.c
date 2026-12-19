@@ -715,7 +715,7 @@ static const struct { const char *name; Cmd fn; } commands[] = {
   { "SpoolOn", c_ignore }, { "IconSprites", c_iconsprites }, { "Pointer", c_ignore }, { "Desktop", c_desktop },
   { "Unplug", c_ignore }, { "RMReInit", c_ignore }, { "RMTidy", c_ignore }, { "Filer_Run", c_filer_run },
   { "WimpTask", c_wimptask }, { "Audio", c_audio }, { "Speaker", c_speaker }, { "Stereo", c_stereo }, { "SoundGain", c_ignore },
-  { "Filer_OpenDir", c_filer_opendir }, { "Filer_CloseDir", c_ignore }, { "Filer_Boot", c_filer_boot }, { "ADFS", c_disc_fs },
+  { "TaskWindow", taskwin_command }, { "Filer_OpenDir", c_filer_opendir }, { "Filer_CloseDir", c_ignore }, { "Filer_Boot", c_filer_boot }, { "ADFS", c_disc_fs },
   { 0, 0 },
 };
 

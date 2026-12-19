@@ -432,9 +432,27 @@ static void text_geometry(void) {
 static uint32_t screen_changed[5];
 static int screen_changed_on;
 
+/* The text window, the text cursor and the cells: part of a target's VDU state as the rest of it is. The screen's are
+ * kept while output goes to a sprite, whose own are its save area's, else the whole sprite's in cells of 8 pixels. */
+typedef struct { int tl, tt, tr, tb, cx, cy, cols, rows, cellw, cellh; } TextState;
+static TextState screen_text;
+static TextState text_now(void) { return (TextState){ tl, tt, tr, tb, cx, cy, cols, rows, cellw, cellh }; }
+static int text_set(const TextState *s) {
+  if (s->cols < 1 || s->rows < 1 || s->cellw < 1 || s->cellh < 1 || s->tl < 0 || s->tt < 0 || s->tl > s->tr || s->tt > s->tb
+      || s->tr >= s->cols || s->tb >= s->rows) return 0;
+  tl = s->tl; tt = s->tt; tr = s->tr; tb = s->tb; cols = s->cols; rows = s->rows; cellw = s->cellw; cellh = s->cellh;
+  cx = s->cx < tl || s->cx > tr ? tl : s->cx; cy = s->cy < tt || s->cy > tb ? tt : s->cy;
+  return 1;
+}
+static void text_whole(const Target *t) {
+  TextState s = { 0, 0, 0, 0, 0, 0, t->w / 8 > 0 ? t->w / 8 : 1, t->h / 8 > 0 ? t->h / 8 : 1, 8, 8 };
+  s.tr = s.cols - 1; s.tb = s.rows - 1;
+  text_set(&s);
+}
+
 void target_screen(void) {
   if (tgt.is_screen) return;
-  tgt = screen_tgt; v = screen_vdu;
+  tgt = screen_tgt; v = screen_vdu; text_set(&screen_text);
   mem_write(VDU_ENTRY + 0x100, screen_changed, sizeof screen_changed);
   changed_on = screen_changed_on;
 }
@@ -443,24 +461,31 @@ void target_screen(void) {
  * RISC OS's kernel keeps it: "VOTS" then the state, written when output leaves the sprite; 1 is the kernel's own. */
 #define VOTS 0x53544F56u
 static Vdu mos_save;
+static TextState mos_text;
 static int mos_saved;
 void vdu_save_to(uint32_t area) {
   if (tgt.is_screen || !area) return;
-  if (area == 1) { mos_save = v; mos_saved = 1; return; }
+  TextState t = text_now();
+  if (area == 1) { mos_save = v; mos_text = t; mos_saved = 1; return; }
   uint32_t w = mem_rd32(area);
-  if ((w == 0 || w == VOTS) && mem_write(area + 4, &v, sizeof v)) mem_wr32(area, VOTS);
+  if ((w == 0 || w == VOTS) && mem_write(area + 4, &v, sizeof v) && mem_write(area + 4 + sizeof v, &t, sizeof t)) mem_wr32(area, VOTS);
 }
 static int vdu_saved_in(uint32_t area) {
-  if (area == 1) { if (mos_saved) v = mos_save; return mos_saved; }
-  return area > 1 && mem_rd32(area) == VOTS && mem_read(&v, area + 4, sizeof v);
+  if (area == 1) { if (mos_saved) { v = mos_save; text_set(&mos_text); } return mos_saved; }
+  TextState t;
+  if (area > 1 && mem_rd32(area) == VOTS && mem_read(&v, area + 4, sizeof v) && mem_read(&t, area + 4 + sizeof v, sizeof t)) {
+    if (!text_set(&t)) text_whole(&tgt);
+    return 1;
+  }
+  return 0;
 }
 
 /* Output goes to a sprite or its mask. With a save area that holds its state, that state again; else the defaults,
- * as RISC OS sets them for a save area of 0 or one not yet used: the whole sprite the graphics window, the origin and
- * cursors at 0, the default colours (white on black; in a mask, solid on transparent) and OS_ChangedBox disabled. */
+ * as RISC OS sets them for a save area of 0 or one not yet used: the whole sprite the graphics window and the text
+ * window, the origin and cursors at 0, the default colours (white on black; in a mask, solid on transparent) and OS_ChangedBox disabled. */
 void screen_set_target(const Target *t, uint32_t area) {
   if (tgt.is_screen) {
-    screen_vdu = v;
+    screen_vdu = v; screen_text = text_now();
     mem_read(screen_changed, VDU_ENTRY + 0x100, sizeof screen_changed);
     screen_changed_on = changed_on;
   }
@@ -473,6 +498,7 @@ void screen_set_target(const Target *t, uint32_t area) {
     return;
   }
   vdu_reset_windows();
+  text_whole(&tgt);
   for (int i = 0; i < 3; i++) v.px[i] = v.py[i] = 0;
   v.vdu5 = 0;
   default_colours();
@@ -647,7 +673,7 @@ static void scroll_text(int dir) {
     }
     clear_cells(tl, tt, tr, tt);
   }
-  if (tgt.is_screen) screen_damage(x0, rtop, x1, rbot);
+  note_damage(x0, tgt.h - 1 - rbot, x1, tgt.h - 1 - rtop);   /* (OS_ChangedBox too: the whole window moved) */
 }
 
 static void glyph(uint8_t c, int px, int py, int opaque, uint32_t fg, uint32_t bg, int fgact) {
@@ -1409,13 +1435,13 @@ err_t screen_osbyte(uint32_t a, uint32_t x, uint32_t y, int *handled) {
     case 114: cpu.r[1] = shadow_state ? 0 : 1; shadow_state = x == 0; return 0;   /* the next mode change shadowed: 0 */
     case 117: cpu.r[1] = (v.vdu5 ? 0x20 : 0) | (paged ? 0x04 : 0) | (cursor_on ? 0 : 0x40); return 0;
     case 134: {
-      if (!screen_on) { *handled = 0; return 0; }
+      if (!screen_on && tgt.is_screen) { *handled = 0; return 0; }   /* (the terminal's; a sprite's cursor is its own) */
       cpu.r[1] = (uint32_t)(cx - tl); cpu.r[2] = (uint32_t)(cy - tt); return 0;
     }
     case 135: {
       cpu.r[2] = cur_mode.number >= 0 ? (uint32_t)cur_mode.number : 28;
       cpu.r[1] = 0;
-      if (screen_on) {
+      if (screen_on || !tgt.is_screen) {
         /* The character under the cursor, by matching the cell's pixels against the font. */
         int px, py; cell_origin(cx, cy, &px, &py);
         for (int c = 32; c < 256 && !cpu.r[1]; c++) {
@@ -1430,7 +1456,7 @@ err_t screen_osbyte(uint32_t a, uint32_t x, uint32_t y, int *handled) {
       return 0;
     }
     case 160: cpu.r[1] = vdu_variable(x) & 0xFF; cpu.r[2] = vdu_variable(x) >> 8 & 0xFF; return 0;
-    case 218: cpu.r[1] = 0; cpu.r[2] = 0; return 0;
+    case 218: cpu.r[1] = vdu_queue_byte(x, y); cpu.r[2] = 0; return 0;
     case 121: case 122: {
       /* A keyboard scan: from internal key x (bit 7 set: only that key), or the first key held at or above x. */
       win_poll(0);

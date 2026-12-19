@@ -147,6 +147,8 @@ int wimp_by_handle(uint32_t h);
 void wimp_invalidate(int i, Box b);   /* a window's part to redraw, screen OS units */
 void wimp_expose(Box b);              /* a part of the screen uncovered: what lies under it is redrawn */
 void wimp_push(uint32_t reason, const void *block, int n);
+int wimp_take_message(uint32_t *reason, uint8_t block[256]);  /* the first message waiting taken off the queue; 0 if none */
+int wimp_queue_room(void);            /* events the queue can still take */
 void wimp_key(int code);              /* a key to the caret's owner (writable icons edited here) */
 void wimp_message(uint32_t reason, uint32_t action, const uint32_t *words, int n, uint32_t sender);
 void wimp_input(const BeEvent *e);    /* raw input from a back end turned into the Wimp's events */

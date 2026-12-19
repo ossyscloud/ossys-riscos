@@ -574,6 +574,25 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("port -1 2 0 16 2\nping\nhost 2 4 100007F\nbad 1 &20E09\n");
   }, 60_000);
 
+  // *TaskWindow with a parent: the program is a task of its own that says so (Message_TaskWindow_Ego with the -txt
+  // handle), takes its keys from Message_TaskWindow_Input, sends what it writes as Message_TaskWindow_Output (control
+  // codes left out without -ctrl), knows it is in a task window (TaskWindow_TaskInfo), and with -quit ends with
+  // Message_TaskWindow_Morio.
+  it("runs a program in a task window: its output and keys by messages to and from the task that started it", () => {
+    writeFileSync(join(dir, "twc,fff"), 'SYS "TaskWindow_TaskInfo",0 TO w%:A$=GET$:PRINT ;w%;" got ";A$;:VDU 17,1\n');
+    writeFileSync(join(dir, "tw,fff"), [
+      'DIM b% 256:SYS "Wimp_Initialise",310,&4B534154,"P",0 TO ,t%:o$=""',
+      'SYS "Wimp_StartTask","TaskWindow ""BASIC -quit $.twc"" -name C -task &"+STR$~t%+" -txt &1234 -quit"',
+      'REPEAT:SYS "Wimp_Poll",1,b% TO r%:a%=b%!16', 'IF r%=17 AND a%=&808C2 THEN e%=b%!20:b%!0=28:b%!12=0:b%!16=&808C0:b%!20=1:b%?24=ASC"q":SYS "Wimp_SendMessage",17,b%,b%!4',
+      'IF r%=17 AND a%=&808C1 THEN FOR i%=0 TO b%!20-1:o$+=CHR$(b%?(24+i%)):NEXT', "UNTIL r%=17 AND a%=&808C3",
+      'PRINT ;~e%;" ";o$:SYS "Wimp_CloseDown"', "",
+    ].join("\n"));
+    writeFileSync(join(dir, "tw.script"), "wait 0x808C3 20\n");
+    const r = runNative(dir, ["BASIC", "-quit", "$.tw"], { RISCOS_WIMP: "record", RISCOS_WIMP_SCRIPT: join(dir, "tw.script"), RISCOS_TASKS_DIR: join(dir, "tw-tasks") });
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/Program renumbered\n/g, "")).toBe("1234 1 got q\n");
+  }, 60_000);
+
   // The desktop font: a Font_ call on the current font (handle 0) when none was ever set is given RISC OS 5's desktop
   // font, Homerton.Medium at 12 point, made current, where it would fail with "Undefined font handle"; the Wimp reports
   // the system font (0) unless Configure (here RISCOS_DESKTOP_FONT) chose Homerton.Medium, which CMOS's WimpFont then says.
