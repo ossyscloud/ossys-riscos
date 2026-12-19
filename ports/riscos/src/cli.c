@@ -573,8 +573,7 @@ static err_t c_if(const char *t) {
   for (const char *p = rest - 1; *p; p++) if (!strncasecmp(p, " ELSE ", 6)) { els = p; break; }
   char cmd[1024];
   int is_str; int32_t v; char s[256];
-  char ext[1024]; int l; err_t e = gstrans(ex, ext, sizeof ext, 0x80000000, &l); if (e) return e;
-  e = eval_expression(ext, &is_str, &v, s, sizeof s); if (e) return e;
+  err_t e = eval_expression(ex, &is_str, &v, s, sizeof s); if (e) return e;
   if (v) { size_t k = els ? (els > rest ? (size_t)(els - rest) : 0) : strlen(rest); if (k > 1023) k = 1023; memcpy(cmd, rest, k); cmd[k] = 0; return os_cli(cmd); }
   if (els) return os_cli(els + 6);
   return 0;

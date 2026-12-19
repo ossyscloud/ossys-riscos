@@ -1748,7 +1748,7 @@ err_t swi_wimp(uint32_t n) {
       uint32_t r = cpu.r[0];
       switch (r) {
         /* (Tasks are active, and the desktop is the state, in a task, and in a program the desktop started that is not
-         * one yet: the SharedCLibrary then grows a C program's slot by Wimp_SlotSize as it needs, as Zap's
+         * one yet: the SharedCLibrary then grows a C program's slot by Wimp_SlotSize as it needs, as an editor's
          * configuration program, started in a slot of 256K from its !Run, expects.) */
         case 0: cpu.r[0] = wimp_inited || in_desktop ? 1 : 0; break;
         case 1: cpu.r[0] = 28; break;

@@ -297,11 +297,15 @@ static int atom(Ex *x, Val *v) {
   skip(x);
   const char *p = x->p;
   if (*p == '(') { x->p++; if (!expr(x, v, 0)) return 0; skip(x); if (*x->p != ')') { strcpy(x->err, "Missing )"); return 0; } x->p++; return 1; }
+  /* A string is GSTransed (its <variables> expanded, "" a quote; no | escapes), as RISC OS's evaluator does. */
   if (*p == '"') {
-    int o = 0; p++;
-    while (*p && !(*p == '"' && p[1] != '"') && o < 255) { if (*p == '"') p++; v->s[o++] = *p++; }
+    const char *st = p++;
+    while (*p && !(*p == '"' && p[1] != '"')) p += *p == '"' ? 2 : 1;
     if (*p != '"') { strcpy(x->err, "Missing \""); return 0; }
-    v->s[o] = 0; v->is_str = 1; x->p = p + 1; return 1;
+    char raw[1024]; size_t n = (size_t)(p - st) + 1; if (n > sizeof raw - 1) n = sizeof raw - 1;
+    memcpy(raw, st, n); raw[n] = 0;
+    int len; if (gstrans(raw, v->s, sizeof v->s, 0x40000000, &len)) { strcpy(x->err, "String too long"); return 0; }
+    v->is_str = 1; x->p = p + 1; return 1;
   }
   if (*p == '-') { x->p++; if (!atom(x, v) || v->is_str) { strcpy(x->err, "Type mismatch"); return 0; } v->n = -v->n; return 1; }
   if (*p == '+') { x->p++; return atom(x, v); }
@@ -387,7 +391,26 @@ static int expr(Ex *x, Val *v, int prec) {
 }
 
 err_t eval_expression(const char *e, int *is_string, int32_t *value, char *str, int size) {
-  Ex x = { e, "" }; Val v; memset(&v, 0, sizeof v);
+  /* Outside quoted strings, <variable> is replaced by its value first, as RISC OS's evaluator reads the unquoted parts
+   * with OS_GSRead (no quote or | processing): SetEval Ver <Other$Ver>. A < with no name and > after it stays an
+   * operator. */
+  char pre[1024]; int o = 0, inq = 0;
+  for (const char *p = e; *p && (unsigned char)*p >= 32; p++) {
+    if (o >= (int)sizeof pre - 1) return mkerr(0x1E4, "Buffer overflow");
+    if (*p == '"') inq = !inq;
+    if (!inq && *p == '<') {
+      const char *end = strchr(p + 1, '>');
+      if (end && end > p + 1 && end - p - 1 < 255 && !memchr(p + 1, ' ', (size_t)(end - p - 1)) && !memchr(p + 1, '"', (size_t)(end - p - 1))) {
+        char ref[260]; int n = (int)(end - p) + 1; memcpy(ref, p, (size_t)n); ref[n] = 0;
+        char val[1024]; int len; err_t er = gstrans(ref, val, sizeof val, 0xC0000000, &len); if (er) return er;
+        if (o + len >= (int)sizeof pre) return mkerr(0x1E4, "Buffer overflow");
+        memcpy(pre + o, val, (size_t)len); o += len; p = end; continue;
+      }
+    }
+    pre[o++] = *p;
+  }
+  pre[o] = 0;
+  Ex x = { pre, "" }; Val v; memset(&v, 0, sizeof v);
   if (!expr(&x, &v, 0)) return mkerr(0x1E5, "%s", x.err[0] ? x.err : "Bad expression");
   skip(&x);
   if (*x.p && (unsigned char)*x.p >= 32) return mkerr(0x1E5, "Bad expression");

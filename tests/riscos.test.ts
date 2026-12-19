@@ -699,12 +699,12 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stderr).toBe("");
     expect(r.stdout).toBe("U");
     // And a variable whose name starts with an operator's word (STR, LEN, NOT, VAL) read in an expression as itself,
-    // RIGHT and LEFT, a string compared with a number as a number, an Obey file's own Obey$Dir kept for its next line, and Obey with no file, which ends the file.
+    // RIGHT and LEFT, a string compared with a number as a number, a <variable> outside quotes and inside them expanded in an expression, an Obey file's own Obey$Dir kept for its next line, and Obey with no file, which ends the file.
     writeFileSync(join(dir, "ev,feb"), 'SetEval StrX$Vsn 104\nIf StrX$Vsn < 103 Then Echo old Else Echo new\nIf LEN "abc" = 3 AND NOT 0 Then Echo ops\n' +
-      'Set X$P a.b.Zap.\nIf (X$P RIGHT 5)=".Zap." AND ("abc" LEFT 2)="ab" Then Echo ends\nSetEval X$N 0\nIf X$N = "0" Then Echo as number\nSet Obey$Dir $.elsewhere\nEcho <Obey$Dir>\nIf 1 Then Obey\nEcho not reached\n');
+      'Set X$P a.b.App.\nIf (X$P RIGHT 5)=".App." AND ("abc" LEFT 2)="ab" Then Echo ends\nSetEval X$N 0\nIf X$N = "0" Then Echo as number\nSetEval X$V <StrX$Vsn>+1\nIf "<X$V>" = "105" AND <X$V> > 104 Then Echo expanded\nSet Obey$Dir $.elsewhere\nEcho <Obey$Dir>\nIf 1 Then Obey\nEcho not reached\n');
     const e = runNative(dir, ["Obey", "$.ev"]);
     expect(e.stderr).toBe("");
-    expect(e.stdout).toBe("new\nops\nends\nas number\n$.elsewhere\n");
+    expect(e.stdout).toBe("new\nops\nends\nas number\nexpanded\n$.elsewhere\n");
   });
 
   // The system's tree is read-only: what a program writes there is kept in a shadow beside the choices, and read back
