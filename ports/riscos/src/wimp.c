@@ -354,8 +354,12 @@ static int redraw_next(uint32_t blk) {
   int32_t g[4] = { r.x0, r.y0, r.x1 - 1, r.y1 - 1 };
   vdu_wrch(26);
   vdu_word(24, 4, g);
+  /* RISC OS's Wimp leaves the work area's colours set for each rectangle, in an update as in a redraw: the foreground
+     for what the task draws without choosing a colour, the background for its CLG (white for a window it does not fill). */
   uint8_t bg = w->def[35];
-  if (rfill && bg != 255) { set_wimp_colour(128u | bg); vdu_wrch(16); }
+  set_wimp_colour(w->def[34] & 15);
+  set_wimp_colour(128u | (bg == 255 ? 0 : bg & 15));
+  if (rfill && bg != 255) vdu_wrch(16);
   if (blk) {
     mem_write(blk + 4, w->def, 24);
     mem_wr32(blk + 28, (uint32_t)r.x0); mem_wr32(blk + 32, (uint32_t)r.y0); mem_wr32(blk + 36, (uint32_t)r.x1); mem_wr32(blk + 40, (uint32_t)r.y1);

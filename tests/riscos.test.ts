@@ -382,6 +382,29 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(icon).toBeGreaterThan(20);                                 // the icon's sprite, over the update's fill
   }, 60_000);
 
+  // The work area's colours left set for each rectangle, as RISC OS's Wimp leaves them: a task drawing without choosing
+  // a colour draws in the work area's foreground, and a CLG in an update clears to its background (white for none).
+  it("sets the work area's colours for each rectangle of a redraw and an update", () => {
+    writeFileSync(join(dir, "wc,fff"), [
+      "DIM w% 100,b% 300:FOR i%=0 TO 96 STEP 4:w%!i%=0:NEXT", 'SYS "Wimp_Initialise",310,&4B534154,"T"',
+      "w%!0=200:w%!4=200:w%!8=1000:w%!12=800:w%!24=-1:w%!28=&FF000002:w%!32=&FF0B0207:w%!44=-1000:w%!48=1200",
+      'SYS "Wimp_CreateWindow",,w% TO h%:!b%=h%:SYS "Wimp_GetWindowState",,b%:SYS "Wimp_OpenWindow",,b%',
+      'REPEAT:SYS "Wimp_Poll",0,b% TO r%:IF r%=1 THEN PROCr', "UNTIL r%=0", 'SYS "Wimp_CloseDown":END',
+      'DEF PROCr:SYS "ColourTrans_SetGCOL",&00FF0000,,,0,0:SYS "Wimp_RedrawWindow",,b% TO m%',
+      'WHILE m%:RECTANGLE FILL 200,200,800,600:SYS "Wimp_GetRectangle",,b% TO m%:ENDWHILE',
+      'SYS "ColourTrans_SetGCOL",&00FF0000,,,&80,0:b%!4=0:b%!8=-300:b%!12=200:b%!16=0:SYS "Wimp_UpdateWindow",,b% TO m%',
+      'WHILE m%:CLG:SYS "Wimp_GetRectangle",,b% TO m%:ENDWHILE:ENDPROC', "",
+    ].join("\n"));
+    writeFileSync(join(dir, "wc.script"), "null\nnull\nnull\n");
+    const r = runNative(dir, ["BASIC", "-quit", "$.wc"], { RISCOS_WIMP: "screen", RISCOS_SCREEN_NOWAIT: "1",
+      RISCOS_WIMP_SCRIPT: join(dir, "wc.script"), RISCOS_SCREENSAVE: "$.wcscreen" });
+    expect(r.stderr).toBe("");
+    const px = readFileSync(join(dir, "wcscreen,ff9"));
+    const at = (x: number, y: number) => { const o = 56 + ((767 - (y >> 1)) * 1024 + (x >> 1)) * 4; return [px[o], px[o + 1], px[o + 2]].join(","); };
+    expect(at(800, 500)).toBe("221,0,0");                            // the redraw's fill in the work area's foreground
+    expect(at(300, 600)).toBe("255,255,255");                        // the update's CLG in white, not the task's green
+  }, 60_000);
+
   // What a 26-bit emulator asks of the OS: a processor vector claimed and a data abort taken into it
   // (the fault address in CP15), the HAL through OS_Hardware, the processor's features, the application space limit.
   it("takes a data abort into a claimed processor vector, and answers OS_Hardware, OS_PlatformFeatures and OS_DynamicArea 26", () => {
