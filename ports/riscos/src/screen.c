@@ -1467,19 +1467,20 @@ err_t screen_osbyte(uint32_t a, uint32_t x, uint32_t y, int *handled) {
       return 0;
     }
     case 129:
-      if (y == 0xFF && x >= 0x80) {               /* INKEY(-n): is internal key n-1 down? */
-        win_poll(0);
-        int k = (int)(0xFF - (x & 0xFF));
-        cpu.r[1] = cpu.r[2] = key_held(k) ? 0xFF : 0;
+      /* A negative INKEY is Y with bit 7 set, as the kernel's Osbyte81 has it: X 0 is the OS's identifier (answered by
+       * the kernel's side), X &80 to &FF tests internal key X EOR &FF, X 1 to &7F scans from internal key X EOR &7F.
+       * Y with bit 7 clear is a timed read of a character. */
+      if (!(y & 0x80) || x == 0) { *handled = 0; return 0; }
+      win_poll(0);
+      if (x >= 0x80) {                            /* is internal key X EOR &FF down? C set if so */
+        int down = key_held((int)(x ^ 0xFF));
+        cpu.r[1] = cpu.r[2] = down ? 0xFF : 0;
+        if (down) cpu.cpsr |= PSR_C; else cpu.cpsr &= ~PSR_C;
         return 0;
       }
-      if (y == 0x7F || (y == 0xFF && x < 0x80)) { /* a scan from internal key x */
-        win_poll(0);
-        cpu.r[1] = 0xFF;
-        for (int k = (int)(x & 0x7F); k < 128; k++) if (key_held(k)) { cpu.r[1] = (uint32_t)k; break; }
-        return 0;
-      }
-      *handled = 0; return 0;
+      cpu.r[1] = 0xFF; cpu.cpsr |= PSR_C;           /* a scan: the first key down from X EOR &7F, C clear if one is */
+      for (int k = (int)(x ^ 0x7F); k < 128; k++) if (key_held(k)) { cpu.r[1] = (uint32_t)k; cpu.cpsr &= ~PSR_C; break; }
+      return 0;
     default: *handled = 0; return 0;
   }
   (void)y;

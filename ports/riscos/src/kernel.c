@@ -573,7 +573,7 @@ static err_t os_byte(void) {
       return e;
     }
     case 129: {
-      if (y == 0xFF && x == 0) { cpu.r[1] = 0xAA; cpu.r[2] = 0; return 0; }       /* INKEY(-256): RISC OS 5 */
+      if ((y & 0x80) && (x & 0xFF) == 0) { cpu.r[1] = 0xAA; cpu.r[2] = 0; return 0; }       /* INKEY(-256): RISC OS 5 */
       if (y >= 0x80) { cpu.r[1] = 0; cpu.r[2] = 0; return 0; }                    /* a key scan: none pressed */
       if (wimp_task_active()) { cpu.r[1] = 0xFF; cpu.r[2] = 0xFF; cpu.cpsr |= PSR_C; return 0; }   /* typed ahead: nothing */
       vdu_flush();

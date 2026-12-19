@@ -647,6 +647,17 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("[Tune    ]\n[&456    ]\nshrunk 0\nrefused 1 1\n");
   });
 
+  // OS_Byte 129 with R2 &FF: R1 0 is the OS's identifier, which a program may check before anything else; R1 1 to &7F
+  // a scan of the keys (none down: &FF, C set).
+  it("reads the OS's identifier and scans the keys with OS_Byte 129", () => {
+    writeFileSync(join(dir, "ob,fff"), [
+      'SYS "OS_Byte",129,0,255 TO ,x%,y%:PRINT STR$~x%;" ";y%', 'SYS "OS_Byte",129,&7F,255 TO ,x%;f%:PRINT STR$~x%;" ";f% AND 2', "",
+    ].join("\n"));
+    const r = runNative(dir, ["BASIC", "-quit", "$.ob"]);
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("AA 0\nFF 2\n");
+  });
+
   // A file found by a path string (OS_File 12, OS_Find with bits 0 and 1 set to 1), as an overlay manager loads its
   // segments: each element tried in turn.
   it("loads and opens a file found by a path string", () => {
