@@ -1208,7 +1208,7 @@ static void count_tree(const char *host, int recurse, uint32_t *files, uint32_t 
 
 static err_t os_fscontrol(void) {
   uint32_t r = cpu.r[0];
-  char name[1024]; if (r != 21 && r != 33 && r != 38) mem_str(name, sizeof name, cpu.r[1], 0);
+  char name[1024] = ""; if (r != 18 && r != 21 && r != 33 && r != 38) mem_str(name, sizeof name, cpu.r[1], 0);
   switch (r) {
     case 0: {
       if (!cpu.r[1] || !*name) { snprintf(fs_psd, sizeof fs_psd, "%s", fs_csd); snprintf(fs_csd, sizeof fs_csd, "%s", fs_root); csd_img = 0; return 0; }
@@ -1244,7 +1244,20 @@ static err_t os_fscontrol(void) {
       extern uint32_t hostfs_base, hostfs_pw;
       cpu.r[1] = hostfs_base; cpu.r[2] = mem_rd32(hostfs_pw); return 0;
     }
-    case 18: case 31: { int ok; uint32_t t = type_from_string(name, &ok); if (!ok) return mkerr(0x1E5, "Unknown file type"); cpu.r[2] = t; return 0; }
+    case 18: {                                     /* a file type's name: R2, R3 its eight characters, padded with spaces */
+      uint32_t t = cpu.r[2] & 0xFFF; char var[32], txt[9]; snprintf(var, sizeof var, "File$Type_%03X", t);
+      const char *n = vars_get(var, 1);
+      if (!n || !*n) {
+        /* As RISC OS's FileSwitch: Service_LookupFileType first, then "&xyz" and four spaces. */
+        cpu.r[1] = 0x42; cpu.r[2] = t; service_call(0x42);
+        if (cpu.r[1] == 0) return 0;
+        snprintf(txt, sizeof txt, "&%03X    ", t);
+      } else { int i = 0; for (; i < 8 && n[i]; i++) txt[i] = n[i]; for (; i < 8; i++) txt[i] = ' '; }
+      cpu.r[2] = (uint32_t)(uint8_t)txt[0] | (uint32_t)(uint8_t)txt[1] << 8 | (uint32_t)(uint8_t)txt[2] << 16 | (uint32_t)(uint8_t)txt[3] << 24;
+      cpu.r[3] = (uint32_t)(uint8_t)txt[4] | (uint32_t)(uint8_t)txt[5] << 8 | (uint32_t)(uint8_t)txt[6] << 16 | (uint32_t)(uint8_t)txt[7] << 24;
+      return 0;
+    }
+    case 31: { int ok; uint32_t t = type_from_string(name, &ok); if (!ok) return mkerr(0x1E5, "Unknown file type"); cpu.r[2] = t; return 0; }
     case 21: {
       Handle *h = hget(cpu.r[1]); if (!h) return hclosed();
       if (h->res) { cpu.r[1] = h->data; cpu.r[2] = FS_RES; } else { cpu.r[1] = (uint32_t)h->fd; cpu.r[2] = FS_HOST; }

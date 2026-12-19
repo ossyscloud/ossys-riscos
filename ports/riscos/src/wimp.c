@@ -966,6 +966,8 @@ static void auto_redraws(void) {
   }
 }
 
+static uint32_t last_shown;                                  /* when what was drawn was last shown */
+
 static err_t poll(int idle) {
   uint32_t mask = cpu.r[0], blk = cpu.r[1], until = cpu.r[2], pw = cpu.r[3];
   /* A poll word (mask bit 22, R3 its address): non-zero gives PollWord_NonZero, before the redraws with bit 23 set,
@@ -985,9 +987,22 @@ static err_t poll(int idle) {
     auto_redraws();
     if (pw_first && mem_rd32(pw)) { reason = 13; wrw(b, 0, pw); wrw(b, 4, mem_rd32(pw)); }
     if (reason == 0xFFFFFFFFu && !(mask & 2)) for (int k = 0; k < nstack; k++) { int i = stack[k]; if (wins[i].ninval && !wins[i].held) { reason = 1; wrw(b, 0, wins[i].handle); break; } }
+    /* Messages that keep coming (a task window's output) would hold back the screen and the keyboard, which are
+     * otherwise looked at only when nothing waits: every 20 ms or so they are looked at before the next message. */
+    if (reason == 0xFFFFFFFFu && nqueue && be != &wimp_record_backend && monotonic_cs() - last_shown >= 2) {
+      last_shown = monotonic_cs();
+      caret_show();
+      if (be->flush) be->flush();
+      BeEvent ev; memset(&ev, 0, sizeof ev);
+      int got = 0;
+      while (be->poll && got < 8 && wimp_queue_room() > 2 && be->poll(0, &ev)) { wimp_input(&ev); memset(&ev, 0, sizeof ev); got++; }
+      caret_hide();
+      if (got) continue;
+    }
     if (reason == 0xFFFFFFFFu && nqueue) {
       reason = queue[0].reason; memcpy(b, queue[0].block, 256);
       memmove(queue, queue + 1, sizeof queue[0] * (size_t)--nqueue);
+      if (reason == 17) tasks_dequeued(b);
       if (reason >= 17 && reason <= 18 && !all_msgs && rdw(b, 16) != 0) {
         int wanted = 0; for (int k = 0; k < nmsgs; k++) if (msgs[k] == (uint32_t)rdw(b, 16)) wanted = 1;
         if (!wanted) { wlog("  (message &%X not in the task's list: not delivered)", rdw(b, 16)); if (reason == 18) tasks_delivered(b, reason); continue; }
@@ -1012,11 +1027,13 @@ static err_t poll(int idle) {
         /* What was drawn is shown before a null event too: a task on null events (Paint's pencil, following the
          * pointer while a button is held) would otherwise show nothing until it stopped asking for them. */
         if (be->flush) { caret_show(); be->flush(); }
+        last_shown = monotonic_cs();
         reason = 0;
       }
       else {
         caret_show();
         if (be->flush) be->flush();
+        last_shown = monotonic_cs();
         /* (20 ms at a time; less while sound is made, so that the next fill is not late.) */
         int wait = want_null ? (left > 2 ? 20 : left * 10) : 20;
         if (sound_live) { sound_pump(1); if (wait > sound_wait_ms()) wait = sound_wait_ms(); }

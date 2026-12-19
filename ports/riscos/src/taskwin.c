@@ -34,6 +34,8 @@ static uint8_t in[1024]; static int nin;
 static int skip;                          /* the parameter bytes still to leave out of a control code (without -ctrl) */
 static const uint8_t qlen[32] = { 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 5, 0, 0, 1, 9, 8, 5, 0, 0, 4, 4, 0, 2 };
 
+static void gone(void);
+
 static void send(uint32_t action, const uint8_t *data, int n) {
   uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs); uint32_t psr = cpu.cpsr;
   uint32_t size = (uint32_t)(20 + n + 3) & ~3u;
@@ -41,14 +43,44 @@ static void send(uint32_t action, const uint8_t *data, int n) {
   if (n) mem_write(BLOCK + 20, data, (uint32_t)n);
   cpu.r[0] = 17; cpu.r[1] = BLOCK; cpu.r[2] = parent;
   swi_call(0x400E7);                                               /* Wimp_SendMessage */
+  uint32_t to = cpu.r[2];
   memcpy(cpu.r, regs, sizeof regs); cpu.cpsr = psr;
+  if (!to) gone();                                                 /* (no one to send to: the task showing it is gone) */
 }
+
+/* The task showing the program is gone (killed, its process ended): nothing can be shown or typed, so it ends. */
+static void gone(void) {
+  taskwin_on = 0;
+  swi_call(0x400DD);                                               /* Wimp_CloseDown */
+  vdu_end();
+  exit(0);
+}
+
+/* Now and then while waiting: whether the task showing it is still there. */
+static void check_parent(void) {
+  static uint32_t last;
+  uint32_t now = monotonic_cs();
+  if (now - last < 100) return;
+  last = now;
+  if (!tasks_alive(tasks_owner(parent))) gone();
+}
+
+/* Output goes out with a receipt wanted, and no more than AHEAD messages wait unread by the task showing it: the
+ * program waits for it (taking keys, Escape and orders meanwhile) rather than run ahead of what is shown, as RISC
+ * OS's TaskWindow module holds a task until its output has been passed on. */
+#define AHEAD 4
+static void receive(int ms);
+static void check_parent(void);
+static int ending;                        /* (ending: what is left goes out without waiting) */
 
 static void flush(void) {
   if (!nout) return;
+  while (!ending && tasks_unanswered() >= AHEAD) { check_parent(); receive(20); }
   uint8_t b[4 + OUTMAX]; uint32_t n = (uint32_t)nout; memcpy(b, &n, 4); memcpy(b + 4, out, (size_t)nout);
   nout = 0;
+  tasks_want_receipt = 1;
   send(TW_OUTPUT, b, 4 + (int)n);
+  tasks_want_receipt = 0;
   last_flush = monotonic_cs();
 }
 
@@ -62,6 +94,7 @@ void taskwin_out(uint8_t c) {
 }
 
 static void end_task(void) {
+  ending = 1;
   flush();
   send(TW_MORIO, 0, 0);
   swi_call(0x400DD);                                               /* Wimp_CloseDown */
@@ -112,6 +145,7 @@ int taskwin_in(int timeout_cs) {
     if (escape_pending) return -2;
     if (nin) { int c = in[0]; memmove(in, in + 1, (size_t)--nin); return c; }
     flush();
+    check_parent();
     int32_t left = timeout_cs == INT_MAX ? 200 : (int32_t)(end - monotonic_cs()) * 10;
     if (left <= 0 && timeout_cs != INT_MAX) { receive(0); if (nin || escape_pending) continue; return -1; }
     receive(left > 200 ? 200 : left);

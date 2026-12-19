@@ -433,14 +433,21 @@ volatile int escape_pending;
 int escape_enabled = 1;
 static int escape_flag;
 
+/* The escape handler told the condition's new state, R11 &40 set (or &FF, by OS_Byte 125) or 0 cleared, as RISC OS's
+ * kernel tells it whenever the condition is set, cleared or acknowledged: a program keeping its own flag from it (BASIC)
+ * would otherwise go on seeing an Escape it has already reported. */
+static void escape_handler(uint32_t r11) {
+  uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs); uint32_t flags = cpu.cpsr & 0xF0000000u;
+  cpu.r[11] = r11; cpu.r[12] = env[ENV_ESCAPE].r12;
+  call_arm(env[ENV_ESCAPE].handler, MODE_SVC);
+  memcpy(cpu.r, regs, sizeof regs); arm_set_flags(&cpu, flags);
+}
+
 static void escape_event(void) {
   escape_pending = 0;
   if (!escape_enabled) return;
   escape_flag = 1;
-  uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs); uint32_t flags = cpu.cpsr & 0xF0000000u;
-  cpu.r[11] = 0x40; cpu.r[12] = env[ENV_ESCAPE].r12;
-  call_arm(env[ENV_ESCAPE].handler, MODE_SVC);
-  memcpy(cpu.r, regs, sizeof regs); arm_set_flags(&cpu, flags);
+  escape_handler(0x40);
 }
 
 void kernel_note_escape(void) { escape_event(); }
@@ -554,9 +561,9 @@ static err_t os_byte(void) {
       if (c < 0) { cpu.cpsr |= PSR_C; return 0; }           /* empty */
       cpu.r[2] = (uint32_t)c; cpu.cpsr &= ~PSR_C; return 0;
     }
-    case 124: escape_flag = 0; return 0;
-    case 125: escape_flag = 1; return 0;
-    case 126: cpu.r[1] = escape_flag ? 0xFF : 0; escape_flag = 0; return 0;
+    case 124: escape_flag = 0; escape_handler(0); return 0;
+    case 125: escape_flag = 1; escape_handler(0xFF); return 0;
+    case 126: { int was = escape_flag; escape_flag = 0; escape_handler(0); cpu.r[1] = was ? 0xFF : 0; return 0; }
     case 127: {                                           /* end of file on a handle: OS_Args 5 */
       uint32_t r0 = cpu.r[0], r2 = cpu.r[2];
       cpu.r[0] = 5; cpu.r[1] = x;

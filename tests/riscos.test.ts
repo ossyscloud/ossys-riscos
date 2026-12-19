@@ -632,6 +632,21 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("300 100\n150 150\n500 50\n500 450\n420 420\n579 479\n0 0\n");
   }, 60_000);
 
+  // OS_FSControl 18, a file type's name in eight characters (a variable's, else "&xyz" and spaces); OS_Heap 5 asked to
+  // shrink a heap past what it uses shrinks it that far and fails, R3 the bytes it did shrink by.
+  it("names a file type with OS_FSControl 18, and refuses a heap's shrink past its use", () => {
+    writeFileSync(join(dir, "ft,fff"), [
+      'OSCLI "Set File$Type_123 Tune"', 'SYS "OS_FSControl",18,,&123 TO ,,a%,b%:PRINT "[";FNs(a%);FNs(b%);"]"',
+      'SYS "OS_FSControl",18,,&456 TO ,,a%,b%:PRINT "[";FNs(a%);FNs(b%);"]"',
+      'DIM h% &2000:SYS "OS_Heap",0,h%,,&2000:SYS "OS_Heap",2,h%,,&100',
+      'SYS "XOS_Heap",5,h%,,-&1000 TO ;f%:PRINT "shrunk ";f% AND 1', 'SYS "XOS_Heap",5,h%,,-&1000 TO ,,,r%;f%:PRINT "refused ";f% AND 1;" ";SGN r%',
+      "END", "DEFFNs(w%):=CHR$(w% AND 255)+CHR$(w%>>8 AND 255)+CHR$(w%>>16 AND 255)+CHR$(w%>>>24)", "",
+    ].join("\n"));
+    const r = runNative(dir, ["BASIC", "-quit", "$.ft"]);
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("[Tune    ]\n[&456    ]\nshrunk 0\nrefused 1 1\n");
+  });
+
   // A Utility file (&FFC) run by a name that is no host path, as an application's !Run runs one of its own outside $:
   // loaded by the name it was found by. (STMFD sp!,{lr}; MOV r0,#'U'; SWI OS_WriteC; LDMFD sp!,{pc}.)
   it("runs a Utility file named outside $, and evaluates a variable named like an operator, RIGHT and LEFT", () => {

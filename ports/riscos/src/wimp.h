@@ -207,6 +207,10 @@ int tasks_slot(void);                 /* this task's slot, 0xF when alone */
 int tasks_owner(uint32_t window_or_task); /* the slot a handle belongs to, or -1 */
 int tasks_send(int slot, uint32_t reason, const uint8_t *block, int size, uint32_t to, int32_t icon, const int *route, int nroute);
 int tasks_broadcast(uint32_t reason, const uint8_t *block, int size);
+int tasks_alive(int slot);
+extern int tasks_want_receipt;          /* set while sending a message whose receipt is wanted */
+int tasks_unanswered(void);             /* those messages not yet taken by the task they went to */
+void tasks_dequeued(const uint8_t *block); /* a message taken from the queue: its receipt, if one is wanted */             /* whether the task in a slot is still there */
 int tasks_receive(int timeout_ms);    /* frames waiting into the queue; the number taken */
 void tasks_check_acks(void);          /* recorded messages not acknowledged since the last poll: passed on or bounced */
 void tasks_delivered(const uint8_t *block, uint32_t reason);  /* a message given to the task */

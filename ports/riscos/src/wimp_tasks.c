@@ -45,7 +45,7 @@ extern char **environ;
 
 #define MAXSLOT 127
 #define MAGIC 0x4B535452u                       /* "RTSK" */
-enum { F_MSG = 1, F_BOUNCE = 2, F_XFER = 3, F_TAKEN = 4, F_RUN = 5 };
+enum { F_MSG = 1, F_BOUNCE = 2, F_XFER = 3, F_TAKEN = 4, F_RUN = 5, F_RECEIPT_MSG = 6, F_RECEIPT = 7 };
 /* A sender that is no task, a process offering a file: OUTSIDE + its pid. */
 #define OUTSIDE 0x10000
 
@@ -87,7 +87,7 @@ int tasks_join(void) {
   for (int n = 1; n <= MAXSLOT; n++) {
     struct sockaddr_un a; memset(&a, 0, sizeof a); a.sun_family = AF_UNIX;
     sock_path(n, a.sun_path, sizeof a.sun_path);
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);       /* (none of a task's sockets inherited by the tasks it starts) */
     if (fd < 0) return 0;
     if (bind(fd, (struct sockaddr *)&a, sizeof a) == 0 && listen(fd, 16) == 0) {
       fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
@@ -135,10 +135,21 @@ static int peer(int n) {
   if (n <= MAXSLOT && outfd[n] >= 0) return outfd[n];
   struct sockaddr_un a; memset(&a, 0, sizeof a); a.sun_family = AF_UNIX;
   sock_path(n, a.sun_path, sizeof a.sun_path);
-  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return -1;
   if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) { close(fd); return -1; }
   return n <= MAXSLOT ? (outfd[n] = fd) : fd;               /* (a process offering a file: once, not kept) */
+}
+
+/* Whether the task in a slot is still there: its connection not closed, or a new one made. */
+int tasks_alive(int n) {
+  if (n < 1 || n > MAXSLOT) return 0;
+  if (outfd[n] >= 0) {
+    struct pollfd pf = { outfd[n], POLLIN, 0 };
+    if (poll(&pf, 1, 0) <= 0 || !pf.revents) return 1;          /* (it never writes to this end: anything is its end) */
+    close(outfd[n]); outfd[n] = -1;
+  }
+  return peer(n) >= 0;
 }
 
 static int send_frame(int n, uint32_t kind, const uint32_t *head, int nhead, const uint8_t *data, uint32_t len) {
@@ -173,9 +184,31 @@ static void deliver_here(uint32_t reason, const uint8_t *block, int size, int se
   wimp_push(reason, block, size);
 }
 
+/* Receipts: a message sent with one wanted (tasks_want_receipt) is answered by an F_RECEIPT when the task it went to
+ * takes it from its queue, so that a sender of many (a task window's output) can wait for its reader rather than run
+ * ahead of it. The receiver keeps the my_ref and sender of each until then; the sender counts those not yet answered. */
+int tasks_want_receipt;
+static struct { uint32_t ref; int sender; } receipts[64]; static int nreceipts;
+static int unanswered;
+
+int tasks_unanswered(void) { return unanswered; }
+
+void tasks_dequeued(const uint8_t *block) {
+  uint32_t ref = (uint32_t)rdw(block, 8);
+  for (int k = 0; k < nreceipts; k++) if (receipts[k].ref == ref) {
+    uint32_t r = ref; int to = receipts[k].sender;
+    receipts[k] = receipts[--nreceipts];
+    send_frame(to, F_RECEIPT, &r, 1, 0, 0);
+    return;
+  }
+}
+
 int tasks_send(int n, uint32_t reason, const uint8_t *block, int size, uint32_t to, int32_t icon, const int *route, int nroute) {
   if (n == slot) { deliver_here(reason, block, size, slot, route, nroute); return 0; }
-  return send_msg(n, F_MSG, reason, to, icon, slot, route, nroute, block, size);
+  int receipt = tasks_want_receipt && reason == 17;
+  int e = send_msg(n, receipt ? F_RECEIPT_MSG : F_MSG, reason, to, icon, slot, route, nroute, block, size);
+  if (!e && receipt) unanswered++;
+  return e;
 }
 
 static int list_slots(int *out) {
@@ -232,6 +265,7 @@ static void frame(const uint8_t *p, uint32_t kind, uint32_t len) {
     wlog("  (Wimp_TransferBlock from another task: %u bytes to &%X)", n, dest);
     return;
   }
+  if (kind == F_RECEIPT) { if (unanswered > 0) unanswered--; return; }
   if (len < 24) return;
   uint32_t reason = w[0]; int sender = (int)w[3]; int nroute = (int)w[4];
   if (nroute < 0 || nroute > MAXSLOT || 24u + 4u * (uint32_t)nroute > len) return;
@@ -240,6 +274,7 @@ static void frame(const uint8_t *p, uint32_t kind, uint32_t len) {
   const uint8_t *block = p + 24 + 4 * nroute;
   if (size > 256 || 24u + 4u * (uint32_t)nroute + size > len) return;
   if (kind == F_BOUNCE) { wlog("  (a recorded message came back: no one acknowledged it)"); wimp_push(19, block, (int)size); return; }
+  if (kind == F_RECEIPT_MSG && nreceipts < 64) { receipts[nreceipts].ref = (uint32_t)rdw(block, 8); receipts[nreceipts].sender = sender; nreceipts++; }
   deliver_here(reason, block, (int)size, sender, route, nroute);
 }
 
@@ -282,6 +317,7 @@ int tasks_receive(int timeout_ms) {
   if (pf[0].revents & POLLIN) for (;;) {
     int c = accept(lfd, 0, 0);
     if (c < 0) break;
+    fcntl(c, F_SETFD, FD_CLOEXEC);
     if (nconns == 64) { close(c); continue; }
     conns[nconns++] = (Conn){ c, 0, 0, 0 };
   }

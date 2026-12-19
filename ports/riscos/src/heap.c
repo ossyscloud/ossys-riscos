@@ -113,11 +113,14 @@ err_t swi_heap(void) {
       cpu.r[2] = n; return 0;
     }
     case 5: {
+      /* By whole words, rounded towards 0. Asked to shrink past its high-water mark, it shrinks to that and the call
+       * fails with R3 the bytes it did shrink by (a positive number), as RISC OS's does: a program shrinking a page at a
+       * time stops at that error. */
       int32_t change = (int32_t)cpu.r[3];
-      int64_t end = (int64_t)rd(h, 12) + change;
-      if (end < rd(h, 8)) end = rd(h, 8);
-      cpu.r[3] = (uint32_t)(end - rd(h, 12));
-      wr(h, 12, (uint32_t)end);
+      change = change < 0 ? -(int32_t)((uint32_t)-(int64_t)change & ~3u) : (int32_t)((uint32_t)change & ~3u);
+      uint32_t old = rd(h, 12), base = rd(h, 8);
+      if ((int64_t)old + change < base) { wr(h, 12, base); cpu.r[3] = old - base; return mkerr(0x187, "Can't shrink heap any further"); }
+      wr(h, 12, (uint32_t)((int64_t)old + change)); cpu.r[3] = (uint32_t)change;
       return 0;
     }
     case 6: cpu.r[3] = block_size(h, cpu.r[2]); return 0;
