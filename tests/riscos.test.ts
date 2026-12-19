@@ -647,6 +647,20 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("[Tune    ]\n[&456    ]\nshrunk 0\nrefused 1 1\n");
   });
 
+  // A file found by a path string (OS_File 12, OS_Find with bits 0 and 1 set to 1), as an overlay manager loads its
+  // segments: each element tried in turn.
+  it("loads and opens a file found by a path string", () => {
+    mkdirSync(join(dir, "pseg"), { recursive: true });
+    writeFileSync(join(dir, "pseg", "s1,ffd"), "SEG1");
+    writeFileSync(join(dir, "ps,fff"), [
+      'DIM b% 16:b%!4=0:SYS "OS_File",12,"s1",b%,0,"$.none.,$.pseg." TO t%:PRINT ;t%;" ";CHR$b%?0;CHR$b%?3',
+      'SYS "OS_Find",&4D,"s1","$.none.,$.pseg." TO h%:PRINT CHR$BGET#h%:CLOSE#h%', "",
+    ].join("\n"));
+    const r = runNative(dir, ["BASIC", "-quit", "$.ps"]);
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("1 S1\nS\n");
+  });
+
   // A Utility file (&FFC) run by a name that is no host path, as an application's !Run runs one of its own outside $:
   // loaded by the name it was found by. (STMFD sp!,{lr}; MOV r0,#'U'; SWI OS_WriteC; LDMFD sp!,{pc}.)
   it("runs a Utility file named outside $, and evaluates a variable named like an operator, RIGHT and LEFT", () => {

@@ -651,7 +651,7 @@ static err_t os_find(void) {
   if (path_kind == 1 || path_kind == 2) {
     char pv[256]; mem_str(pv, sizeof pv, cpu.r[2], 0);
     /* A path string (1) or the name of a path variable (2): make a temporary path variable. */
-    if (path_kind == 1) { vars_set("RISCOS$TmpPath", pv, 4); snprintf(full, sizeof full, "RISCOS$Tmp:%s", name); }
+    if (path_kind == 1) { vars_set("RISCOS$Tmp$Path", pv, 4); snprintf(full, sizeof full, "RISCOS$Tmp:%s", name); }
     else snprintf(full, sizeof full, "%s:%s", path_var(pv), name);
   } else snprintf(full, sizeof full, "%s", name);
   int in = (op & 0xC0) == 0x40, out = (op & 0xC0) == 0x80;
@@ -1104,7 +1104,7 @@ static err_t os_file(void) {
     }
     case 5: case 13: case 15: case 17: case 20: case 21: case 22: case 23: {
       char full[1024];
-      if (r == 13 || r == 21) { char p[256]; mem_str(p, sizeof p, cpu.r[4], 0); vars_set("RISCOS$TmpPath", p, 4); snprintf(full, sizeof full, "RISCOS$Tmp:%s", name); }
+      if (r == 13 || r == 21) { char p[256]; mem_str(p, sizeof p, cpu.r[4], 0); vars_set("RISCOS$Tmp$Path", p, 4); snprintf(full, sizeof full, "RISCOS$Tmp:%s", name); }
       else if (r == 15 || r == 22) { char p[256]; mem_str(p, sizeof p, cpu.r[4], 0); snprintf(full, sizeof full, "%s:%s", path_var(p), name); }
       else snprintf(full, sizeof full, "%s", name);
       Obj o; err_t e = resolve(full, &o, 1, 0);
@@ -1114,7 +1114,7 @@ static err_t os_file(void) {
     }
     case 12: case 14: case 16: case 255: {
       char full[1024];
-      if (r == 12) { char p[256]; mem_str(p, sizeof p, cpu.r[4], 0); vars_set("RISCOS$TmpPath", p, 4); snprintf(full, sizeof full, "RISCOS$Tmp:%s", name); }
+      if (r == 12) { char p[256]; mem_str(p, sizeof p, cpu.r[4], 0); vars_set("RISCOS$Tmp$Path", p, 4); snprintf(full, sizeof full, "RISCOS$Tmp:%s", name); }
       else if (r == 14) { char p[256]; mem_str(p, sizeof p, cpu.r[4], 0); snprintf(full, sizeof full, "%s:%s", path_var(p), name); }
       else snprintf(full, sizeof full, "%s", name);
       Obj o; err_t e = resolve(full, &o, 1, 0); if (e) return e;
@@ -1313,7 +1313,7 @@ static err_t os_fscontrol(void) {
       /* R3 names the path variable itself (Run$Path); R4 is the path to use when it is unset. */
       char pv[256] = ""; if (cpu.r[3]) mem_str(pv, sizeof pv, cpu.r[3], 0);
       if (*pv && vars_get(pv, 0)) snprintf(full, sizeof full, "%s:%s", path_var(pv), name);
-      else if (cpu.r[4]) { char p[256]; mem_str(p, sizeof p, cpu.r[4], 0); vars_set("RISCOS$TmpPath", p, 4); snprintf(full, sizeof full, "RISCOS$Tmp:%s", name); }
+      else if (cpu.r[4]) { char p[256]; mem_str(p, sizeof p, cpu.r[4], 0); vars_set("RISCOS$Tmp$Path", p, 4); snprintf(full, sizeof full, "RISCOS$Tmp:%s", name); }
       else snprintf(full, sizeof full, "%s", name);
       char out[2048]; err_t e = canonical(full, out, sizeof out); if (e) return e;
       uint32_t len = (uint32_t)strlen(out);

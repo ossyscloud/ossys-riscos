@@ -44,7 +44,7 @@ void shared_start(void) {
 /* (A name kept per process: never recorded, never taken.) */
 static int own_name(const char *n) {
   static const char *const own[] = { "Obey$Dir", "Sys$ReturnCode", "Sys$RCLimit", "Wimp$State", "Wimp$Scrap", "Wimp$ScrapDir",
-    "Choices$Write", "Choices$Path", "RISCOS$TmpPath", 0 };
+    "Choices$Write", "Choices$Path", "RISCOS$Tmp$Path", 0 };
   for (int i = 0; own[i]; i++) if (!strcasecmp(n, own[i])) return 1;
   return 0;
 }

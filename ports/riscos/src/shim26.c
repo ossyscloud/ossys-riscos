@@ -40,11 +40,21 @@ static uint8_t splits[MAX_VENEERS];          /* the stack-extension entries, aft
 
 /* Two shadow stacks: the user mode's (a program, on its own stack) and the SVC mode's (modules, on the SVC stack),
  * each kept in its stack's order. */
-typedef struct { uint32_t ret, flags, mode, sp, split; } Frame;
+typedef struct { uint32_t ret, flags, mode, sp, split, jmpbuf; } Frame;
 typedef struct { Frame f[512]; int n; } Shadow;
 static Shadow shadow[2];
 
 int shim26_active;
+
+/* setjmp and longjmp (the C library's chunk, entries 130 and 131). A 26-bit client's jmp_buf keeps v1 to v6, then fp,
+ * sp and sl (the old APCS-A order, which the 26-bit library kept), then the PC with its PSR, then f4 to f7; the 32-bit
+ * library's keeps sl, fp and sp in that order, and its setjmp keeps the return address it was given (here our trap).
+ * So a 26-bit client's setjmp is put into its own form on return, and its longjmp is given a copy in the library's
+ * form (its own buffer may be used again). The FP registers lie alike in both. */
+#define SJ_ENTRY      (CHUNK_SLOTS + 130)
+#define LJ_ENTRY      (CHUNK_SLOTS + 131)
+#define JMPBUF_WORDS  22
+static uint32_t lj_copy;                     /* the library's form of the buffer a longjmp was given, in the RMA */
 
 int shim26_is_veneer(uint32_t num) { return num >= VENEER_SWI_BASE && num < VENEER_SWI_BASE + MAX_VENEERS; }
 
@@ -61,7 +71,19 @@ void shim26_call(uint32_t num) {
     err_t e = mkerr(0x1E6, "SWI &%X not known", num);
     raise_error(e, cpu.r[15]);
   }
+  if (k == LJ_ENTRY) {
+    if (!lj_copy) lj_copy = heap_alloc(RMA_BASE, 4 * JMPBUF_WORDS);
+    if (lj_copy) {
+      uint32_t b = cpu.r[0], w[JMPBUF_WORDS];
+      for (int i = 0; i < JMPBUF_WORDS; i++) w[i] = mem_rd32(b + 4u * (uint32_t)i);
+      uint32_t fp = w[6], sp = w[7], sl = w[8];
+      w[6] = sl; w[7] = fp; w[8] = sp;
+      for (int i = 0; i < JMPBUF_WORDS; i++) mem_wr32(lj_copy + 4u * (uint32_t)i, w[i]);
+      cpu.r[0] = lj_copy;
+    }
+  }
   Frame f;
+  f.jmpbuf = k == SJ_ENTRY ? cpu.r[0] : 0;
   f.mode = cpu.cpsr & 0x1F;
   if (arm_is26(&cpu)) { f.ret = cpu.r[14] & PC26_MASK; f.flags = cpu.r[14] & 0xF0000000u; }
   else { f.ret = cpu.r[14]; f.flags = cpu.cpsr & 0xF0000000u; }
@@ -86,6 +108,11 @@ void shim26_return(void) {
   arm_set_mode(&cpu, f.mode);
   arm_set_flags(&cpu, f.flags);
   cpu.r[15] = f.ret;
+  if (f.jmpbuf) {                            /* setjmp: the buffer in the 26-bit library's form (see the top) */
+    uint32_t b = f.jmpbuf, sl = mem_rd32(b + 24), fp = mem_rd32(b + 28), sp = mem_rd32(b + 32);
+    mem_wr32(b + 24, fp); mem_wr32(b + 28, sp); mem_wr32(b + 32, sl);
+    mem_wr32(b + 36, arm_is26(&cpu) ? arm_r15_26(&cpu, f.ret) : f.ret);
+  }
 }
 
 /* The 32-bit library entering 26-bit code (see the top): a program's in the user mode, a module's in SVC mode. Back
@@ -97,7 +124,7 @@ void kernel_enter26(Arm *s) {
        PC's reach) and jumped: the voice's return through it is noted, as a call's, for kernel_leave26. */
     arm_set_mode(s, MODE_IRQ26);
     uint32_t ret = mem_rd32(s->r[13]);
-    if (ret & ~PC26_MASK & ~3u) { Frame f = { ret, s->cpsr & 0xF0000000u, MODE_IRQ, s->r[13], 0 }; push(&shadow[1], f); }
+    if (ret & ~PC26_MASK & ~3u) { Frame f = { ret, s->cpsr & 0xF0000000u, MODE_IRQ, s->r[13], 0, 0 }; push(&shadow[1], f); }
     return;
   }
   int svc = (s->cpsr & 0x1F) == MODE_SVC;
@@ -110,7 +137,7 @@ void kernel_enter26(Arm *s) {
     return;
   }
   if (lr & ~PC26_MASK & ~3u) {                                    /* beyond a 26-bit PC: a call from the library */
-    Frame f = { lr, s->cpsr & 0xF0000000u, svc ? MODE_SVC : MODE_USR, s->r[13], 0 };
+    Frame f = { lr, s->cpsr & 0xF0000000u, svc ? MODE_SVC : MODE_USR, s->r[13], 0, 0 };
     push(&shadow[svc], f);
     s->r[14] = arm_r15_26(s, TRAP_ADDR(TRAP_VENEER_RET));
   } else if (svc && (lr >> PAGE_SHIFT) == (KPAGE >> PAGE_SHIFT)) {
