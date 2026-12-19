@@ -673,6 +673,18 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("[Tune    ]\n[&456    ]\nshrunk 0\nrefused 1 1\n");
   });
 
+  // A canonical name's R5 counts the terminator among the spare bytes: a first call with no buffer gives minus the
+  // name's length, and a program ends the text it read at the buffer's size less R5, on the null (OS_Args 7 alike).
+  it("gives the spare bytes of a canonical name as RISC OS does, OS_FSControl 37 and OS_Args 7", () => {
+    writeFileSync(join(dir, "cn,fff"), [
+      'DIM b% 100:SYS "OS_FSControl",37,"$.cn",0,0,0,0 TO ,,,,,s%:PRINT STR$-s%', 'SYS "OS_FSControl",37,"$.cn",b%,0,0,100 TO ,,,,,s%',
+      'b%?(100-s%)=13:PRINT STR$LEN$b%;" ";$b%', 'f%=OPENIN"$.cn":SYS "OS_Args",7,f%,b%,,,100 TO ,,,,,s%:CLOSE#f%:b%?(100-s%)=13:PRINT STR$LEN$b%', "",
+    ].join("\n"));
+    const r = runNative(dir, ["BASIC", "-quit", "$.cn"]);
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("17\n17 HostFS::Home.$.cn\n17\n");
+  });
+
   // OS_Byte 129 with R2 &FF: R1 0 is the OS's identifier, which a program may check before anything else; R1 1 to &7F
   // a scan of the keys (none down: &FF, C set).
   it("reads the OS's identifier and scans the keys with OS_Byte 129", () => {

@@ -816,8 +816,10 @@ static err_t os_args(void) {
         name[l] = 0;
       }
       uint32_t len = (uint32_t)strlen(name);
+      /* R5: the spare bytes, the terminator's counted among them (so the buffer's size less R5 is the name's length,
+       * and 1 - R5 what a buffer for it needs when it was 0), as for OS_FSControl 37. */
       if (cpu.r[2] && cpu.r[5] > len) mem_write(cpu.r[2], name, len + 1);
-      cpu.r[5] = cpu.r[5] - len - 1;
+      cpu.r[5] = cpu.r[5] - len;
       return 0;
     }
     case 254: cpu.r[0] = h->write ? 0xC0 : 0x40; cpu.r[2] = h->res ? FS_RES : FS_HOST; return 0;
@@ -1317,8 +1319,10 @@ static err_t os_fscontrol(void) {
       else snprintf(full, sizeof full, "%s", name);
       char out[2048]; err_t e = canonical(full, out, sizeof out); if (e) return e;
       uint32_t len = (uint32_t)strlen(out);
+      /* R5: the spare bytes, the terminator's counted among them, as RISC OS gives it: a program puts its own
+       * terminator at the buffer's size less R5 (on the null), and sizes a buffer as 1 - R5 from a first call with 0. */
       if (cpu.r[2] && cpu.r[5] > len) mem_write(cpu.r[2], out, len + 1);
-      cpu.r[5] = cpu.r[5] - len - 1;
+      cpu.r[5] = cpu.r[5] - len;
       return 0;
     }
     case 38: { uint32_t load = cpu.r[2]; cpu.r[2] = (load >> 20) == 0xFFF ? (load >> 8) & 0xFFF : TYPE_UNTYPED; return 0; }
