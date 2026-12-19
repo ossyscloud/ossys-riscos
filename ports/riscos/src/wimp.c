@@ -1220,6 +1220,57 @@ static err_t send_message(void) {
 /* A task is in the desktop: keys come from the Wimp's events, never from the terminal. */
 int wimp_task_active(void) { return wimp_inited && !taskwin_on; }   /* (a task window's program is no task itself) */
 
+/* Wimp_Extend 11, the furniture's sizes, in the block RISC OS 5's Wimp fills (`extend_getborderinfo` in its
+ * s/NewSWIs): +0 the window (0 for any), then the borders (left, bottom, right, top), the back, close, title-bar gap,
+ * title, gap, iconise and toggle-size icons' widths and the toggle's height, the vertical bar's gap, up arrow, well,
+ * down arrow and gap, the adjust-size icon's height and width, then the horizontal bar's gap, right arrow, well, left
+ * arrow and gap. Programs size their own panes from it (an editor's status line from the adjust icon's height). */
+static void extend_furniture(uint32_t blk) {
+  enum { DX = 2, BAR = 40 };                         /* this Wimp's border, and its title and scroll bars' thickness */
+  int i = wimp_by_handle(mem_rd32(blk));
+  int32_t b[24]; memset(b, 0, sizeof b);
+  b[0] = (int32_t)mem_rd32(blk);
+  uint32_t f; int32_t x1, y1, x0; int child;
+  if (i >= 0) {
+    Box o = wimp_outline(i), v = win_visible(&wins[i]);
+    b[1] = v.x0 - o.x0; b[2] = v.y0 - o.y0; b[3] = o.x1 - v.x1; b[4] = o.y1 - v.y1;
+    x1 = x0 = o.x1 - o.x0; y1 = o.y1 - o.y0;
+    f = win_flags(&wins[i]);
+    if (!(f & 0x80000000u)) {                        /* old-style flags: a title bar has all its icons, as RISC OS has */
+      uint32_t n = 0;
+      if (f & 1) n |= 0x0F000000u;
+      if (f & 4) n |= 0x30000000u;
+      if (f & 8) n |= 0x60000000u;
+      f = n;
+    }
+    child = wins[i].nest_in != 0;
+  } else {
+    b[1] = DX; b[2] = BAR + DX; b[3] = BAR + DX; b[4] = BAR + DX;
+    x1 = y1 = x0 = 0x200; f = 0x7F000000u; child = 0;
+  }
+  b[5] = f & (1u << 24) ? BAR : 0; x1 -= b[5];
+  b[6] = f & (1u << 25) ? BAR : 0; x1 -= b[6];
+  b[10] = (f & (1u << 25)) && !child ? BAR : 0; x1 -= b[10];
+  if (f & (1u << 27)) { b[11] = BAR; b[12] = BAR; x1 -= BAR; y1 -= BAR; }
+  b[8] = f & (1u << 26) ? x1 : 0;
+  int vs = (f & (1u << 28)) != 0, hs = (f & (1u << 30)) != 0;
+  if ((vs && hs) || (f & (1u << 29))) { b[18] = BAR; b[19] = BAR; y1 -= BAR; x0 -= BAR; }
+  if (vs) {
+    int32_t dn = BAR, up = BAR;
+    if (y1 <= 0) dn = up = 0;
+    else if (y1 < up + dn) { dn = y1 / 2; up = y1 - dn; }
+    b[14] = up; b[15] = y1 - up - dn; b[16] = dn;
+  }
+  if (hs) {
+    int32_t l = BAR, r = BAR;
+    if (x0 <= 0) l = r = 0;
+    else if (x0 < l + r) { l = x0 / 2; r = x0 - l; }
+    b[21] = r; b[22] = x0 - l - r; b[23] = l;
+  }
+  for (int k = 1; k < 24; k++) mem_wr32(blk + 4u * (uint32_t)k, (uint32_t)b[k]);
+  wlog("Wimp_Extend 11 &%X -> %d,%d,%d,%d", (uint32_t)b[0], b[1], b[2], b[3], b[4]);
+}
+
 err_t swi_wimp(uint32_t n) {
   wimp_setup();
   uint32_t k = n & 63;
@@ -1767,14 +1818,7 @@ err_t swi_wimp(uint32_t n) {
       return 0;
     }
     case 59: {                                                    /* Extend */
-      if (cpu.r[0] == 11) {                                       /* the furniture's sizes: left, bottom, right, top */
-        int i = wimp_by_handle(mem_rd32(cpu.r[1]));
-        Box o = i >= 0 ? wimp_outline(i) : (Box){ -2, -42, 42, 42 }, v = i >= 0 ? win_visible(&wins[i]) : (Box){ 0, 0, 0, 0 };
-        mem_wr32(cpu.r[1] + 4, (uint32_t)(v.x0 - o.x0)); mem_wr32(cpu.r[1] + 8, (uint32_t)(v.y0 - o.y0));
-        mem_wr32(cpu.r[1] + 12, (uint32_t)(o.x1 - v.x1)); mem_wr32(cpu.r[1] + 16, (uint32_t)(o.y1 - v.y1));
-        wlog("Wimp_Extend 11 &%X -> %d,%d,%d,%d", mem_rd32(cpu.r[1]), v.x0 - o.x0, v.y0 - o.y0, o.x1 - v.x1, o.y1 - v.y1);
-        return 0;
-      }
+      if (cpu.r[0] == 11) { extend_furniture(cpu.r[1]); return 0; }
       wlog("Wimp_Extend r0=&%X r1=&%X r2=&%X r3=&%X (not answered)", cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]);
       return 0;
     }

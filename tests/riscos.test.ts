@@ -658,6 +658,22 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("AA 0\nFF 2\n");
   });
 
+  // Wimp_Extend 11 fills the whole furniture block RISC OS 5's Wimp fills, not only the borders: a program sizes its
+  // own panes from the later words (here the adjust-size icon's height, +72, which was left as the stack held it).
+  it("gives the whole furniture block with Wimp_Extend 11", () => {
+    writeFileSync(join(dir, "fx,fff"), [
+      'DIM b% 96:FOR i%=0 TO 92 STEP 4:b%!i%=-1:NEXT:b%!0=0:SYS "Wimp_Extend",11,b%',
+      'FOR i%=4 TO 92 STEP 4:PRINT ;b%!i%;" ";:NEXT:PRINT', "",
+    ].join("\n"));
+    const r = runNative(dir, ["BASIC", "-quit", "$.fx"]);
+    expect(r.stderr).toBe("");
+    const w = r.stdout.replace(/Program renumbered\n/, "").trim().split(" ").map(Number);
+    expect(w).toHaveLength(23);
+    expect(w.slice(0, 4)).toEqual([2, 42, 42, 42]);
+    expect(w[17]).toBe(40);
+    expect(w.every((x) => x >= 0)).toBe(true);
+  });
+
   // A file found by a path string (OS_File 12, OS_Find with bits 0 and 1 set to 1), as an overlay manager loads its
   // segments: each element tried in turn.
   it("loads and opens a file found by a path string", () => {
