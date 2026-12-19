@@ -89,6 +89,18 @@ static uint32_t parse_size(const char *s) {
   return (uint32_t)v;
 }
 
+/* A name given in the host's form, a host path (/a/b/!App) or a host directory's name with slashes (Unix:/a/b/!App),
+ * as the canonical RISC OS name of the object, as OS_FSControl 37 gives it ($ under the root, else Unix:/a.b.!App):
+ * components with a '.' before the leaf, so that ".!Run" after it names a file inside and a program finds the leaf
+ * after the last '.'. 0 (out untouched) for any other name, or one that is not there. */
+static int host_form_canonical(const char *name, char *out, int size) {
+  if (name[0] != '/' && strncasecmp(name, "Unix:", 5)) return 0;
+  char host[2048], ro[1100];
+  if (fs_resolve(name, host, sizeof host, 0, 1)) return 0;
+  fs_ro_name(host, ro, sizeof ro);
+  return !fs_canonical(ro, out, size);
+}
+
 err_t cli_run_file(const char *name, const char *tail) {
   char full[1024]; snprintf(full, sizeof full, "%s", name);
   char host[2048]; uint32_t type;
@@ -108,7 +120,10 @@ err_t cli_run_file(const char *name, const char *tail) {
   }
   if (type == 0x1000) {
     /* An application directory runs its !Run. */
-    char r[1100]; snprintf(r, sizeof r, "%s.!Run", name);
+    /* (A host path, /a/b/!App, is canonicalised first, so that ".!Run" after it names the file inside.) */
+    char r[1100], canon[1024];
+    if (host_form_canonical(name, canon, sizeof canon)) name = canon;
+    snprintf(r, sizeof r, "%s.!Run", name);
     const char *leaf = strrchr(host, is_res ? '.' : '/');
     if (leaf && leaf[1] == '!') return cli_run_file(r, tail);
     return mkerr(0xB5, "'%s' is a directory", name);
@@ -382,7 +397,10 @@ static err_t obey(const char *tail) {
   uint8_t *text; uint32_t len; err_t e = fs_read_all(name, &text, &len); if (e) return e;
   ObeyFrame *f = &obey_stack[obey_depth];
   f->text = text; f->len = len; f->at = 0; f->verbose = verbose_obey;
-  /* Obey$Dir: the file's directory, as a RISC OS name. */
+  /* Obey$Dir: the file's directory, as a RISC OS name (one given in the host's form canonicalised first, as RISC OS's
+   * Obey$Dir always is: an application's !Run sets its <App>$Dir from it). */
+  char canon[1024];
+  if (host_form_canonical(name, canon, sizeof canon)) snprintf(name, sizeof name, "%s", canon);
   snprintf(f->dir, sizeof f->dir, "%s", name);
   char *dot = strrchr(f->dir, '.'); if (dot) *dot = 0; else snprintf(f->dir, sizeof f->dir, "@");
   snprintf(f->args, sizeof f->args, "%s", rest);   /* %0 is the first parameter after the file's name */
@@ -420,7 +438,7 @@ static err_t c_filer_run(const char *t) {
   char n[1024], x[1024], canon[1100], line[2300]; const char *r = split(t, n, sizeof n);
   int l; err_t e = gstrans(n, x, sizeof x - 1, 0x80000000, &l); if (e) return e;
   x[l] = 0;
-  e = fs_canonical(x, canon, sizeof canon); if (e) return e;
+  if (!host_form_canonical(x, canon, sizeof canon)) { e = fs_canonical(x, canon, sizeof canon); if (e) return e; }
   snprintf(line, sizeof line, "Run %s %s", canon, r);
   if (!tasks_run_later(line)) return mkerr(0x1E6, "%s could not be started", canon);
   return 0;

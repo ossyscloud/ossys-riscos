@@ -311,7 +311,10 @@ describe.skipIf(!haveGcc || !haveModules)("26-bit modules (built natively)", () 
       try {
         mkdirSync(join(out, "!Ap"));
         writeFileSync(join(out, "!Ap", "!Run,feb"), "Echo <Obey$Dir>\n");
-        expect(runNative(dir, ["-run", join(out, "!Ap", "!Run,feb")]).stdout).toBe(`Unix:/${join(out, "!Ap").slice(1).split("/").join(".")}\n`);
+        const ro = `Unix:/${join(out, "!Ap").slice(1).split("/").join(".")}\n`;
+        expect(runNative(dir, ["-run", join(out, "!Ap", "!Run,feb")]).stdout).toBe(ro);
+        // Run with the host's slashes (Unix:/a/b/!Ap) canonicalises it so too, as OS_FSControl 37 does.
+        expect(runNative(dir, ["Run", `Unix:${join(out, "!Ap")}`]).stdout).toBe(ro);
       } finally {
         rmSync(out, { recursive: true, force: true });
       }
