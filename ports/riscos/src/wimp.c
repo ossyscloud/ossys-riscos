@@ -198,7 +198,7 @@ static void stack_remove(int i) {
 /* Places a window in the stack as "behind" says: -1 the top, -2 the bottom, -3 where it is, else under that window. */
 static void stack_place(int i, int32_t behind) {
   int was = 0; for (int k = 0; k < nstack; k++) if (stack[k] == i) was = 1;
-  if (was && behind == -3) return;
+  if (was && (behind == -3 || (behind != -1 && behind != -2 && wimp_by_handle((uint32_t)behind) == i))) return;   /* (behind itself: where it is) */
   stack_remove(i);
   int at = 0;
   if (behind == -2) at = nstack;
@@ -970,6 +970,173 @@ static void auto_redraws(void) {
   }
 }
 
+/* Wimp_AutoScroll: while a task drags in one of its windows, the Wimp scrolls the window when the pointer is held near
+ * its edge, as RISC OS 5's Wimp does. R0 bit 0 horizontal, bit 1 vertical, bit 2 Scroll_Request rather than
+ * Open_Window_Request, bit 7 read the state; R1 a block: the window, the pause zones' sizes (left, bottom, right, top),
+ * the pause in cs (0 none, -1 the default), a pointer routine (0 none, 1 the Wimp's) and its workspace. The state's
+ * status bits: 8 scrolling, 9 the pointer outside the visible area, 10 in a pause zone, 11 in the centre, 12-15 left
+ * of, below, right of, above the centre, 16-19 work area left, below, right, above what is visible. At each poll the
+ * pointer is looked at: leaving the centre for a pause zone starts the pause (restarted while the pointer moves), and
+ * when it ends, or at once without a pause, scrolling starts; it goes on every 8 cs at least, the window scrolled by
+ * how far the pointer is past the centre's edge times the time since the last step, over 32, by an Open_Window_
+ * Request with the new scroll offsets (or by a Scroll_Request of 3 or -3 for each direction to scroll); the pointer
+ * back in the centre stops it. */
+#define AS_DEFAULT_PAUSE 50             /* cs: the configured drag delay, half a second */
+#define AS_DELAY 8                      /* cs between steps at the least */
+static struct {
+  uint32_t state, handle, rout, ws;
+  int32_t pz[4], pause;
+  int scrolling, pausing;
+  uint32_t next_t, last_t;
+  int32_t last_x, last_y;
+} as;
+
+static Box as_centre(int i) {
+  int32_t z[4]; for (int k = 0; k < 4; k++) z[k] = as.pz[k] < 0 ? 0 : as.pz[k];
+  if ((as.state & 3) == 2) z[0] = z[2] = 0;           /* (vertical only: no pause zones at the sides) */
+  if ((as.state & 3) == 1) z[1] = z[3] = 0;
+  Box v = win_visible(&wins[i]);
+  Box c = { v.x0 + z[0], v.y0 + z[1], v.x1 - z[2], v.y1 - z[3] };
+  if (c.x1 < c.x0) c.x0 = c.x1 = (c.x0 + c.x1) / 2;
+  if (c.y1 < c.y0) c.y0 = c.y1 = (c.y0 + c.y1) / 2;
+  return c;
+}
+
+/* The status bits from the pointer and the window now. */
+static void as_status(void) {
+  int i = wimp_by_handle(as.handle);
+  if (!(as.state & 3) || i < 0 || !wins[i].open) { as.state = 0; as.scrolling = as.pausing = 0; return; }
+  uint32_t s = as.state & ~0xFFF00u;
+  int32_t x = mouse_x, y = mouse_y;
+  Box v = win_visible(&wins[i]), c = as_centre(i);
+  if (x < v.x0 || x > v.x1 - 1 || y < v.y0 || y > v.y1 - 1) s |= 0x200;
+  else if (x < c.x0 || x > c.x1 - 1 || y < c.y0 || y > c.y1 - 1) s |= 0x400;
+  else { s |= 0x800; as.scrolling = as.pausing = 0; }
+  if (as.scrolling) s |= 0x100;
+  if (x < c.x0) s |= 0x1000;
+  if (y < c.y0) s |= 0x2000;
+  if (x > c.x1 - 1) s |= 0x4000;
+  if (y > c.y1 - 1) s |= 0x8000;
+  /* The visible area in work area co-ordinates, against the extent. */
+  int32_t sx = rdw(wins[i].def, 16), sy = rdw(wins[i].def, 20);
+  int32_t wx0 = sx, wx1 = sx + (v.x1 - v.x0), wy1 = sy, wy0 = sy - (v.y1 - v.y0);
+  const uint8_t *d = wins[i].def;
+  if (wx0 > rdw(d, 40)) s |= 0x10000;
+  if (wy0 > rdw(d, 44)) s |= 0x20000;
+  if (wx1 < rdw(d, 48)) s |= 0x40000;
+  if (wy1 < rdw(d, 52)) s |= 0x80000;
+  if ((s & 3) == 2) s &= ~0x50000u;                   /* (the directions not asked for) */
+  if ((s & 3) == 1) s &= ~0xA0000u;
+  as.state = s;
+}
+
+/* A new state: the pointer routine is called when it changes (R0 the new, R1 the old). */
+static void as_update(uint32_t s) {
+  uint32_t old = as.state;
+  as.state = s;
+  as_status();
+  if (as.state == old || as.rout < 0x8000) return;
+  uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs); uint32_t psr = cpu.cpsr;
+  cpu.r[0] = as.state; cpu.r[1] = old; cpu.r[12] = as.ws;
+  call_arm(as.rout, MODE_SVC);
+  memcpy(cpu.r, regs, sizeof regs); cpu.cpsr = psr;
+}
+
+static err_t autoscroll_swi(void) {
+  uint32_t f = cpu.r[0], blk = cpu.r[1];
+  if (f & 0x80) {                                     /* read */
+    if (blk < 0x8000) return mkerr(0x28A, "Bad pointer in R1");
+    as_status();
+    cpu.r[0] = as.state;
+    if (as.state & 3) {
+      mem_wr32(blk, as.handle);
+      for (int k = 0; k < 4; k++) mem_wr32(blk + 4 + 4 * k, (uint32_t)as.pz[k]);
+      mem_wr32(blk + 20, (uint32_t)as.pause); mem_wr32(blk + 24, as.rout); mem_wr32(blk + 28, as.ws);
+    }
+    return 0;
+  }
+  if (!wimp_inited) return mkerr(0x280, "Wimp_AutoScroll: not a Wimp task");
+  uint32_t h = as.handle; int32_t pz[4] = { 0, 0, 0, 0 }, pause = 0; uint32_t rout = 0, ws = 0;
+  if (f & 3) {
+    if (blk < 0x8000) return mkerr(0x28A, "Bad pointer in R1");
+    h = mem_rd32(blk);
+    if (wimp_by_handle(h) < 0) return bad_window(h);
+    for (int k = 0; k < 4; k++) pz[k] = (int32_t)mem_rd32(blk + 4 + 4 * k);
+    pause = (int32_t)mem_rd32(blk + 20); rout = mem_rd32(blk + 24); ws = mem_rd32(blk + 28);
+  }
+  as_update(0);                                       /* (any autoscroll there was, off) */
+  as.handle = h; memcpy(as.pz, pz, sizeof pz);
+  as.pause = pause == -1 ? AS_DEFAULT_PAUSE : pause;
+  as.rout = rout >= 0x8000 ? rout : 0; as.ws = ws;   /* (the Wimp's own routine, 1, changes the pointer's shape: not here) */
+  as_update(f & 7);
+  wlog("Wimp_AutoScroll &%X window &%X zones %d,%d,%d,%d pause %d -> &%X", f, h, pz[0], pz[1], pz[2], pz[3], pause, as.state);
+  cpu.r[0] = as.state;
+  return 0;
+}
+
+/* At each poll while autoscrolling: whether to scroll now, and the event that does it (2 or 10, its block in b; none
+ * else). The block names the window itself as the one it is behind, so it stays where it is in the stack. */
+static uint32_t as_poll(uint8_t b[256]) {
+  const uint32_t none = 0xFFFFFFFFu;
+  as_update(as.state);
+  int i = wimp_by_handle(as.handle);
+  if (!(as.state & 3) || i < 0) return none;
+  Win *w = &wins[i];
+  uint32_t now = monotonic_cs();
+  wrw(b, 0, w->handle); memcpy(b + 4, w->def, 24); wrw(b, 28, w->handle);
+  if (!as.scrolling) {
+    if (as.pausing) {
+      if (!(as.state & 0x400)) { as.pausing = 0; return none; }
+      if (mouse_x != as.last_x || mouse_y != as.last_y) { as.next_t = now + (uint32_t)as.pause; as.last_x = mouse_x; as.last_y = mouse_y; return none; }
+      if ((int32_t)(now - as.next_t) < 0) return none;
+    } else {
+      if (as.state & 0x800) return none;
+      if (as.pause) {
+        if (as.state & 0x200) return none;
+        as.next_t = now + (uint32_t)as.pause; as.last_x = mouse_x; as.last_y = mouse_y; as.pausing = 1;
+        return none;
+      }
+    }
+    as.scrolling = 1; as.pausing = 0;
+    as_update(as.state);
+    as.last_t = now; as.next_t = now + AS_DELAY;
+    if (!(as.state & 4)) return none;
+    wrw(b, 32, 0); wrw(b, 36, 0);                     /* (a Scroll_Request of no direction: scrolling starts) */
+    return 10;
+  }
+  if ((int32_t)(now - as.next_t) < 0) return none;
+  int32_t dt = (int32_t)(now - as.last_t);
+  as.last_t = now; as.next_t = now + AS_DELAY;
+  uint32_t s = as.state & (as.state << 4);            /* (the directions there is room in that the pointer is towards) */
+  if (as.state & 4) {
+    int32_t dx = 0, dy = 0;
+    if (s & 0x10000) dx = -3;
+    if (s & 0x20000) dy = -3;
+    if (s & 0x40000) dx = 3;
+    if (s & 0x80000) dy = 3;
+    wrw(b, 32, (uint32_t)dx); wrw(b, 36, (uint32_t)dy);
+    return 10;
+  }
+  if (!(s & 0xF0000)) return none;
+  Box c = as_centre(i);
+  c.x1 -= 2; c.y1 -= 2;                               /* (inclusive, by a pixel) */
+  int32_t sx = rdw(w->def, 16), sy = rdw(w->def, 20);
+  if (s & 0x50000) {
+    int32_t d = mouse_x - ((s & 0x10000) ? c.x0 : c.x1);
+    d = (d * dt) >> 5;
+    if (d >= 0) d += 2;                               /* (against the rounding down when the window is opened) */
+    sx += d;
+  }
+  if (s & 0xA0000) {
+    int32_t d = mouse_y - ((s & 0x20000) ? c.y0 : c.y1);
+    d = (d * dt) >> 5;
+    if (d >= 0) d += 2;
+    sy += d;
+  }
+  wrw(b, 20, (uint32_t)sx); wrw(b, 24, (uint32_t)sy);
+  return 2;
+}
+
 static uint32_t last_shown;                                  /* when what was drawn was last shown */
 
 static err_t poll(int idle) {
@@ -1012,6 +1179,7 @@ static err_t poll(int idle) {
         if (!wanted) { wlog("  (message &%X not in the task's list: not delivered)", rdw(b, 16)); if (reason == 18) tasks_delivered(b, reason); continue; }
       }
     }
+    if (reason == 0xFFFFFFFFu && (as.state & 3)) reason = as_poll(b);          /* (Wimp_AutoScroll) */
     if (reason == 0xFFFFFFFFu && scan_pw && mem_rd32(pw)) { reason = 13; wrw(b, 0, pw); wrw(b, 4, mem_rd32(pw)); }
     if (reason == 0xFFFFFFFFu) {
       if (script_active()) {
@@ -1605,6 +1773,7 @@ err_t swi_wimp(uint32_t n) {
         tasks_broadcast(17, m, 20);
       }
       tasks_leave();
+      as.state = 0; as.scrolling = as.pausing = 0;
       wimp_inited = 0; vars_set("Wimp$State", "commands", 0);
       return 0;
     }
@@ -1845,7 +2014,7 @@ err_t swi_wimp(uint32_t n) {
       for (int r = 0; r < 4; r++) wrw(x, 4 * r, cpu.r[2 + r]);
       return 0;
     }
-    case 61: wlog("Wimp_AutoScroll &%X", cpu.r[0]); cpu.r[0] = 0; return 0;
+    case 61: return autoscroll_swi();
     default:
       wlog("Wimp_%s r0=&%X r1=&%X r2=&%X r3=&%X (not answered)", nm, cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]);
       return 0;

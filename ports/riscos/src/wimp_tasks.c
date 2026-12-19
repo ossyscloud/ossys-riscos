@@ -488,7 +488,8 @@ uint32_t tasks_start(const char *command, int *started) {
   argv[argc++] = (char *)"riscos";
   if (modules_dir[0]) { argv[argc++] = (char *)"-modules"; argv[argc++] = modules_dir; }
   argv[argc++] = (char *)"-root"; argv[argc++] = fs_root;
-  for (char *t = strtok(cmd, " "); t && argc < 62; t = strtok(0, " ")) argv[argc++] = t;
+  /* The command line whole, as RISC OS's Wimp_StartTask hands it to OS_CLI (not split at spaces and joined again). */
+  argv[argc++] = (char *)"-command"; argv[argc++] = cmd;
   argv[argc] = 0;
   /* The new task has this one's variables, as they are now. */
   static unsigned seq;

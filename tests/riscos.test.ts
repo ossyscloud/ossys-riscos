@@ -605,10 +605,10 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
   // codes left out without -ctrl), knows it is in a task window (TaskWindow_TaskInfo), and with -quit ends with
   // Message_TaskWindow_Morio.
   it("runs a program in a task window: its output and keys by messages to and from the task that started it", () => {
-    writeFileSync(join(dir, "twc,fff"), 'SYS "TaskWindow_TaskInfo",0 TO w%:A$=GET$:PRINT ;w%;" got ";A$;:VDU 17,1\n');
+    writeFileSync(join(dir, "twc,fff"), 'SYS "TaskWindow_TaskInfo",0 TO w%:A$=GET$:SYS "OS_GetEnv" TO c$:PRINT ;w%;" got ";A$;MID$(c$,INSTR(c$,"twc")+3);:VDU 17,1\n');
     writeFileSync(join(dir, "tw,fff"), [
       'DIM b% 256:SYS "Wimp_Initialise",310,&4B534154,"P",0 TO ,t%:o$=""',
-      'SYS "Wimp_StartTask","TaskWindow ""BASIC -quit $.twc"" -name C -task &"+STR$~t%+" -txt &1234 -quit"',
+      'SYS "Wimp_StartTask","TaskWindow ""BASIC -quit $.twc  two"" -name C -task &"+STR$~t%+" -txt &1234 -quit"',
       'REPEAT:SYS "Wimp_Poll",1,b% TO r%:a%=b%!16', 'IF r%=17 AND a%=&808C2 THEN e%=b%!20:b%!0=28:b%!12=0:b%!16=&808C0:b%!20=1:b%?24=ASC"q":SYS "Wimp_SendMessage",17,b%,b%!4',
       'IF r%=17 AND a%=&808C1 THEN FOR i%=0 TO b%!20-1:o$+=CHR$(b%?(24+i%)):NEXT', "UNTIL r%=17 AND a%=&808C3",
       'PRINT ;~e%;" ";o$:SYS "Wimp_CloseDown"', "",
@@ -616,7 +616,7 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     writeFileSync(join(dir, "tw.script"), "wait 0x808C3 20\n");
     const r = runNative(dir, ["BASIC", "-quit", "$.tw"], { RISCOS_WIMP: "record", RISCOS_WIMP_SCRIPT: join(dir, "tw.script"), RISCOS_TASKS_DIR: join(dir, "tw-tasks") });
     expect(r.stderr).toBe("");
-    expect(r.stdout.replace(/Program renumbered\n/g, "")).toBe("1234 1 got q\n");
+    expect(r.stdout.replace(/Program renumbered\n/g, "")).toBe("1234 1 got q  two\n");
   }, 60_000);
 
   // The desktop font: a Font_ call on the current font (handle 0) when none was ever set is given RISC OS 5's desktop
@@ -711,6 +711,31 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(w[17]).toBe(40);
     expect(w.every((x) => x >= 0)).toBe(true);
   });
+
+  // Wimp_AutoScroll: the pointer held in the bottom pause zone of a window with work area below what shows. Its state
+  // says so; then (no pause) an Open_Window_Request scrolls it down, behind itself so that it stays under the window
+  // above it; with Scroll_Requests asked for, one of no direction as scrolling starts and then -3 down; none with the
+  // pointer back in the centre; turned off, the state is 0.
+  it("scrolls a window while the pointer is held near its edge, Wimp_AutoScroll", () => {
+    writeFileSync(join(dir, "auto,fff"), [
+      'SYS "Wimp_Initialise",310,&4B534154,"T"', "DIM w% 100,b% 256,a% 32,p% 12:FOR i%=0 TO 96 STEP 4:w%!i%=0:NEXT",
+      "w%!0=100:w%!4=100:w%!8=500:w%!12=500:w%!24=-1:w%!28=&80000002:w%!44=-2000:w%!48=400", 'SYS "Wimp_CreateWindow",,w% TO h%',
+      "w%!0=600:w%!8=700", 'SYS "Wimp_CreateWindow",,w% TO o%',
+      '!b%=h%:SYS "Wimp_GetWindowState",,b%:SYS "Wimp_OpenWindow",,b%:!b%=o%:SYS "Wimp_GetWindowState",,b%:SYS "Wimp_OpenWindow",,b%',
+      "PROCat(300,110):!a%=h%:a%!4=40:a%!8=40:a%!12=40:a%!16=40:a%!20=0:a%!24=0:a%!28=0",
+      'SYS "Wimp_AutoScroll",2,a% TO s%:PRINT ;~s%', "PROCpoll(2):PRINT ;b%!24<0;\" \";b%!28=h%",
+      'SYS "Wimp_OpenWindow",,b%:!b%=h%:SYS "Wimp_GetWindowState",,b%:PRINT ;b%!28=o%',
+      'SYS "Wimp_AutoScroll",6,a%:PROCpoll(10):PRINT ;b%!32;" ";b%!36;:PROCpoll(10):PRINT " ";b%!32;" ";b%!36',
+      'PROCat(300,300):SYS "Wimp_AutoScroll",128,a% TO s%:PRINT ;~s%:T%=TIME:n%=0',
+      'REPEAT:SYS "Wimp_Poll",2,b% TO r%:IF r%=10 THEN n%+=1', "UNTIL TIME-T%>30:PRINT ;n%",
+      'SYS "Wimp_AutoScroll",0 TO s%:PRINT ;s%:SYS "Wimp_CloseDown":END',
+      'DEF PROCat(x%,y%):?p%=3:p%?1=x%:p%?2=x%>>8:p%?3=y%:p%?4=y%>>8:SYS "OS_Word",21,p%:ENDPROC',
+      'DEF PROCpoll(e%):REPEAT:SYS "Wimp_Poll",2,b% TO r%:UNTIL r%=e%:ENDPROC', "",
+    ].join("\n"));
+    const r = runNative(dir, ["BASIC", "-quit", "$.auto"], { RISCOS_WIMP: "record" });
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("22402\n-1 -1\n-1\n0 0 0 -3\nA0806\n0\n0\n");
+  }, 60_000);
 
   // A file found by a path string (OS_File 12, OS_Find with bits 0 and 1 set to 1), as an overlay manager loads its
   // segments: each element tried in turn.

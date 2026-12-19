@@ -84,7 +84,7 @@ int main(int argc, char **argv) {
   const char *off = turned_off();
   if (off) { fprintf(stderr, "riscos: %s\n", off); return 126; }
 #endif
-  const char *mods = getenv("RISCOS_MODULES"), *root = getenv("RISCOS_ROOT"), *open_app = 0, *run_file = 0, *vars_file = 0, *loaded_file = 0, *sprites_dir = 0;
+  const char *mods = getenv("RISCOS_MODULES"), *root = getenv("RISCOS_ROOT"), *open_app = 0, *run_file = 0, *vars_file = 0, *loaded_file = 0, *sprites_dir = 0, *given_command = 0;
   if (mods && !*mods) mods = 0;
   if (getenv("RISCOS_TRACE")) verbose = atoi(getenv("RISCOS_TRACE")) ? atoi(getenv("RISCOS_TRACE")) : 1;
   int i = 1;
@@ -99,10 +99,12 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "-sprites") && i + 1 < argc) sprites_dir = argv[++i];
     else if (!strcmp(argv[i], "-open") && i + 1 < argc) open_app = argv[++i];
     else if (!strcmp(argv[i], "-run") && i + 1 < argc) { run_file = argv[++i]; i++; break; }   /* what follows is the file's */
+    else if (!strcmp(argv[i], "-command") && i + 1 < argc) { given_command = argv[++i]; i++; break; }   /* a command line as it is */
     else if (!strcmp(argv[i], "-quit")) continue;   /* BASIC's own option: keep it for the command */
     else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
       printf("usage: riscos [-26|-32] [-v] [-modules dir] [-root dir] [command ...]\n"
              "       riscos -run <file> [arguments]           (*Run of a file by its host path)\n"
+             "       riscos -command <line>                   (the line given whole, as Wimp_StartTask gives it)\n"
              "       riscos -open <application> <file> ...    (the application's !Boot, then *Run of each file)\n");
       return 0;
     } else break;
@@ -166,6 +168,8 @@ int main(int argc, char **argv) {
       else *leaf = '/';
     }
   }
+  /* -command: a line given whole (Wimp_StartTask's), its spaces and quotes as they were written. */
+  if (given_command) l = (size_t)snprintf(command, sizeof command, "%s", given_command);
   if (quit) l += (size_t)snprintf(command, sizeof command, "BASIC -quit");
   const char *program = quit && i < argc ? argv[i] : 0;
   for (; i < argc && l < sizeof command - 2; i++) {
