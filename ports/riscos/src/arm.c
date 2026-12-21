@@ -4,6 +4,7 @@
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #include "arm.h"
 #include "fpa.h"
+#include "jit.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -20,6 +21,7 @@ void mem_map(uint32_t base, uint32_t size) {
 }
 void mem_unmap(uint32_t base, uint32_t size) {
   if (!size) return;
+  if (base + size - 1 >= jit_lo) jit_invalidate(base, base + size - 1);
   for (uint32_t p = base >> PAGE_SHIFT; p <= (base + size - 1) >> PAGE_SHIFT; p++) { free(mem_page[p]); mem_page[p] = 0; }
 }
 int mem_mapped(uint32_t base, uint32_t size) {
@@ -147,6 +149,9 @@ static inline uint32_t ror32(uint32_t v, unsigned n) { n &= 31; return n ? (v >>
 /* Faults unwind to the innermost arm_run. */
 void arm_fault(Arm *s, int kind, uint32_t pc, uint32_t addr) {
   s->abort_kind = kind; s->abort_pc = pc; s->abort_addr = addr;
+#ifdef JIT_CHECK
+  if (jit_ref_jmp) longjmp(*jit_ref_jmp, 1);       /* (the check's interpreted run) */
+#endif
   longjmp(*s->abort_jmp, 1);
 }
 #define fault arm_fault
@@ -288,8 +293,22 @@ void arm_run(Arm *s) {
   uint32_t budget = 1u << 18, last = budget;
   uint8_t *fpage = 0; uint32_t fbase = 1;   /* the page the PC is in */
   uint32_t moved = mem_moved;
+  /* The translator (jit.c) is offered each taken branch's target at or above jlo. After a block that stopped at an
+     instruction it does not translate, jdelta is the budget set aside so that the poll's test comes after that one
+     instruction, where the target is offered again (nothing on the path when it is not used). */
+  uint32_t jlo = jit_lo, jdelta = 0;
+#ifdef JIT_CHECK
+  if (jit_ref) { budget = last = jit_ref; jlo = ~0u; }
+#endif
+  /* (The start is offered by way of the poll's test, as after an instruction not translated: a jump into the loop
+     from here would make it irreducible, which WebAssembly compiles to a far slower loop.) */
+  if (__builtin_expect(pc >= jlo, 0)) { jdelta = budget - 1; budget = 1; last -= jdelta; }
   for (;;) {
     if (__builtin_expect(!--budget, 0)) {
+      if (jdelta) { budget = jdelta + 1; last += jdelta; jdelta = 0; goto jit_probe; }
+#ifdef JIT_CHECK
+      if (jit_ref) { s->count += last - 1; R[15] = pc; s->stop = 0; s->abort_jmp = outer; return; }
+#endif
       s->count += last; budget = last = 1u << 18;
       R[15] = pc;
       kernel_poll(s);
@@ -436,6 +455,7 @@ void arm_run(Arm *s) {
           if (t & 1) goto undef;                 /* Thumb is not supported */
           if (low == 3) R[14] = pc;
           pc = t & ~3u;
+          if (__builtin_expect(pc >= jlo, 0)) goto jit_probe;
           continue;
         }
         if (op == 0x16 && low == 1) {            /* CLZ */
@@ -496,6 +516,7 @@ void arm_run(Arm *s) {
           if (arm_is26(s)) pc &= PC26_MASK;
         }
         R[15] = pc;
+        if (__builtin_expect(pc >= jlo, 0)) goto jit_probe;
         continue;
       }
       R[rd] = res;
@@ -557,7 +578,7 @@ void arm_run(Arm *s) {
       if (op & 1) {
         uint32_t v = (op & 4) ? ld8(s, ea, addr) : ld32(s, ea, addr);
         if (wb) R[rn] = a;
-        if (rd == 15) { pc = arm_is26(s) ? pc26(s, v, 0) : v & ~3u; R[15] = pc; }
+        if (rd == 15) { pc = arm_is26(s) ? pc26(s, v, 0) : v & ~3u; R[15] = pc; if (__builtin_expect(pc >= jlo, 0)) goto jit_probe; }
         else R[rd] = v;
       } else {
         uint32_t v = rd == 15 ? (arm_is26(s) ? arm_r15_26(s, addr + 12) : addr + 12) : R[rd];
@@ -597,6 +618,7 @@ void arm_run(Arm *s) {
           if (arm_is26(s)) pc = pc26(s, v, S);
           else { if (S && bank_of(s->cpsr)) { uint32_t sp = s->spsr; set_cpsr(s, sp, 0xFFFFFFFFu); } pc = v & ~3u; if (arm_is26(s)) pc &= PC26_MASK; }
           R[15] = pc;
+          if (__builtin_expect(pc >= jlo, 0)) goto jit_probe;
         }
       } else {
         uint32_t oldmode = s->cpsr & 0x1F;
@@ -623,6 +645,7 @@ void arm_run(Arm *s) {
       if (op & 0x10) R[14] = arm_is26(s) ? arm_r15_26(s, pc) : pc;
       pc = addr + 8 + (uint32_t)off;
       if (arm_is26(s)) pc &= PC26_MASK;
+      if (__builtin_expect(pc >= jlo, 0)) goto jit_probe;
       continue;
     }
     case 6: {
@@ -643,6 +666,7 @@ void arm_run(Arm *s) {
         pc = R[15];
         if (__builtin_expect(s->stop, 0)) goto out;
         if (__builtin_expect(mem_moved != moved, 0)) { moved = mem_moved; fpage = 0; }   /* (the screen's memory grown) */
+        if (__builtin_expect(pc >= jlo, 0)) goto jit_probe;
         continue;
       }
       uint32_t cp = (ins >> 8) & 15;
@@ -655,6 +679,18 @@ void arm_run(Arm *s) {
     R[15] = addr + 8;
     s->count += last - budget;
     fault(s, 2, addr, addr);
+  jit_probe:
+    /* pc is a target the translator may have, or count towards translating: run what it has, from there. */
+    if (jit_wanted(pc)) {
+      s->count += last - budget; last = budget;
+      R[15] = pc;
+      uint32_t left = jit_enter(s, pc, budget);
+      jlo = jit_lo;
+      if (left != budget) {
+        budget = left; pc = R[15]; fpage = 0;
+        if (jit_exit == 2 && budget > 16) { jdelta = budget - 2; budget = 2; last -= jdelta; }
+      }
+    }
   }
 out:
   s->count += last - budget;

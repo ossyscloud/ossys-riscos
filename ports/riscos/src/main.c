@@ -244,6 +244,7 @@ int main(int argc, char **argv) {
     extern double vdu_waited;
     double s = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9 - vdu_waited;
     fprintf(stderr, "[riscos] %llu instructions in %.3f s: %.1f million a second\n", (unsigned long long)cpu.count, s, (double)cpu.count / s / 1e6);
+    jit_report(stderr);
   }
   return status;
 }

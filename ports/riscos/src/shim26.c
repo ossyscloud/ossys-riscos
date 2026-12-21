@@ -94,12 +94,13 @@ static void scanf_begin(void) {
       return;
     }
   }
-  mem_wr32(empty_at, NOP);                   /* (the interpreter keeps no decoded code to throw away) */
+  mem_wr32(empty_at, NOP);
+  jit_invalidate(empty_at, empty_at + 3);    /* (and the translator's code of it) */
 }
 
 static void scanf_end(void) {
   if (empty_depth <= 0 || --empty_depth) return;
-  if (empty_at && mem_rd32(empty_at) == NOP) mem_wr32(empty_at, empty_map[2]);
+  if (empty_at && mem_rd32(empty_at) == NOP) { mem_wr32(empty_at, empty_map[2]); jit_invalidate(empty_at, empty_at + 3); }
 }
 
 int shim26_is_veneer(uint32_t num) { return num >= VENEER_SWI_BASE && num < VENEER_SWI_BASE + MAX_VENEERS; }

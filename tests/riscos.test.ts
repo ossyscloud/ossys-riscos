@@ -127,7 +127,7 @@ describe("the ARM interpreter", () => {
     try {
       const src = new URL("../ports/riscos/src/", import.meta.url);
       const exe = join(dir, "armtest");
-      const cc = spawnSync("gcc", ["-O1", "-Wall", "-o", exe, new URL("armtest.c", import.meta.url).pathname, new URL("arm.c", src).pathname, new URL("fpa.c", src).pathname, "-lm"], { encoding: "utf8" });
+      const cc = spawnSync("gcc", ["-O1", "-Wall", "-o", exe, new URL("armtest.c", import.meta.url).pathname, new URL("arm.c", src).pathname, new URL("fpa.c", src).pathname, new URL("jit.c", src).pathname, "-lm"], { encoding: "utf8" });
       expect(cc.stderr).toBe("");
       const run = spawnSync(exe, [], { encoding: "utf8" });
       expect(run.stdout).toMatch(/^all \d+ passed\n$/);
@@ -1376,6 +1376,41 @@ describe.skipIf(!ready)("riscos on the whole stack", () => {
       expect(sha256(await getAll(`home/${name},ff9`))).toBe(sum);
     }, 120_000);
   }
+
+  // The ARM translator (src/jit.c): the same pictures with it turned off, and translating each block of the ROM's
+  // range the first time it is entered rather than once hot.
+  it("draws the same pictures with the ARM translator off, and translating every block at once", async () => {
+    for (const env of [["RISCOS_JIT", "0"], ["RISCOS_JIT_HOT", "1"]]) {
+      await s.run(`set ${env[0]} ${env[1]}`, 30_000);
+      try {
+        for (const [name, { sum, text }] of Object.entries(PICTURES)) {
+          await put(`home/${name}pic,fff`, [...text, 'PRINT "drawn"'].join("\n") + "\n");
+          expect(await s.run(`/usr/bin/riscos -quit ${name}pic`, 90_000)).toMatch(/drawn\n$/);
+          expect([env.join("="), name, sha256(await getAll(`home/${name},ff9`))]).toEqual([env.join("="), name, sum]);
+        }
+      } finally {
+        await s.run(`set ${env[0]} ""`, 30_000);
+      }
+    }
+  }, 240_000);
+
+  // The interpreter's instruction tests built for OSSys with every block translated at once wherever it is, and each
+  // block run both ways, the translator's and the interpreter's, and compared (-DJIT_CHECK); then random short blocks.
+  const cc = new URL("toolchains/musl/ossys-cc", root);
+  it.skipIf(!existsSync(new URL(".cache/sysroot", root)))("runs the instruction tests and random blocks translated, each block compared with the interpreter", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "armtest-jit-"));
+    try {
+      const src = new URL("../ports/riscos/src/", import.meta.url);
+      const exe = join(dir, "armtest.wasm");
+      const r = spawnSync(cc.pathname, ["-O1", "-ossys-sjlj", "-ossys-jit", "-Wall", "-DARMTEST_JIT", "-DJIT_CHECK", `-I${new URL("packages/c/include", root).pathname}`, "-o", exe,
+        new URL("armtest.c", import.meta.url).pathname, ...["arm.c", "fpa.c", "jit.c"].map((f) => new URL(f, src).pathname), "-lm"], { encoding: "utf8" });
+      expect(r.stderr).toBe("");
+      await put("home/armtest", readFileSync(exe), 0o755);
+      expect(await s.run("/home/armtest random 3000", 120_000)).toMatch(/^translator: \d+ blocks run both ways \(\d+ not compared: they wrote their own code\)\nall 48 passed\n$/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 180_000);
 
   it("starts a file the personalities' table recognises, from the prompt and from bash; not while RISC OS is turned off", async () => {
     await put("home/hi,ffb", 'PRINT "hi from the table"\n', 0o755);

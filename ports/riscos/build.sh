@@ -8,7 +8,10 @@
 # With --native, also a build for the build machine itself into .cache/riscos/native/riscos (for quick runs).
 #
 # The screen's window is OSSys's (the base's packages/c: the C bindings and the desktop program's layer).
-# It setjmps and longjmps (aborts, errors, the top level) but never forks: -ossys-sjlj, no Asyncify.
+# It setjmps and longjmps (aborts, errors, the top level) but never forks: -ossys-sjlj, no Asyncify. It translates hot
+# ARM code into WebAssembly while it runs (src/jit.c, ADR 0086's facility): -ossys-jit, a table that can grow.
+# RISCOS_JIT_CHECK=1 also builds the translator's checking build (every block run both ways and compared; slow):
+# into .cache/riscos/check/riscos, not installed.
 #
 # RISC OS 5's modules are not built here: node <this directory>/tools/fetch.ts fetches them into .cache/riscos, and
 # tools/addon.ts packs them as the add-on that riscos fetches at its first start (each run from the base checkout).
@@ -56,7 +59,7 @@ c="$repo/packages/c"
 if ! up_to_date riscos "${srcs[@]}" "$here"/src/*.h "$here/addon.lock" "$here/personality.json" "$here"/configure/* "$c/ossys.c" "$c/wimp.c" \
     "$c/include/ossys.h" "$c"/include/ossys/*.h <(printf '%s\n' "${OSSYS_RISCOS_ADDON_URL:-}") \
     || [ ! -f "$work/bin/riscos" ] || [ ! -f "$out/usr/bin/riscos" ]; then
-  "$repo/toolchains/musl/ossys-cc" -O2 -ossys-sjlj -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation -Werror -Wl,--strip-all \
+  "$repo/toolchains/musl/ossys-cc" -O2 -ossys-sjlj -ossys-jit -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation -Werror -Wl,--strip-all \
     "${addon_defs[@]}" -I"$c/include" -o "$work/bin/riscos" "${srcs[@]}" "$c/ossys.c" "$c/wimp.c" -lm
   # Marked as the confined personality riscos's program: a custom section "ossys.confine" holding its
   # name, appended (20 bytes: the name's length, 13, the name, then "riscos"). The kernel holds it to that reach.
@@ -67,6 +70,15 @@ if ! up_to_date riscos "${srcs[@]}" "$here"/src/*.h "$here/addon.lock" "$here/pe
   install -D -m 644 -t "$out/usr/lib/personalities/riscos" "$here/configure/Configure.json" "$here/configure/personality_riscos.svg"
   mark_built riscos
   echo "port: riscos -> $out/usr/bin/riscos"
+fi
+
+# The translator's checking build (RISCOS_JIT_CHECK=1), for running workloads with every translated block compared.
+if [ "${RISCOS_JIT_CHECK:-}" = 1 ]; then
+  mkdir -p "$work/check"
+  "$repo/toolchains/musl/ossys-cc" -O2 -ossys-sjlj -ossys-jit -DJIT_CHECK -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation -Werror \
+    "${addon_defs[@]}" -I"$c/include" -o "$work/check/riscos" "${srcs[@]}" "$c/ossys.c" "$c/wimp.c" -lm
+  printf '\000\024\015ossys.confineriscos' >> "$work/check/riscos"
+  echo "port: riscos: the translator's checking build -> $work/check/riscos"
 fi
 
 # RISC OS's system files for the image's /usr/systems/riscos, the group riscos's, or none: the add-on, made again

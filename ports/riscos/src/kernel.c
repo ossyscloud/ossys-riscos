@@ -1459,7 +1459,9 @@ static err_t swi_os(uint32_t n) {
     }
     case 0x6C: return 0;
     case 0x6D: return os_platform_features();
-    case 0x6E: return 0;                                      /* OS_SynchroniseCodeAreas: no code is cached */
+    case 0x6E:                                                /* OS_SynchroniseCodeAreas: translations dropped */
+      if (cpu.r[0] & 1) jit_invalidate(cpu.r[1], cpu.r[2]); else jit_invalidate(0, ~0u);
+      return 0;
     case 0x6F: case 0x71: {                                  /* OS_CallASWI, OS_CallASWIR12 */
       uint32_t num = n == 0x6F ? cpu.r[10] : cpu.r[12];
       if (verbose > 1) { char b[64]; fprintf(stderr, "[swi]  = %s r4=%08X r5=%08X\n", swi_name(num, b, sizeof b), cpu.r[4], cpu.r[5]); }

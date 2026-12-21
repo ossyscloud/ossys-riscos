@@ -9,6 +9,14 @@ OS kernel of its own, the Wimp in OSSys's terms, and the screen; RISC OS 5's
 own modules (BASIC, the SharedCLibrary, the FontManager, the Toolbox, the ROM
 applications...) run on it.
 
+Hot code in the ROM modules' range is translated to WebAssembly while it runs
+(`src/jit.c`, the base's ADR 0097): BASIC and the FontManager run about three
+times as fast. `RISCOS_JIT=0` in a program's environment turns the translator
+off, `RISCOS_JIT_HOT=n` sets how many entries make a block hot, and
+`RISCOS_STATS=1` reports what it did. `RISCOS_JIT_CHECK=1` makes the recipe
+also build a checking `riscos` that runs every translated block both ways and
+compares them.
+
 Licence: BSD-3-Clause, OSSys's own work, as the base is. NOTICE says what in it
 follows RISC OS Open's sources, and the terms of RISC OS 5's modules, which are
 not kept here.

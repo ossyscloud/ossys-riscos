@@ -1,8 +1,14 @@
 /* The ARM interpreter's instruction tests: short programs, encoded by hand, run from &8000 to a SWI OS_Exit, and the
- * registers, flags and memory they leave. Built natively with arm.c and fpa.c alone (test/riscos.test.ts runs it).
+ * registers, flags and memory they leave. Built natively with arm.c, fpa.c and jit.c (test/riscos.test.ts runs it).
+ *
+ * Built for OSSys with -DARMTEST_JIT (ossys-cc -ossys-sjlj -ossys-jit), the same tests run with the translator
+ * translating every block at once wherever it is; with -DJIT_CHECK as well, every block is also run both ways and
+ * compared, and then random short blocks of the instructions the translator does are run so too ("random N").
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #include "../ports/riscos/src/arm.h"
+#include "../ports/riscos/src/jit.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static Arm cpu;
@@ -28,6 +34,9 @@ static void run(const uint32_t *code, int n, uint32_t mode) {
   if (!mapped) { mem_map(0, 1u << 20); mapped = 1; }
   memset(mem_page[0], 0, 1u << 20);
   for (int i = 0; i < n; i++) mem_wr32(0x8000 + 4u * (uint32_t)i, code[i]);
+#ifdef ARMTEST_JIT
+  jit_configure(0, 1);
+#endif
   arm_reset(&cpu);
   arm_set_mode(&cpu, mode);
   exc_kind = -1;
@@ -38,7 +47,90 @@ static void run(const uint32_t *code, int n, uint32_t mode) {
 #define EXIT 0xEF000011u
 #define FLAGS (arm_get_psr(&cpu) >> 28)
 
-int main(void) {
+#if defined(ARMTEST_JIT) && defined(JIT_CHECK)
+/* Random short blocks of what the translator does, from random registers and flags, each run both ways by the
+ * checking build: data processing of every kind, multiplies, loads and stores of every size and addressing mode,
+ * LDM and STM, CLZ, MRS and MSR of the flags, conditional branches over one instruction; any condition. Memory: the
+ * first MiB; bases in R8 to R12 point into it, though what the block does to them may send a later access elsewhere
+ * (an abort, also compared). */
+static uint32_t seed = 12345;
+static uint32_t rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
+static uint32_t rcond(void) { uint32_t r = rnd() % 4; return r ? 14u : rnd() % 15; }
+static uint32_t rins(void) {
+  uint32_t c = rcond() << 28, k = rnd() % 16;
+  uint32_t rd = rnd() % 13, rn = rnd() % 13, rm = rnd() % 13, rs = rnd() % 13, base = 8 + rnd() % 5;
+  if (k < 7) {                                            /* data processing */
+    uint32_t op = rnd() % 16, S = (op >= 8 && op <= 11) ? 1 : rnd() % 2, o2;
+    switch (rnd() % 3) {
+      case 0: o2 = (1u << 25) | ((rnd() % 16) << 8) | (rnd() & 0xFF); break;
+      case 1: o2 = ((rnd() % 32) << 7) | ((rnd() % 4) << 5) | rm; break;
+      default: o2 = (rs << 8) | ((rnd() % 4) << 5) | 0x10 | rm; break;
+    }
+    if (rnd() % 16 == 0) rn = 15;
+    if (rnd() % 16 == 0 && !(o2 & (1u << 25))) o2 = (o2 & ~15u) | 15;
+    return c | (op << 21) | (S << 20) | (rn << 16) | (rd << 12) | o2;
+  }
+  if (k == 7) {                                           /* MUL, MLA; UMULL, UMLAL, SMULL, SMLAL */
+    if (rnd() % 2) return c | ((rnd() % 4) << 20) | (rd << 16) | (rn << 12) | (rs << 8) | 0x90 | rm;
+    uint32_t hi = rd, lo = (rd + 1 + rnd() % 12) % 13;
+    return c | 0x00800000u | ((rnd() % 8) << 20) | (hi << 16) | (lo << 12) | (rs << 8) | 0x90 | rm;
+  }
+  if (k < 11) {                                           /* LDR, STR, LDRB, STRB */
+    uint32_t P = rnd() % 2, U = rnd() % 2, B = rnd() % 2, W = rnd() % 2, L = rnd() % 2, off;
+    if (rnd() % 2) off = rnd() % 256;
+    else off = (1u << 25) | ((rnd() % 4) << 7) | ((rnd() % 4) << 5) | (rnd() % 4);   /* R0-R3, small shifts */
+    if (rd == base && (W || !P)) rd = (rd + 1) % 8;
+    return c | (1u << 26) | (P << 24) | (U << 23) | (B << 22) | (W << 21) | (L << 20) | (base << 16) | (rd << 12) | off;
+  }
+  if (k < 13) {                                           /* LDRH, STRH, LDRSB, LDRSH */
+    uint32_t P = rnd() % 2, U = rnd() % 2, W = rnd() % 2, L = rnd() % 2, sh = L ? 1 + rnd() % 3 : 1, off;
+    off = rnd() % 2 ? (1u << 22) | ((rnd() % 16) << 8) | (rnd() % 16) : (rnd() % 4);
+    if (rd == base && (W || !P)) rd = (rd + 1) % 8;
+    return c | (P << 24) | (U << 23) | (W << 21) | (L << 20) | (base << 16) | (rd << 12) | 0x90 | (sh << 5) | off;
+  }
+  if (k == 13) {                                          /* LDM, STM */
+    uint32_t mode = rnd() % 4, W = rnd() % 2, L = rnd() % 2, list = rnd() & 0x1FFF;
+    if (!list) list = 1;
+    if (rnd() % 4) list &= ~(1u << base);
+    return c | (4u << 25) | (mode << 23) | (W << 21) | (L << 20) | (base << 16) | list;
+  }
+  if (k == 14) switch (rnd() % 4) {
+    case 0: return c | 0x016F0F10u | (rd << 12) | rm;                     /* CLZ */
+    case 1: return c | 0x010F0000u | (rd << 12);                          /* MRS Rd, CPSR */
+    case 2: return c | 0x0128F000u | rm;                                  /* MSR CPSR_f, Rm */
+    default: return c | 0x0328F000u | ((rnd() % 16) << 8) | (rnd() & 0xFF); /* MSR CPSR_f, #imm */
+  }
+  return c | 0x0A000000u;                                  /* B over the next instruction */
+}
+
+static void random_blocks(int n) {
+  static uint32_t code[24];
+  unsigned long before = jit_mismatches;
+  for (int i = 0; i < n; i++) {
+    int len = 1 + (int)(rnd() % 20);
+    for (int j = 0; j < len; j++) code[j] = rins();
+    code[len] = EXIT; code[len + 1] = EXIT;    /* (a branch last skips one) */
+    if (!mem_page[0]) mem_map(0, 1u << 20);
+    memset(mem_page[0], 0, 1u << 20);
+    for (uint32_t a = 0x40000; a < 0x42000; a += 4) mem_wr32(a, rnd());
+    for (int j = 0; j <= len + 1; j++) mem_wr32(0x8000 + 4u * (uint32_t)j, code[j]);
+    jit_configure(0, 1);
+    arm_reset(&cpu);
+    arm_set_mode(&cpu, MODE_USR);
+    for (int r = 0; r < 13; r++) cpu.r[r] = r >= 8 ? 0x40000 + (rnd() & 0x1FFC) : rnd() % 3 ? rnd() : rnd() % 40;
+    cpu.r[13] = 0x41000;
+    arm_set_flags(&cpu, rnd());
+    exc_kind = -1;
+    cpu.r[15] = 0x8000;
+    arm_run(&cpu);
+  }
+  checks++;
+  if (jit_mismatches != before) { failures++; printf("FAIL random blocks: %lu mismatches\n", jit_mismatches - before); }
+}
+#endif
+
+int main(int argc, char **argv) {
+  (void)argc; (void)argv;
   /* Data processing: flags from ADDS and SUBS, RRX, a shift by a register, multiplies, CLZ. */
   RUN(MODE_USR,
       0xE3E00000,  /* MVN r0, #0              r0 = &FFFFFFFF */
@@ -183,6 +275,14 @@ int main(void) {
   RUN(MODE_USR, 0xEE100F10, EXIT);
   check("CP15 from user mode", (uint32_t)exc_kind, 2);
 
+#ifdef ARMTEST_JIT
+#ifdef JIT_CHECK
+  if (jit_mismatches) { failures++; printf("FAIL the translator's check: %lu mismatches in %lu blocks\n", jit_mismatches, jit_checked); }
+  checks++;
+  if (argc > 2 && !strcmp(argv[1], "random")) random_blocks(atoi(argv[2]));
+  printf("translator: %lu blocks run both ways (%lu not compared: they wrote their own code)\n", jit_checked, jit_selfmod);
+#endif
+#endif
   if (failures) { printf("%d of %d failed\n", failures, checks); return 1; }
   printf("all %d passed\n", checks);
   return 0;

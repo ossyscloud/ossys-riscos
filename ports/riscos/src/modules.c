@@ -312,6 +312,7 @@ static err_t insert(Mod *m, const uint8_t *data, uint32_t len, const char *tail)
   if (m->romaddr) { b = m->romaddr; mem_map(b - 4, len + 4); mem_wr32(b - 4, len + 4); }
   else if (!(b = heap_alloc(m->is26 ? MOD26_BASE : RMA_BASE, len))) return mkerr(0x184, "Not enough room in the RMA for %s", m->title);
   mem_write(b, data, len);
+  jit_invalidate(b - 4, b + len - 1);    /* (code translated where it now is, a ROM module's address, is not its) */
   m->base = b; m->len = len;
   m->loading = 1;
   err_t e = init_module(m, tail);
@@ -431,6 +432,7 @@ static void kill_module(Mod *m) {
   uint32_t fin = hdr(m, 8);
   if (fin) { uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs); cpu.r[10] = 0; cpu.r[12] = m->pw; call_arm(m->base + fin, MODE_SVC); memcpy(cpu.r, regs, sizeof regs); }
   if (!m->romaddr) heap_free(m->is26 ? MOD26_BASE : RMA_BASE, m->base);
+  jit_invalidate(m->base, m->base + m->len - 1);
   m->base = 0;
 }
 

@@ -4,6 +4,7 @@
 #define RISCOS_KERNEL_H
 
 #include "arm.h"
+#include "jit.h"
 #include <stdio.h>
 
 /* The memory map, RISC OS 5's: application space from &8000 (its soft limit &20000000, as OS_DynamicArea 26 and
