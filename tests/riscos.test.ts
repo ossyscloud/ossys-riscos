@@ -712,6 +712,22 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(w.every((x) => x >= 0)).toBe(true);
   });
 
+  // Wimp_LoadTemplate with a wildcarded name gives the found name back (its 12 bytes from the index, a control
+  // character ending it) in the call asking the sizes too: !MemNow keeps that name, then finds its window by it.
+  it("names the template found by a wildcard in the call asking its sizes", () => {
+    const t = Buffer.alloc(16 + 24 + 4 + 88);
+    t.writeInt32LE(-1, 0);
+    t.writeInt32LE(44, 16); t.writeInt32LE(88, 20); t.writeInt32LE(1, 24); t.write("dialog\r", 28, "latin1");
+    writeFileSync(join(dir, "tp,fec"), t);
+    writeFileSync(join(dir, "lt,fff"), [
+      'DIM q% 16:$q%="*":SYS "Wimp_OpenTemplate",,"$.tp"',
+      'SYS "Wimp_LoadTemplate",,0,,,-1,q%,0 TO ,a%,,,,,n%:PRINT $q%;" ";a%;" ";n%:SYS "Wimp_CloseTemplate"', "",
+    ].join("\n"));
+    const r = runNative(dir, ["BASIC", "-quit", "$.lt"]);
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("dialog 88 1\n");
+  });
+
   // Wimp_AutoScroll: the pointer held in the bottom pause zone of a window with work area below what shows. Its state
   // says so; then (no pause) an Open_Window_Request scrolls it down, behind itself so that it stays under the window
   // above it; with Scroll_Requests asked for, one of no direction as scrolling starts and then -3 down; none with the

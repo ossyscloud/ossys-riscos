@@ -595,6 +595,9 @@ static err_t load_template(void) {
       if (len > 0) ind += (uint32_t)len;
       if (v > 87 && (uint32_t)v < size) { uint32_t q = (uint32_t)v; while (q < size && d[q] >= 32) q++; ind += q - (uint32_t)v + 1; }
     }
+    /* A wildcarded name gets the found one's 12 bytes from the index, as they are (a control character ends it), in
+     * the call asking the sizes too, as the Wimp does: a program keeps the name the sizes call found (!MemNow). */
+    if (strpbrk(pat, "*#") && !(cpu.r[5] & 3)) mem_write(cpu.r[5], ent + 12, 12);
     if ((int32_t)cpu.r[1] <= 0) {
       cpu.r[1] = fixed; cpu.r[2] = ind; cpu.r[6] = k + 1; free(d);
       wlog("Wimp_LoadTemplate \"%s\" (sizes) -> %u, %u", nm, fixed, ind);
@@ -622,7 +625,6 @@ static err_t load_template(void) {
     mem_write(cpu.r[1], d, fixed);
     free(d);
     cpu.r[2] = ws;
-    if (strpbrk(pat, "*#") && !(cpu.r[5] & 3)) { uint8_t nb[12]; memset(nb, 0, 12); memcpy(nb, nm, strlen(nm) < 12 ? strlen(nm) + 1 : 12); mem_write(cpu.r[5], nb, 12); }
     cpu.r[6] = k + 1;
     wlog("Wimp_LoadTemplate \"%s\" from %s -> \"%s\": %u icons, %u bytes indirected", pat, tname, nm, nicons, ind);
     return 0;
