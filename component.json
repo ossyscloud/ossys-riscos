@@ -38,5 +38,5 @@
     "tests/riscos.spec.ts",
     "tests/riscos.test.ts"
   ],
-  "tested-with": "ebb358c02dc9a14e35cf9f75afc0523e2f415382"
+  "tested-with": "a1dccebd95f986f0542644cdb3c3f7338f278a3b"
 }
