@@ -280,7 +280,7 @@ int main(int argc, char **argv) {
   if (jit_mismatches) { failures++; printf("FAIL the translator's check: %lu mismatches in %lu blocks\n", jit_mismatches, jit_checked); }
   checks++;
   if (argc > 2 && !strcmp(argv[1], "random")) random_blocks(atoi(argv[2]));
-  printf("translator: %lu blocks run both ways (%lu not compared: they wrote their own code)\n", jit_checked, jit_selfmod);
+  printf("translator: %lu blocks run both ways (%lu wrote their own code)\n", jit_checked, jit_selfmod);
 #endif
 #endif
   if (failures) { printf("%d of %d failed\n", failures, checks); return 1; }

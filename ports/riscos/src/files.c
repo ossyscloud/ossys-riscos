@@ -532,7 +532,14 @@ static void catinfo(const Obj *o, Cat *c) {
 /* nul: FileSwitch's null: device, with no file behind it. */
 /* mem: an image file being written whose filing system cannot read a file open for writing (a connected host folder):
  * held here whole while it is open (memlen, memcap), and written back whole when it is closed, if it changed. */
-typedef struct { int used, fd, res; uint32_t data, ext, ptr; int write, owned, held, img; uint32_t cap; char *img_host, *img_inner; uint8_t *mem; uint32_t memlen, memcap; int memdirty; int nul; char name[2048]; } Handle;
+/* OS_BGet's read-ahead: a host file read a byte at a time is read RB_SIZE bytes at a time into its handle's buffer
+ * (bytes rbat to rbat + rblen of the file). Anything that may change a host file (a write or an extent set through any
+ * handle, OS_File, OS_FSControl, an open) counts up files_gen, and a buffer read before is not used again. */
+#define RB_SIZE 65536u
+static uint32_t files_gen = 1;
+#define FILES_CHANGED() (files_gen++)
+
+typedef struct { int used, fd, res; uint32_t data, ext, ptr; int write, owned, held, img; uint32_t cap; char *img_host, *img_inner; uint8_t *mem; uint32_t memlen, memcap; int memdirty; int nul; uint8_t *rb; uint32_t rbat, rblen, rbgen; char name[2048]; } Handle;
 static Handle handles[256];
 
 static err_t hclosed(void) { return mkerr(0xDE, "Channel not open"); }
@@ -540,6 +547,7 @@ static Handle *hget(uint32_t h) { return h > 0 && h < 256 && handles[h].used ? &
 
 static err_t hclose(Handle *h) {
   err_t e = 0;
+  free(h->rb); h->rb = 0; h->rblen = 0;
   if (h->img) {
     /* (Typed and stamped now, keeping the type it had.) */
     uint32_t load = 0xFFF00000u | (0xFFDu << 8), exec = 0; ImgCat c;
@@ -550,6 +558,7 @@ static err_t hclose(Handle *h) {
     free(h->img_host); free(h->img_inner);
   }
   if (h->mem) {
+    if (h->memdirty) FILES_CHANGED();
     int fd = h->memdirty ? sh_open(h->name, O_WRONLY | O_TRUNC, 0) : -1;
     if (fd >= 0) {
       for (uint32_t at = 0; at < h->memlen;) { ssize_t w = write(fd, h->mem + at, h->memlen - at); if (w <= 0) { if (!e) e = mkerr(0xC6, "The archive '%s' could not be written back", h->name); break; } at += (uint32_t)w; }
@@ -573,6 +582,7 @@ static ssize_t hpread(Handle *h, void *to, size_t n, uint32_t at) {
   return (ssize_t)n;
 }
 static int htrunc(Handle *h, uint32_t n) {
+  FILES_CHANGED();
   if (h->nul) return 0;
   if (!h->mem) return ftruncate(h->fd, n);
   if (n > h->memcap) { uint32_t cap = n + n / 2 + 4096; uint8_t *m = realloc(h->mem, cap); if (!m) return -1; h->mem = m; h->memcap = cap; }
@@ -581,6 +591,7 @@ static int htrunc(Handle *h, uint32_t n) {
   return 0;
 }
 static ssize_t hpwrite(Handle *h, const void *from, size_t n, uint32_t at) {
+  FILES_CHANGED();
   if (h->nul) return (ssize_t)n;
   if (!h->mem) return pwrite(h->fd, from, n, at);
   if (at + n > h->memlen && htrunc(h, at + (uint32_t)n)) return -1;
@@ -639,6 +650,7 @@ static const char *path_var(char *v) {
 
 static err_t os_find(void) {
   uint32_t op = cpu.r[0] & 0xFF;
+  if (op & 0x80) FILES_CHANGED();             /* (an open for output or update may make or truncate a file) */
   if ((op & 0xC0) == 0) {
     uint32_t h = cpu.r[1];
     if (h == 0) { fs_close_all(); return 0; }
@@ -757,9 +769,21 @@ static err_t hwrite(Handle *h, uint32_t src, uint32_t n, uint32_t at) {
 static err_t os_bget(void) {
   Handle *h = hget(cpu.r[1]); if (!h) return hclosed();
   uint8_t c = 0;
-  int n;
+  int n = 0;
   if (h->res) { n = h->ptr < h->ext; if (n) c = mem_rd8(h->data + h->ptr); }
-  else n = (int)hpread(h, &c, 1, h->ptr);
+  else if (h->mem || h->nul) n = (int)hpread(h, &c, 1, h->ptr);
+  else {
+    /* (A file's own bytes, read ahead; the pointer past the buffer, or the buffer older than a change, reads again.) */
+    if (!h->rb || h->rbgen != files_gen || h->ptr - h->rbat >= h->rblen) {
+      if (!h->rb && !(h->rb = malloc(RB_SIZE))) n = (int)hpread(h, &c, 1, h->ptr);
+      h->rblen = 0;
+      if (h->rb) {
+        ssize_t r = hpread(h, h->rb, RB_SIZE, h->ptr);
+        if (r > 0) { h->rbat = h->ptr; h->rblen = (uint32_t)r; h->rbgen = files_gen; }
+      }
+    }
+    if (h->rb) { n = h->rblen && h->ptr - h->rbat < h->rblen; if (n) c = h->rb[h->ptr - h->rbat]; }
+  }
   if (n <= 0) { cpu.r[0] = 0xFFFFFFFFu; cpu.cpsr |= PSR_C; return 0; }
   h->ptr++; cpu.r[0] = c; cpu.cpsr &= ~PSR_C;
   return 0;
@@ -1073,6 +1097,8 @@ static void put_cat(const Cat *c, int with_type) {
 
 static err_t os_file(void) {
   uint32_t r = cpu.r[0] & 0xFF;
+  /* (Everything but reading a catalogue entry or loading may change a file.) */
+  if (!(r == 5 || r == 13 || r == 15 || r == 17 || r == 20 || r == 21 || r == 22 || r == 23 || r == 12 || r == 14 || r == 16 || r == 255)) FILES_CHANGED();
   char name[1024]; mem_str(name, sizeof name, cpu.r[1], 0);
   switch (r) {
     case 0: { uint32_t le[2] = { cpu.r[2], cpu.r[3] }; uint32_t type = (le[0] >> 20) == 0xFFF ? (le[0] >> 8) & 0xFFF : 0xFFD; return save_block_as(name, type, cpu.r[4], cpu.r[5], 0, le); }
@@ -1210,6 +1236,7 @@ static void count_tree(const char *host, int recurse, uint32_t *files, uint32_t 
 
 static err_t os_fscontrol(void) {
   uint32_t r = cpu.r[0];
+  FILES_CHANGED();
   char name[1024] = ""; if (r != 18 && r != 21 && r != 33 && r != 38) mem_str(name, sizeof name, cpu.r[1], 0);
   switch (r) {
     case 0: {

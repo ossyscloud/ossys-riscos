@@ -11,6 +11,23 @@
 #define PAGE_SHIFT 20
 #define PAGE_SIZE (1u << PAGE_SHIFT)
 extern uint8_t *mem_page[1u << (32 - PAGE_SHIFT)];
+/* How many 4 KiB granules of each page hold translated code (jit.c's; 0 everywhere while it translates nothing). */
+extern uint16_t mem_code[1u << (32 - PAGE_SHIFT)];
+void mem_sync(uint32_t page);                       /* mem_page[page] changed: jit.c's tables follow */
+/* The granules holding translated code, a bit each (jit.c's, there once mem_code is not 0), and the ring where the
+ * interpreter's stores note those they write: the store goes ahead, and jit_enter looks at the granules again before
+ * translated code next runs (more than JIT_RINGN noted: all of them). */
+#define JIT_RINGN 256u
+extern uint32_t *jit_gbits, jit_ring[JIT_RINGN], jit_nring;
+#define JIT_NOTE(a) do { \
+    if (__builtin_expect(mem_code[(a) >> PAGE_SHIFT] != 0, 0)) { \
+      uint32_t g_ = (a) >> 12; \
+      if (jit_gbits[g_ >> 5] >> (g_ & 31) & 1) jit_ring[jit_nring++ & (JIT_RINGN - 1)] = g_; \
+    } \
+  } while (0)
+/* The kernel's own reads and writes of guest memory (mem_ptr, mem_write) where code is translated: the granules they
+ * may change are looked at again before translated code next runs (jit.c). */
+void mem_touch(uint32_t a, uint32_t n);
 
 /* Processor modes, as the PSR's low five bits. Below 0x10 are the 26-bit modes. */
 enum { MODE_USR26 = 0x00, MODE_FIQ26 = 0x01, MODE_IRQ26 = 0x02, MODE_SVC26 = 0x03,
@@ -95,6 +112,7 @@ extern uint32_t mem_moved;
 
 /* Memory, for the kernel. Return null when unmapped. */
 static inline uint8_t *mem_ptr(uint32_t a) {
+  if (__builtin_expect(mem_code[a >> PAGE_SHIFT] != 0, 0) && a < 0xFC000000u) mem_touch(a, 1);   /* (not the ROM modules' range: jit.c's mem_touch) */
   uint8_t *p = mem_page[a >> PAGE_SHIFT];
   if (__builtin_expect(!p, 0) && !(p = mem_lazy(a))) return 0;
   return p + (a & (PAGE_SIZE - 1));

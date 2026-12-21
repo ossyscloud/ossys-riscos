@@ -10,6 +10,7 @@
 
 uint8_t *mem_page[1u << (32 - PAGE_SHIFT)];
 uint32_t mem_moved;
+void mem_sync(uint32_t p) { jit_sync_page(p); }
 #ifdef ARM_TRACE
 uint32_t arm_trace_ring[ARM_TRACE_N]; unsigned arm_trace_pos;   /* a debugging build's last instructions (-DARM_TRACE) */
 #endif
@@ -17,12 +18,12 @@ uint32_t arm_trace_ring[ARM_TRACE_N]; unsigned arm_trace_pos;   /* a debugging b
 void mem_map(uint32_t base, uint32_t size) {
   if (!size) return;
   for (uint32_t p = base >> PAGE_SHIFT; p <= (base + size - 1) >> PAGE_SHIFT; p++)
-    if (!mem_page[p]) mem_page[p] = calloc(1, PAGE_SIZE);
+    if (!mem_page[p]) { mem_page[p] = calloc(1, PAGE_SIZE); mem_sync(p); }
 }
 void mem_unmap(uint32_t base, uint32_t size) {
   if (!size) return;
   if (base + size - 1 >= jit_lo) jit_invalidate(base, base + size - 1);
-  for (uint32_t p = base >> PAGE_SHIFT; p <= (base + size - 1) >> PAGE_SHIFT; p++) { free(mem_page[p]); mem_page[p] = 0; }
+  for (uint32_t p = base >> PAGE_SHIFT; p <= (base + size - 1) >> PAGE_SHIFT; p++) { free(mem_page[p]); mem_page[p] = 0; mem_sync(p); }
 }
 int mem_mapped(uint32_t base, uint32_t size) {
   if (!size) return 1;
@@ -45,6 +46,7 @@ int mem_read(void *dst, uint32_t a, uint32_t n) {
 }
 int mem_write(uint32_t a, const void *src, uint32_t n) {
   const uint8_t *d = src;
+  if (n > 1) mem_touch(a, n);                       /* (the whole range: mem_ptr marks where it starts) */
   while (n) {
     uint8_t *p = mem_ptr(a); if (!p) return 0;
     uint32_t k = PAGE_SIZE - (a & (PAGE_SIZE - 1)); if (k > n) k = n;
@@ -171,9 +173,12 @@ static inline uint32_t ld32a_(Arm *s, uint32_t a, uint32_t pc, uint32_t n) {  /*
   uint32_t v; memcpy(&v, p + OFF(a & ~3u), 4);
   return v;
 }
+/* The interpreter's stores note a granule holding translated code (JIT_NOTE, arm.h: no call, which costs arm_run more
+ * than the test does); jit_enter looks at it again before translated code next runs. */
 static inline void st32_(Arm *s, uint32_t a, uint32_t v, uint32_t pc, uint32_t n) {
   uint8_t *p = PAGE(a);
   if (__builtin_expect(!p, 0)) { s->count += n; fault(s, 0, pc, a); }
+  JIT_NOTE(a);
   memcpy(p + OFF(a & ~3u), &v, 4);
 }
 static inline uint32_t ld8_(Arm *s, uint32_t a, uint32_t pc, uint32_t n) {
@@ -184,6 +189,7 @@ static inline uint32_t ld8_(Arm *s, uint32_t a, uint32_t pc, uint32_t n) {
 static inline void st8_(Arm *s, uint32_t a, uint32_t v, uint32_t pc, uint32_t n) {
   uint8_t *p = PAGE(a);
   if (__builtin_expect(!p, 0)) { s->count += n; fault(s, 0, pc, a); }
+  JIT_NOTE(a);
   p[OFF(a)] = (uint8_t)v;
 }
 static inline uint32_t ld16_(Arm *s, uint32_t a, uint32_t pc, uint32_t n) {
@@ -195,6 +201,7 @@ static inline uint32_t ld16_(Arm *s, uint32_t a, uint32_t pc, uint32_t n) {
 static inline void st16_(Arm *s, uint32_t a, uint32_t v, uint32_t pc, uint32_t n) {
   uint8_t *p = PAGE(a);
   if (__builtin_expect(!p, 0)) { s->count += n; fault(s, 0, pc, a); }
+  JIT_NOTE(a);
   uint16_t h = (uint16_t)v; memcpy(p + OFF(a & ~1u), &h, 2);
 }
 

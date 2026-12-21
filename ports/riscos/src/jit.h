@@ -1,6 +1,8 @@
 /* The ARM translator (jit.c): hot ARM code turned into WebAssembly while it runs, loaded into the program with
- * ossys_code_load (ADR 0086). Stage 1 translates code in the ROM modules' range (JIT_ROM_LO upward) in the 32-bit
- * modes. The interpreter (arm.c) offers it the target of each taken branch at or above jit_lo.
+ * ossys_code_load (ADR 0086). It translates code from JIT_LO upward (applications, the RMA, dynamic areas, the ROM
+ * modules) in the 32-bit modes, with a write guard on the 4 KiB granules that hold translated code; RISCOS_JIT_RANGE=rom
+ * keeps it to the ROM modules' range (JIT_ROM_LO upward), as stage 1 was. The interpreter (arm.c) offers it the target
+ * of each taken branch at or above jit_lo.
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #ifndef RISCOS_JIT_H
 #define RISCOS_JIT_H
@@ -8,12 +10,14 @@
 #include "arm.h"
 #include <stdio.h>
 
+#define JIT_LO 0x8000u
 #define JIT_ROM_LO 0xFC000000u
 
 /* The lowest address translated; ~0 while the translator is off (natively always). */
 extern uint32_t jit_lo;
 /* Why translated code last went back to the interpreter: 0 at a target not translated (or the translated range left),
- * 1 when the budget ran low, 2 at an instruction it does not translate (at r[15]), 3 at a SWI. */
+ * 1 when the budget ran low, 2 at an instruction it does not translate (at r[15]), 3 at a SWI, 4 after a store that
+ * overwrote translated code. */
 extern int jit_exit;
 
 /* The interpreter's question before jit_enter, inline: whether pc is translated (in the cache of targets), or this is
@@ -36,6 +40,8 @@ static inline int jit_wanted(uint32_t pc) {
  * returns what is left of it. s->r[15] is then where the interpreter goes on. Counts pc's heat, and translates hot
  * code, on the way. */
 uint32_t jit_enter(Arm *s, uint32_t pc, uint32_t budget);
+/* Page p's entry in mem_page changed (arm.c's mem_sync): generated code's own table for stores follows it. */
+void jit_sync_page(uint32_t p);
 /* Drops the translations of code in [lo, hi] (hi the last byte): its bytes are to change, or have. */
 void jit_invalidate(uint32_t lo, uint32_t hi);
 /* RISCOS_STATS: what the translator did. */

@@ -172,7 +172,7 @@ static void screen_fit(uint32_t need) {
   memset(m + screen_cap, 0, need - screen_cap);
   if (screen_mem && m != screen_mem) mem_moved++;
   screen_mem = m; screen_cap = need;
-  for (uint32_t off = 0; off < need; off += PAGE_SIZE) mem_page[(SCREEN_BASE + off) >> PAGE_SHIFT] = m + off;
+  for (uint32_t off = 0; off < need; off += PAGE_SIZE) { mem_page[(SCREEN_BASE + off) >> PAGE_SHIFT] = m + off; mem_sync((SCREEN_BASE + off) >> PAGE_SHIFT); }
 }
 int screen_place(uint32_t a) { return !screen_mem ? 0 : a - SCREEN_BASE < scr_area ? 1 : 2; }
 uint8_t *screen_reach(uint32_t a) {

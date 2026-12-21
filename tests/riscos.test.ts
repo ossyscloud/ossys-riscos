@@ -1394,6 +1394,61 @@ describe.skipIf(!ready)("riscos on the whole stack", () => {
     }
   }, 240_000);
 
+  // OS_BGet's read-ahead (files.c): bytes read ahead are not used once the file changes, through either handle; the
+  // pointer moved either way; the extent cut; the end of the file with the carry set, as before.
+  it("reads a file byte by byte through a buffer that follows writes, pointers, extents and the end", async () => {
+    await put("home/rb,fff", [
+      'f%=OPENOUT("rbfile"):FOR i%=0 TO 70099:BPUT#f%,i% AND 255:NEXT:CLOSE#f%',
+      'f%=OPENUP("rbfile"):g%=OPENIN("rbfile")',
+      "a%=BGET#g%:PTR#f%=1:BPUT#f%,200:b%=BGET#g%",
+      "PTR#g%=70000:c%=BGET#g%:PTR#f%=70001:BPUT#f%,7:d%=BGET#g%",
+      "PTR#f%=10:BPUT#f%,9:PTR#f%=10:x%=BGET#f%:PTR#g%=5:y%=BGET#g%",
+      "EXT#f%=50000:PTR#g%=49999:e%=BGET#g%",
+      'SYS "OS_BGet",,g% TO r%;fl%',
+      'PRINT a%;" ";b%;" ";c%;" ";d%;" ";x%;" ";y%;" ";e%;" ";r%;" ";fl% AND 2;" ";EOF#g%',
+      "CLOSE#f%:CLOSE#g%",
+      "",
+    ].join("\n"));
+    expect(await s.run("/usr/bin/riscos -quit rb", 60_000)).toMatch(/0 200 112 7 9 5 79 -1 2 -1\n$/);
+  }, 90_000);
+
+  // Applications' own code translated (stage 2): code BASIC's assembler writes again and again over code already
+  // translated, and code that stores over its own next instruction, which must run what it wrote; translated at once,
+  // and at the usual threshold.
+  it("runs code assembled again over translated code, and code that writes its own next instruction", async () => {
+    await put("home/asm,fff", [
+      "DIM code% 512:bad%=0",
+      "FOR pass%=1 TO 60",
+      "  FOR opt%=0 TO 2 STEP 2",
+      "    P%=code%",
+      "    [OPT opt%",
+      "    MOV R1,#0",
+      "    .loop ADD R1,R1,#(pass% AND 255)",
+      "    SUBS R0,R0,#1",
+      "    BNE loop",
+      "    MOV R0,R1",
+      "    MOV PC,R14",
+      "    .sm ADR R2,patch",
+      "    LDR R3,newins",
+      "    STR R3,[R2]",
+      "    .patch MOV R0,#1",
+      "    MOV PC,R14",
+      "    .newins MOV R0,#2",
+      "    ]",
+      "  NEXT",
+      "  A%=1000:r%=USR(code%):IF r%<>1000*pass% THEN bad%+=1",
+      "  FOR i%=1 TO 20:patch!0=&E3A00001:r%=USR(sm):IF r%<>2 THEN bad%+=1",
+      "  NEXT",
+      "NEXT",
+      'PRINT "asm done ";bad%',
+      "",
+    ].join("\n"));
+    for (const hot of ["1", ""]) {
+      await s.run(`set RISCOS_JIT_HOT ${hot || '""'}`, 30_000);
+      expect(await s.run("/usr/bin/riscos -quit asm", 90_000)).toMatch(/asm done 0\n$/);
+    }
+  }, 200_000);
+
   // The interpreter's instruction tests built for OSSys with every block translated at once wherever it is, and each
   // block run both ways, the translator's and the interpreter's, and compared (-DJIT_CHECK); then random short blocks.
   const cc = new URL("toolchains/musl/ossys-cc", root);
@@ -1406,7 +1461,7 @@ describe.skipIf(!ready)("riscos on the whole stack", () => {
         new URL("armtest.c", import.meta.url).pathname, ...["arm.c", "fpa.c", "jit.c"].map((f) => new URL(f, src).pathname), "-lm"], { encoding: "utf8" });
       expect(r.stderr).toBe("");
       await put("home/armtest", readFileSync(exe), 0o755);
-      expect(await s.run("/home/armtest random 3000", 120_000)).toMatch(/^translator: \d+ blocks run both ways \(\d+ not compared: they wrote their own code\)\nall 48 passed\n$/);
+      expect(await s.run("/home/armtest random 3000", 120_000)).toMatch(/^translator: \d+ blocks run both ways \(\d+ wrote their own code\)\nall 48 passed\n$/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -20,12 +20,22 @@
  * does without translation. A block with too little budget left, at a target not translated or an instruction not
  * translated, goes back to the interpreter.
  *
- * Stage 1 translates only the ROM modules' range (JIT_ROM_LO upward), where nothing but the kernel's loading of a
- * module and the 26-bit shim's scanf patch writes: those call jit_invalidate, as OS_SynchroniseCodeAreas does. A
- * block dropped three times stays interpreted. Code there is never 26-bit (a 26-bit PC cannot reach it), and the
- * 26-bit shim's page checks (arm_run's) never act there, so translated code needs none of them.
+ * Code is translated from JIT_LO upward, in the 32-bit modes: applications, the RMA, dynamic areas, the ROM modules.
+ * What may change it:
+ * - generated code's stores: they go through wtab, by 4 KiB granule (Gran), null where the granule holds translated
+ *   code; there jit_wslow drops the blocks the store overwrites, and the block goes back to the interpreter after
+ *   that store, so that a block writing its own instructions runs what it wrote, as the processor would;
+ * - the interpreter's stores: in a page holding translated code (mem_code), one to a granule holding it (jit_gbits) is
+ *   noted in jit_ring, inline (arm.h's JIT_NOTE), and treated as the kernel's writes are:
+ * - the kernel's writes (mem_ptr, mem_write: mem_touch): the granules they reach are marked, and before translated code
+ *   next runs (jit_enter) each block there is compared with the instructions it was made from, kept in wpool;
+ * - the kernel replacing code (a module's loading and killing, mem_unmap, OS_SynchroniseCodeAreas, the 26-bit shim's
+ *   scanf patch): jit_invalidate.
+ * A block dropped three times by overwrites stays interpreted. 26-bit code (the shim's) is left to the interpreter,
+ * and a change of the shim's ranges, which links were made under, flushes everything.
  *
- * RISCOS_JIT=0 turns it off; RISCOS_JIT_HOT=n sets the threshold; RISCOS_STATS reports what it did.
+ * RISCOS_JIT=0 turns it off; RISCOS_JIT_RANGE=rom keeps it to the ROM modules' range (stage 1's); RISCOS_JIT_HOT=n sets
+ * the threshold; RISCOS_STATS reports what it did.
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #include "jit.h"
 #include <stdlib.h>
@@ -34,10 +44,14 @@
 int jit_exit;
 JitMap *jit_map;
 uint8_t jit_tick[JIT_TICKN], jit_every = 1;
+uint16_t mem_code[1u << (32 - PAGE_SHIFT)];
+uint32_t *jit_gbits, jit_ring[JIT_RINGN], jit_nring;
 
 #ifndef __wasm__
 
 uint32_t jit_lo = ~0u;
+void mem_touch(uint32_t a, uint32_t n) { (void)a; (void)n; }
+void jit_sync_page(uint32_t p) { (void)p; }
 uint32_t jit_enter(Arm *s, uint32_t pc, uint32_t budget) { (void)s; (void)pc; return budget; }
 void jit_invalidate(uint32_t lo, uint32_t hi) { (void)lo; (void)hi; }
 void jit_report(FILE *f) { (void)f; }
@@ -51,7 +65,7 @@ uint32_t jit_ref; jmp_buf *jit_ref_jmp; unsigned long jit_checked, jit_mismatche
 #include <time.h>
 #include <ossys/code.h>
 
-uint32_t jit_lo = JIT_ROM_LO;
+uint32_t jit_lo = JIT_LO;
 
 #define MAXN 64                 /* instructions in a block at most */
 #define GRANULE 4096u           /* a block never crosses one (stage 2's write guard works in these) */
@@ -59,7 +73,9 @@ uint32_t jit_lo = JIT_ROM_LO;
 #define ENT_BITS 14
 #define ENTN (1u << ENT_BITS)   /* entries: every address counted, translated or refused */
 #define MAPN JIT_MAPN           /* the cache of targets: direct-mapped */
-#define NBLK 8192               /* blocks translated, until everything is flushed */
+#define NBLK 16384              /* blocks translated, until everything is flushed */
+#define NWORDS (1u << 17)       /* their instructions, kept to compare with memory (mem_touch) */
+#define SUSPN 1024              /* granules the kernel or the interpreter may have changed, to look at again */
 #define NLINK 65536             /* link words */
 #define NMOD 2048               /* modules loaded */
 #define DROPS 3                 /* a block dropped this often stays interpreted */
@@ -70,10 +86,12 @@ typedef JitMap Map;
 typedef struct {
   uint32_t start, end;          /* the bytes translated: [start, end) */
   int32_t ent, mod, links;      /* its entry (-1 once dropped), its module, the first link word that leads to it */
-#ifdef JIT_CHECK
-  uint32_t words[MAXN];
-#endif
+  int32_t gnext;                /* the next block in its granule, + 1 */
+  uint32_t wofs;                /* its instructions in wpool */
 } Blk;
+/* A 4 KiB granule of a page holding translated code: its blocks (a list through gnext, + 1), how many, and whether the
+ * kernel may have written to it since it was last looked at. The generated stores read n (offset 4). */
+typedef struct { int32_t first; uint16_t n; uint8_t suspect, pad; } Gran;
 typedef struct { int32_t first, live; } Mod;
 
 static Arm *cpu_;
@@ -85,7 +103,15 @@ static Blk *blk; static int nblk, nlive;
 static uint32_t *link_fn; static int32_t *link_next; static int nlink;
 static Mod mods[NMOD]; static int nmod;
 static int32_t pend[BATCH]; static int npend;
-static struct { unsigned long blocks, modules, bytes, insns, entries, offered, chained, drops, flushes, never, failed; double secs; } st;
+static Gran *gran[1u << (32 - PAGE_SHIFT)];      /* each page's 256 granules, once it has held code */
+static uint32_t *wpool; static uint32_t nwords;
+static uint32_t susp[SUSPN]; static int nsusp, susp_all;
+static int jit_dropped;                         /* a generated store dropped translated code */
+/* Generated code's table for stores, by 4 KiB granule: the granule's memory, or null where it holds translated code (or
+ * is not mapped), so that a store elsewhere in a page holding code costs no more than in any other page. */
+static uint8_t **wtab;
+static uint32_t ranges26[4];                    /* the 26-bit shim's ranges the translations were made under */
+static struct { unsigned long blocks, modules, bytes, insns, entries, offered, chained, drops, flushes, never, failed, guarded, verified, changed; double secs; } st;
 
 static void flush_all(void);
 
@@ -94,6 +120,7 @@ static void configure(void) {
   configured = 1;
   if ((e = getenv("RISCOS_JIT")) && !strcmp(e, "0")) off = 1;
   if ((e = getenv("RISCOS_JIT_HOT")) && atoi(e) > 0) hot = atoi(e);
+  if ((e = getenv("RISCOS_JIT_RANGE")) && !strcmp(e, "rom")) jit_lo = JIT_ROM_LO;   /* stage 1's range alone */
   jit_every = hot >= 32 ? 8 : 1;
 }
 
@@ -110,8 +137,10 @@ static int setup(Arm *s) {
   if (!configured) configure();
   if (off) return 0;
   ent = calloc(ENTN, sizeof *ent); jmap = calloc(MAPN, sizeof *jmap); blk = calloc(NBLK, sizeof *blk);
-  link_fn = calloc(NLINK, sizeof *link_fn); link_next = calloc(NLINK, sizeof *link_next);
-  if (!ent || !jmap || !blk || !link_fn || !link_next) return 0;
+  link_fn = calloc(NLINK, sizeof *link_fn); link_next = calloc(NLINK, sizeof *link_next); wpool = malloc(NWORDS * 4);
+  wtab = calloc(1u << 20, sizeof *wtab); jit_gbits = calloc(1u << 15, 4);
+  if (!ent || !jmap || !blk || !link_fn || !link_next || !wpool || !wtab || !jit_gbits) return 0;
+  for (uint32_t p = 0; p < (1u << (32 - PAGE_SHIFT)); p++) if (mem_page[p]) jit_sync_page(p);
   jit_map = jmap;
   cpu_ = s;
   ready = 1;
@@ -135,31 +164,127 @@ static void flush_all(void) {
   for (int i = 0; i < nmod; i++) if (mods[i].live) ossys_code_unload(mods[i].first);
   memset(ent, 0, ENTN * sizeof *ent); memset(jmap, 0, MAPN * sizeof *jmap); memset(link_fn, 0, NLINK * sizeof *link_fn);
   ent_used = 0; nblk = nlive = nlink = nmod = npend = 0;
+  for (uint32_t p = 0; p < (1u << (32 - PAGE_SHIFT)); p++)
+    if (gran[p]) { memset(gran[p], 0, 256 * sizeof(Gran)); memset(&jit_gbits[p << 3], 0, 32); mem_code[p] = 0; jit_sync_page(p); }
+  nwords = 0; nsusp = susp_all = 0; jit_nring = 0;
   st.flushes++;
 }
 
-static void drop(int b) {
+/* Drops block b; counted (an overwrite seen by the guard or on looking again, not the kernel's own invalidation of
+ * code it is replacing) towards the back-off. */
+static void drop(int b, int counted) {
   Blk *k = &blk[b];
   if (k->ent < 0) return;
   Ent *e = &ent[k->ent];
   Map *m = &jmap[(e->key >> 2) & (MAPN - 1)];
   if (m->key == e->key) { m->key = 0; m->fn = 0; }
   for (int l = k->links; l >= 0; l = link_next[l]) link_fn[l] = 0;
-  e->fn = ++e->drops >= DROPS ? FN_NEVER : FN_NONE;
+  if (counted && e->drops < 255) e->drops++;
+  e->fn = e->drops >= DROPS ? FN_NEVER : FN_NONE;
   e->count = 0; e->blk = -1;
   if (!--mods[k->mod].live) ossys_code_unload(mods[k->mod].first);
+  Gran *g = &gran[k->start >> PAGE_SHIFT][(k->start >> 12) & 255];
+  int32_t *pp = &g->first;
+  while (*pp && *pp != b + 1) pp = &blk[*pp - 1].gnext;
+  if (*pp) *pp = k->gnext;
+  if (!--g->n) {
+    uint32_t p = k->start >> PAGE_SHIFT, gi = k->start >> 12;
+    if (mem_page[p]) wtab[gi] = mem_page[p] + (k->start & 0xFF000u);
+    jit_gbits[gi >> 5] &= ~(1u << (gi & 31));
+    mem_code[p]--;
+  }
   k->ent = -1;
   nlive--; st.drops++;
 }
 
 void jit_invalidate(uint32_t lo, uint32_t hi) {
   if (!ready) return;
+  if (!lo && hi == ~0u) { if (nblk || ent_used) flush_all(); return; }   /* (everything: as new) */
   for (int b = 0; b < nblk && nlive; b++)
-    if (blk[b].ent >= 0 && blk[b].start <= hi && blk[b].end - 1 >= lo) drop(b);
-  /* (An address refused because of what was there may be translatable now: asked again.) */
+    if (blk[b].ent >= 0 && blk[b].start <= hi && blk[b].end - 1 >= lo) drop(b, 0);
+  /* (An address refused because of what was there may be translatable now: asked again, its back-off forgotten.) */
   if (hi - lo >= GRANULE)
     for (unsigned i = 0; i < ENTN; i++)
-      if (ent[i].fn == FN_NEVER && ent[i].drops < DROPS && ent[i].key >= lo && ent[i].key <= hi) ent[i].fn = FN_NONE, ent[i].count = 0;
+      if (ent[i].fn == FN_NEVER && ent[i].key >= lo && ent[i].key <= hi) ent[i].fn = FN_NONE, ent[i].count = 0, ent[i].drops = 0;
+}
+
+/* ---- The write guard ------------------------------------------------------------------------------------------- */
+
+static Gran *gran_of(uint32_t a, int make) {
+  uint32_t p = a >> PAGE_SHIFT;
+  if (!gran[p]) { if (!make || !(gran[p] = calloc(256, sizeof(Gran)))) return 0; }
+  return &gran[p][(a >> 12) & 255];
+}
+
+/* wtab's entries for page p, from mem_page (arm.c's mem_sync calls this whenever the page changes). */
+void jit_sync_page(uint32_t p) {
+  if (!wtab) return;
+  uint8_t *m = mem_page[p];
+  for (uint32_t g = 0; g < 256; g++) wtab[(p << 8) | g] = m && !(gran[p] && gran[p][g].n) ? m + (g << 12) : 0;
+}
+
+/* Generated code's store of size bytes at a (aligned) into a granule holding translated code: the blocks it overwrites
+ * are dropped, and the block goes back to the interpreter after that store (jit_dropped). */
+static void jit_stored(uint32_t a, uint32_t size) {
+  Gran *g = gran_of(a, 0);
+  if (!g || !g->n) return;
+  for (int32_t x = g->first; x;) {
+    Blk *k = &blk[x - 1];
+    int32_t next = k->gnext;
+    if (k->start < a + size && a < k->end) { drop(x - 1, 1); st.guarded++; jit_dropped = 1; }
+    x = next;
+  }
+}
+/* From generated code: the page a store at a goes to, its overwritten blocks dropped; 0 if unmapped (an abort). */
+static uint32_t jit_wslow(uint32_t a, uint32_t size) {
+  uint8_t *p = mem_page[a >> PAGE_SHIFT];
+  if (!p) return 0;
+  jit_stored(a, size);
+  return (uint32_t)(uintptr_t)(p + (a & 0xFF000u));
+}
+
+/* The kernel's access to guest memory at a, n bytes (a lone pointer, n 1: its granule and the next, which is as far
+ * as the kernel's writes through mem_ptr go; longer ones are mem_write's, which give the whole range): the granules
+ * holding translated code are looked at again before translated code next runs. */
+static void mark(uint32_t g) {
+  Gran *x = gran[g >> 8] ? &gran[g >> 8][g & 255] : 0;
+  if (!x || !x->n || x->suspect) return;
+  x->suspect = 1;
+  if (nsusp < SUSPN) susp[nsusp++] = g; else susp_all = 1;
+}
+void mem_touch(uint32_t a, uint32_t n) {
+  /* (The ROM modules' range is written only by the kernel's loading of a module and the scanf patch, which invalidate;
+     its reads, which are many, MessageTrans's and ResourceFS's among them, need no looking again.) */
+  if (!ready || !n || a >= JIT_ROM_LO) return;
+  uint64_t end = (uint64_t)a + n + (n == 1 ? 4096 : 0);
+  if (end > 0x100000000ull) end = 0x100000000ull;
+  for (uint64_t g = a >> 12; g <= (end - 1) >> 12; g++) mark((uint32_t)g);
+}
+/* The granules the interpreter's stores noted (JIT_NOTE), marked as the kernel's writes are. */
+static void take_ring(void) {
+  if (jit_nring > JIT_RINGN) susp_all = 1;
+  else for (uint32_t i = 0; i < jit_nring; i++) mark(jit_ring[i]);
+  jit_nring = 0;
+}
+/* Each block of a granule looked at again: dropped if its instructions are not what it was translated from. */
+static void verify_gran(Gran *g) {
+  g->suspect = 0;
+  for (int32_t x = g->first; x;) {
+    Blk *k = &blk[x - 1];
+    int32_t next = k->gnext;
+    uint8_t *p = mem_page[k->start >> PAGE_SHIFT];
+    st.verified++;
+    if (!p || memcmp(p + (k->start & (PAGE_SIZE - 1)), &wpool[k->wofs], k->end - k->start)) { drop(x - 1, 1); st.changed++; }
+    x = next;
+  }
+}
+static void verify(void) {
+  if (susp_all) {
+    for (uint32_t p = 0; p < (1u << (32 - PAGE_SHIFT)); p++) if (gran[p]) for (int i = 0; i < 256; i++) verify_gran(&gran[p][i]);
+  } else {
+    for (int i = 0; i < nsusp; i++) { Gran *g = gran[susp[i] >> 8] ? &gran[susp[i] >> 8][susp[i] & 255] : 0; if (g && g->suspect) verify_gran(g); }
+  }
+  nsusp = susp_all = 0;
 }
 
 /* Whether arm_run's checks where the PC changes page (the 26-bit shim's) would leave pc alone in the current mode. */
@@ -407,7 +532,7 @@ static void name_to(Buf *b, const char *s) { uleb_to(b, (uint32_t)strlen(s)); pu
 static void section(Buf *mod, uint8_t id, Buf *body) { byte_to(mod, id); uleb_to(mod, (uint32_t)body->n); put(mod, body->p, body->n); body->n = 0; }
 
 enum {
-  W_UNREACHABLE = 0x00, W_BLOCK = 0x02, W_IF = 0x04, W_END = 0x0b, W_BR = 0x0c, W_RETURN = 0x0f, W_CALL = 0x10,
+  W_UNREACHABLE = 0x00, W_BLOCK = 0x02, W_IF = 0x04, W_ELSE = 0x05, W_END = 0x0b, W_BR = 0x0c, W_RETURN = 0x0f, W_CALL = 0x10,
   W_RETCALLIND = 0x13, W_SELECT = 0x1b, W_GET = 0x20, W_SET = 0x21, W_TEE = 0x22,
   W_LOAD = 0x28, W_LOAD8S = 0x2c, W_LOAD8U = 0x2d, W_LOAD16S = 0x2e, W_LOAD16U = 0x2f,
   W_STORE = 0x36, W_STORE8 = 0x3a, W_STORE16 = 0x3b, W_CONST = 0x41, W_CONST64 = 0x42,
@@ -416,25 +541,26 @@ enum {
   W_SHRS = 0x75, W_SHRU = 0x76, W_ROTR = 0x78, W_ADD64 = 0x7c, W_MUL64 = 0x7e, W_OR64 = 0x84, W_SHL64 = 0x86,
   W_SHRU64 = 0x88, W_WRAP = 0xa7, W_EXTS = 0xac, W_EXTU = 0xad, W_VOID = 0x40,
 };
-/* Types: a block (budget) -> budget; jit_chain (target, link) -> index; jit_abort (pc, addr, budget);
- * jit_shc (v, amount, type, carry in) -> carry; jit_chk (addr, size). */
+/* Types: a block (budget) -> budget; jit_chain (target, link) -> index, and jit_wslow (addr, size) -> page;
+ * jit_abort (pc, addr, budget); jit_shc (v, amount, type, carry in) -> carry; jit_chk (addr, size). */
 enum { T_BLOCK, T_CHAIN, T_ABORT, T_SHC, T_CHK };
 /* Imported functions, by index. */
-enum { F_CHAIN, F_ABORT, F_SHC, F_CHK };
+enum { F_CHAIN, F_ABORT, F_SHC, F_WSLOW, F_CHK };
 #ifdef JIT_CHECK
-#define NIMP 4
+#define NIMP 5
 #else
-#define NIMP 3
+#define NIMP 4
 #endif
 
 /* Locals: the budget (the parameter), R0 to R14, N Z C V, scratch; one i64. */
-enum { L_B, L_R, L_N = L_R + 15, L_Z, L_C, L_V, L_A, L_BV, L_RES, L_ADDR, L_PAGE, L_SC, L_T, L_FI, L_FA, L_X, L_Y, L_W, L_FN, L_Q };
+enum { L_B, L_R, L_N = L_R + 15, L_Z, L_C, L_V, L_A, L_BV, L_RES, L_ADDR, L_PAGE, L_SC, L_T, L_FI, L_FA, L_X, L_Y, L_W, L_FN, L_SL, L_Q };
 #define NI32 (L_Q - 1)
 
 static Buf *c;                  /* the function being written */
 static int depth;               /* constructs open inside the block the aborts leave by */
 static uint32_t wrote;          /* the registers it writes */
 static int flags_used, flags_written;
+static int blk_n;               /* the block's length */
 
 static void B(uint8_t x) { byte_to(c, x); }
 static void U(uint32_t x) { uleb_to(c, x); }
@@ -525,6 +651,28 @@ static void host(int la, int i, uint32_t mask) {
   G(la); K(PAGE_SHIFT); B(W_SHRU); K(2); B(W_SHL); MEM(W_LOAD, 2, ADDR(mem_page)); TEE(L_PAGE);
   B(W_EQZ); IF(); G(la); SET(L_FA); K((uint32_t)i); SET(L_FI); B(W_BR); U((uint32_t)depth); END();
   G(L_PAGE); G(la); K(mask); B(W_AND); B(W_ADD);
+}
+/* The host address for a store of size bytes at the address in local la: through wtab, by granule; where that is
+ * null, jit_wslow (L_SL then set) drops what the store overwrites, or gives 0 for a page not mapped: the abort. */
+static void host_st(int la, int i, uint32_t mask, uint32_t size) {
+  G(la); K(12); B(W_SHRU); K(2); B(W_SHL); MEM(W_LOAD, 2, ADDR(wtab)); TEE(L_PAGE);
+  B(W_EQZ); IF();
+    G(la); K(~(size - 1)); B(W_AND); K(size); B(W_CALL); U(F_WSLOW); TEE(L_PAGE); K(1); SET(L_SL);
+    B(W_EQZ); IF(); G(la); SET(L_FA); K((uint32_t)i); SET(L_FI); B(W_BR); U((uint32_t)depth); END();
+  END();
+  G(L_PAGE); G(la); K(mask & 0xFFFu); B(W_AND); B(W_ADD);
+}
+/* After instruction i's stores: if one went the slow way and dropped translated code (this block's own, perhaps), back
+ * to the interpreter at the next instruction, as the instruction's own effects stand. */
+static void after_store(const Ins *in, int i) {
+  G(L_SL); IF(); K(0); SET(L_SL);
+    K(0); MEM(W_LOAD, 2, ADDR(&jit_dropped)); IF();
+      STK(ADDR(&jit_dropped), 0);
+      writeback();
+      STK(ADDR(&cpu_->r[15]), in->addr + 4); STK(ADDR(&jit_exit), 4);
+      G(L_B); K((uint32_t)(blk_n - 1 - i)); B(W_ADD); B(W_RETURN);
+    END();
+  END();
 }
 static void stored(int la, uint32_t size) {
 #ifdef JIT_CHECK
@@ -690,11 +838,12 @@ static void ls(const Ins *in, int i) {
     if (rd == 15) { G(L_T); K(~3u); B(W_AND); SET(L_T); }
     else { G(L_T); setreg(rd); }
   } else {
-    host(L_ADDR, i, byte ? 0xFFFFFu : 0xFFFFCu);
+    host_st(L_ADDR, i, byte ? 0xFFFFFu : 0xFFFFCu, byte ? 1 : 4);
     stored(L_ADDR, byte ? 1 : 4);
     reg(rd, in->addr + 12);
     if (byte) MEM(W_STORE8, 0, 0); else MEM(W_STORE, 2, 0);
     if (wb) { G(L_W); setreg(rn); }
+    after_store(in, i);
   }
 }
 
@@ -714,11 +863,12 @@ static void hw(const Ins *in, int i) {
     if (wb) { G(L_W); setreg(rn); }
     G(L_T); setreg(rd);
   } else {
-    host(L_ADDR, i, 0xFFFFEu);
+    host_st(L_ADDR, i, 0xFFFFEu, 2);
     stored(L_ADDR, 2);
     reg(rd, in->addr + 12);
     MEM(W_STORE16, 1, 0);
     if (wb) { G(L_W); setreg(rn); }
+    after_store(in, i);
   }
 }
 
@@ -749,7 +899,7 @@ static void lsm(const Ins *in, int i) {
     for (uint32_t r = 0; r < 16; r++) {
       if (!(list & (1u << r))) continue;
       G(L_A); K(first + 4 * k++); B(W_ADD); SET(L_ADDR);
-      host(L_ADDR, i, 0xFFFFCu);
+      host_st(L_ADDR, i, 0xFFFFCu, 4);
       stored(L_ADDR, 4);
       if (r == 15) K(in->addr + 12);
       else if (r == rn && !firstreg && wbf) { G(L_A); K(last); B(W_ADD); }
@@ -758,6 +908,7 @@ static void lsm(const Ins *in, int i) {
       firstreg = 0;
     }
     if (wbf) { G(L_A); K(last); B(W_ADD); setreg(rn); }
+    after_store(in, i);
   }
 }
 
@@ -803,7 +954,7 @@ static void body(const Ins *in, int i) {
 static void emit(Buf *out, const Ins *in, int n, int end) {
   uint32_t start = in[0].addr, used = 0;
   int mem = 0;
-  c = out; depth = 0;
+  c = out; depth = 0; blk_n = n;
   wrote = 0; flags_used = flags_written = 0;
   for (int i = 0; i < n; i++) {
     used |= in[i].ru | in[i].rw; wrote |= in[i].rw;
@@ -873,12 +1024,12 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 static void compile(void) {
   static Ins ins[BATCH][MAXN];
   int lens[BATCH], ends[BATCH], which[BATCH], nb = 0;
-  if (nlink + BATCH * 2 > NLINK || nmod == NMOD || nblk + BATCH > NBLK) { flush_all(); return; }
+  if (nlink + BATCH * 2 > NLINK || nmod == NMOD || nblk + BATCH > NBLK || nwords + BATCH * MAXN > NWORDS) { flush_all(); return; }
   double t0 = now();
   for (int i = 0; i < npend; i++) {
     Ent *e = &ent[pend[i]];
     if (e->fn != FN_QUEUED) continue;
-    if (!(lens[nb] = decode(e->key, ins[nb], &ends[nb]))) { e->fn = FN_NEVER; st.never++; continue; }
+    if (!(lens[nb] = decode(e->key, ins[nb], &ends[nb])) || !gran_of(e->key, 1)) { e->fn = FN_NEVER; st.never++; continue; }
     which[nb++] = pend[i];
   }
   npend = 0;
@@ -900,7 +1051,7 @@ static void compile(void) {
   byte_to(&sec, 0); byte_to(&sec, 0);
 #endif
   name_to(&sec, "env"); name_to(&sec, "table"); byte_to(&sec, 1); byte_to(&sec, 0x70); byte_to(&sec, 0); byte_to(&sec, 0);
-  static const uint8_t types[] = { T_CHAIN, T_ABORT, T_SHC, T_CHK };
+  static const uint8_t types[] = { T_CHAIN, T_ABORT, T_SHC, T_CHAIN, T_CHK };
   for (int k = 0; k < NIMP; k++) { char num[4] = { (char)('0' + k), 0 }; name_to(&sec, "fn"); name_to(&sec, num); byte_to(&sec, 0); uleb_to(&sec, types[k]); }
   section(&mod, 2, &sec);
   uleb_to(&sec, (uint32_t)nb);
@@ -916,7 +1067,7 @@ static void compile(void) {
     uleb_to(&code, (uint32_t)fn.n); put(&code, fn.p, fn.n); fn.n = 0;
   }
   section(&mod, 10, &code);
-  uint32_t funcs[NIMP] = { ADDR(jit_chain), ADDR(jit_abort), ADDR(jit_shc)
+  uint32_t funcs[NIMP] = { ADDR(jit_chain), ADDR(jit_abort), ADDR(jit_shc), ADDR(jit_wslow)
 #ifdef JIT_CHECK
     , ADDR(jit_chk)
 #endif
@@ -935,9 +1086,12 @@ static void compile(void) {
       Ent *e = &ent[which[i]];
       Blk *k = &blk[nblk];
       k->start = e->key; k->end = e->key + 4u * (uint32_t)lens[i]; k->ent = which[i]; k->mod = nmod; k->links = -1;
-#ifdef JIT_CHECK
-      for (int j = 0; j < lens[i]; j++) k->words[j] = ins[i][j].w;
-#endif
+      k->wofs = nwords;
+      for (int j = 0; j < lens[i]; j++) wpool[nwords++] = ins[i][j].w;
+      /* its granule guarded: stores there now take the slow path */
+      Gran *g = gran_of(k->start, 1);
+      k->gnext = g->first; g->first = nblk + 1;
+      if (!g->n++) { uint32_t gi = k->start >> 12; wtab[gi] = 0; jit_gbits[gi >> 5] |= 1u << (gi & 31); mem_code[k->start >> PAGE_SHIFT]++; }
       e->fn = first + i; e->blk = nblk++;
       st.insns += (unsigned long)lens[i];
     }
@@ -956,7 +1110,7 @@ uint32_t jit_ref; jmp_buf *jit_ref_jmp; unsigned long jit_checked, jit_mismatche
 static void mismatch(const Blk *k, const char *what, uint32_t got, uint32_t want) {
   if (jit_mismatches++ < 20) {
     fprintf(stderr, "riscos: translator check: block &%08X (", k->start);
-    for (uint32_t a = k->start; a < k->end; a += 4) fprintf(stderr, "%s%08X", a == k->start ? "" : " ", k->words[(a - k->start) / 4]);
+    for (uint32_t a = k->start; a < k->end; a += 4) fprintf(stderr, "%s%08X", a == k->start ? "" : " ", wpool[k->wofs + (a - k->start) / 4]);
     fprintf(stderr, "): %s &%08X, the interpreter &%08X\n", what, got, want);
   }
 }
@@ -967,7 +1121,7 @@ static uint32_t check(Arm *s, int32_t fn, uint32_t pc, uint32_t budget) {
   Ent *e = find(pc, 0);
   const Blk *k = &blk[e->blk];
   for (uint32_t a = k->start; a < k->end; a += 4)
-    if (mem_rd32(a) != k->words[(a - k->start) / 4]) { mismatch(k, "an instruction changed under it", mem_rd32(a), k->words[(a - k->start) / 4]); break; }
+    if (mem_rd32(a) != wpool[k->wofs + (a - k->start) / 4]) { mismatch(k, "an instruction changed under it", mem_rd32(a), wpool[k->wofs + (a - k->start) / 4]); break; }
   Arm a0 = *s;
   jmp_buf jb, *aj = s->abort_jmp;
   volatile int tf = 0;
@@ -979,11 +1133,11 @@ static uint32_t check(Arm *s, int32_t fn, uint32_t pc, uint32_t budget) {
   chk_jmp = 0;
   int x1 = jit_exit;
   if (!tf && x1 == 1) return b1;
-  /* A block that stores into its own instructions is not comparable: the interpreter runs what it wrote (stage 1's
-     range is never written so; stage 2's write guard is for this). */
+  /* (A block that stores into its own instructions goes back to the interpreter after that store, the write guard
+     having dropped it: compared as any other, and counted.) */
   int own = 0;
   for (int i = 0; i < chk_n; i++) own |= chk_log[i].addr < k->end && chk_log[i].addr + chk_log[i].size > k->start;
-  if (own) { jit_selfmod++; return b1; }
+  if (own) jit_selfmod++;
   Arm a1 = *s;
   for (int i = 0; i < chk_n; i++) memcpy(chk_log[i].now, mem_ptr(chk_log[i].addr), chk_log[i].size);
   for (int i = chk_n; i--;) memcpy(mem_ptr(chk_log[i].addr), chk_log[i].old, chk_log[i].size);
@@ -1025,6 +1179,13 @@ uint32_t jit_enter(Arm *s, uint32_t pc, uint32_t budget) {
   if (!ready && !setup(s)) { jit_lo = ~0u; return budget; }
   if (s != cpu_) { flush_all(); cpu_ = s; }
   jit_last = budget;
+  /* (The kernel's writes since translated code last ran; the 26-bit shim's ranges, which links were made under.) */
+  if (jit_nring) take_ring();
+  if (nsusp | susp_all) verify();
+  if (s->enter26_lo != ranges26[0] || s->enter26_hi != ranges26[1] || s->svc26_lo != ranges26[2] || s->svc26_hi != ranges26[3]) {
+    if (nblk) flush_all();
+    ranges26[0] = s->enter26_lo; ranges26[1] = s->enter26_hi; ranges26[2] = s->svc26_lo; ranges26[3] = s->svc26_hi;
+  }
   for (;;) {
     jit_exit = 0;
     if (pc < jit_lo || !(s->cpsr & 0x10)) return budget;
@@ -1057,10 +1218,10 @@ uint32_t jit_enter(Arm *s, uint32_t pc, uint32_t budget) {
 void jit_report(FILE *f) {
   if (off && !st.failed) { fprintf(f, "[riscos] the ARM translator: off\n"); return; }
   fprintf(f, "[riscos] the ARM translator: %lu blocks (%lu instructions) in %lu modules, %lu bytes, %.1f ms compiling; "
-          "%lu entries from the interpreter (%lu looked up), %lu links made, %lu dropped, %lu never, %lu flushes\n",
-          st.blocks, st.insns, st.modules, st.bytes, st.secs * 1e3, st.entries, st.offered, st.chained, st.drops, st.never, st.flushes);
+          "%lu entries from the interpreter (%lu looked up), %lu links made, %lu dropped (%lu by its own stores, %lu of %lu looked at again after other writes), %lu never, %lu flushes\n",
+          st.blocks, st.insns, st.modules, st.bytes, st.secs * 1e3, st.entries, st.offered, st.chained, st.drops, st.guarded, st.changed, st.verified, st.never, st.flushes);
 #ifdef JIT_CHECK
-  fprintf(f, "[riscos] the ARM translator's check: %lu blocks run both ways, %lu mismatches, %lu not compared (they wrote their own code)\n", jit_checked, jit_mismatches, jit_selfmod);
+  fprintf(f, "[riscos] the ARM translator's check: %lu blocks run both ways, %lu mismatches; %lu of the blocks wrote their own code\n", jit_checked, jit_mismatches, jit_selfmod);
 #endif
 }
 

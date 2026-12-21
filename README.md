@@ -9,13 +9,22 @@ OS kernel of its own, the Wimp in OSSys's terms, and the screen; RISC OS 5's
 own modules (BASIC, the SharedCLibrary, the FontManager, the Toolbox, the ROM
 applications...) run on it.
 
-Hot code in the ROM modules' range is translated to WebAssembly while it runs
-(`src/jit.c`, the base's ADR 0097): BASIC and the FontManager run about three
-times as fast. Configure ▸ RISC OS has a tick for it; `RISCOS_JIT=0` in a program's environment turns the translator
-off, `RISCOS_JIT_HOT=n` sets how many entries make a block hot, and
+Hot ARM code is translated to WebAssembly while it runs (`src/jit.c`, the
+base's ADR 0097): the ROM modules', applications' own, and the module and
+dynamic areas'. BASIC and the FontManager run about three times as fast, C
+programs such as MD5 and cjpeg three to four times. A store into a 4 KiB granule
+holding translated code, or the kernel's write there, drops the blocks it
+changes, so code that is loaded, decompressed or assembled at run time stays
+correct; 26-bit code is left to the interpreter. Configure ▸ RISC OS has a tick
+for it; `RISCOS_JIT=0` in a program's environment turns the translator off,
+`RISCOS_JIT_RANGE=rom` keeps it to the ROM modules' range (as in 0.12),
+`RISCOS_JIT_HOT=n` sets how many entries make a block hot, and
 `RISCOS_STATS=1` reports what it did. `RISCOS_JIT_CHECK=1` makes the recipe
 also build a checking `riscos` that runs every translated block both ways and
 compares them.
+
+`OS_BGet` reads through a 64 KiB read-ahead kept in each open file's handle
+(`src/files.c`), used only while nothing has changed any file since it was read.
 
 Licence: BSD-3-Clause, OSSys's own work, as the base is. NOTICE says what in it
 follows RISC OS Open's sources, and the terms of RISC OS 5's modules, which are
