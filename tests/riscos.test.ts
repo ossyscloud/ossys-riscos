@@ -1450,7 +1450,8 @@ describe.skipIf(!ready)("riscos on the whole stack", () => {
   }, 200_000);
 
   // The interpreter's instruction tests built for OSSys with every block translated at once wherever it is, and each
-  // block run both ways, the translator's and the interpreter's, and compared (-DJIT_CHECK); then random short blocks.
+  // block run both ways, the translator's and the interpreter's, and compared (-DJIT_CHECK); then random short blocks,
+  // in the 32-bit user mode and in the 26-bit user and SVC modes (with R15 read with the PSR, MOVS pc, LDM ^, TEQP).
   const cc = new URL("toolchains/musl/ossys-cc", root);
   it.skipIf(!existsSync(new URL(".cache/sysroot", root)))("runs the instruction tests and random blocks translated, each block compared with the interpreter", async () => {
     const dir = mkdtempSync(join(tmpdir(), "armtest-jit-"));
@@ -1461,7 +1462,7 @@ describe.skipIf(!ready)("riscos on the whole stack", () => {
         new URL("armtest.c", import.meta.url).pathname, ...["arm.c", "fpa.c", "jit.c"].map((f) => new URL(f, src).pathname), "-lm"], { encoding: "utf8" });
       expect(r.stderr).toBe("");
       await put("home/armtest", readFileSync(exe), 0o755);
-      expect(await s.run("/home/armtest random 3000", 120_000)).toMatch(/^translator: \d+ blocks run both ways \(\d+ wrote their own code\)\nall 48 passed\n$/);
+      expect(await s.run("/home/armtest random 3000", 120_000)).toMatch(/^translator: \d+ blocks run both ways \(\d+ wrote their own code\)\nall 50 passed\n$/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -15,8 +15,11 @@ dynamic areas'. BASIC and the FontManager run about three times as fast, C
 programs such as MD5 and cjpeg three to four times. A store into a 4 KiB granule
 holding translated code, or the kernel's write there, drops the blocks it
 changes, so code that is loaded, decompressed or assembled at run time stays
-correct; 26-bit code is left to the interpreter. Configure ▸ RISC OS has a tick
-for it; `RISCOS_JIT=0` in a program's environment turns the translator off,
+correct. 26-bit code (the shim's programs and modules) is translated too, since
+0.14, its blocks kept apart from 32-bit ones by the mode they run in: a loop of
+26-bit code runs about four times as fast. Configure ▸ RISC OS has a tick for
+it; `RISCOS_JIT=0` in a program's environment turns the translator off,
+`RISCOS_JIT26=0` leaves 26-bit code to the interpreter,
 `RISCOS_JIT_RANGE=rom` keeps it to the ROM modules' range (as in 0.12),
 `RISCOS_JIT_HOT=n` sets how many entries make a block hot, and
 `RISCOS_STATS=1` reports what it did. `RISCOS_JIT_CHECK=1` makes the recipe

@@ -1,6 +1,6 @@
 /* The ARM translator (jit.c): hot ARM code turned into WebAssembly while it runs, loaded into the program with
  * ossys_code_load (ADR 0086). It translates code from JIT_LO upward (applications, the RMA, dynamic areas, the ROM
- * modules) in the 32-bit modes, with a write guard on the 4 KiB granules that hold translated code; RISCOS_JIT_RANGE=rom
+ * modules) in the 32-bit and the 26-bit modes, with a write guard on the 4 KiB granules that hold translated code; RISCOS_JIT_RANGE=rom
  * keeps it to the ROM modules' range (JIT_ROM_LO upward), as stage 1 was. The interpreter (arm.c) offers it the target
  * of each taken branch at or above jit_lo.
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
@@ -29,7 +29,8 @@ typedef struct { uint32_t key; int32_t fn; } JitMap;
 extern JitMap *jit_map;
 extern uint8_t jit_tick[JIT_TICKN], jit_every;
 static inline int jit_wanted(uint32_t pc) {
-  if (jit_map && jit_map[(pc >> 2) & (JIT_MAPN - 1)].key == pc) return 1;
+  /* (The cache's keys carry the mode in their low bits: jit.c's kbits.) */
+  if (jit_map && (jit_map[(pc >> 2) & (JIT_MAPN - 1)].key ^ pc) < 4u) return 1;
   uint8_t *t = &jit_tick[(pc >> 2) & (JIT_TICKN - 1)];
   if (*t) { --*t; return 0; }
   *t = (uint8_t)(jit_every - 1);
@@ -46,7 +47,7 @@ void jit_sync_page(uint32_t p);
 void jit_invalidate(uint32_t lo, uint32_t hi);
 /* RISCOS_STATS: what the translator did. */
 void jit_report(FILE *f);
-/* For the tests: translate from lo upward (0 for everything, 32-bit modes), at hot entries (1: at once). */
+/* For the tests: translate from lo upward (0 for everything), at hot entries (1: at once). */
 void jit_configure(uint32_t lo, int hot);
 
 #ifdef JIT_CHECK

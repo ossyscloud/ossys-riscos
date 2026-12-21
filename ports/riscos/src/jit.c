@@ -3,7 +3,7 @@
  *
  * A block runs from an address entered by a taken branch to the first instruction that writes the PC (B, BL, a data
  * processing instruction, LDR or LDM to R15), to an instruction not translated (SWIs, floating point, MSR but of the
- * flags alone, coprocessors, LDM and STM with ^, SWP...), to 64 instructions, or to a 4 KiB granule's end, whichever
+ * flags alone, coprocessors, LDM and STM with ^ but where noted below, SWP...), to 64 instructions, or to a 4 KiB granule's end, whichever
  * is first.
  * Conditional instructions stay inside it as ifs. Each block is a WebAssembly function (budget) -> budget: it keeps the
  * registers it uses in locals for its length (all loaded at its start, the ones it writes stored at every exit) and
@@ -20,8 +20,22 @@
  * does without translation. A block with too little budget left, at a target not translated or an instruction not
  * translated, goes back to the interpreter.
  *
- * Code is translated from JIT_LO upward, in the 32-bit modes: applications, the RMA, dynamic areas, the ROM modules.
- * What may change it:
+ * Code is translated from JIT_LO upward: applications, the RMA, dynamic areas, the ROM modules.
+ *
+ * In the 26-bit modes too (the shim's, ADR 0084): a block is keyed by its address and the mode it runs in, in the key's
+ * low bits (kbits: 0 the 32-bit modes, 1 the 26-bit user mode, 3 the 26-bit privileged ones), so that 26-bit and
+ * 32-bit code at one address are never confused, and the key's mode is the block's throughout: nothing inside a block
+ * changes the mode, which changes only at its exit, by jit_psr26, back to jit_enter, which looks the next block up in
+ * the new mode. In a 26-bit block R15 read as an operand carries the PSR as arm.c's arm_r15_26 makes it (DP's Rm, STR
+ * and STM of the PC, BL's R14); a write of the PC is arm.c's pc26: MOVS pc and LDM ^ with the PC take the flags (in the
+ * user mode) or the whole PSR (by jit_psr26, where I, F or the mode change), TEQP and the like likewise, and under
+ * the shim a user-mode return with I and F set enters the 32-bit library as arm.c's does. The shim's checks where the
+ * PC changes page (arm_run) come only where blocks start, since a block stays inside a granule; quiet26 makes them
+ * there, at entry and when a link is made. Left to the interpreter in the 26-bit modes, as in the 32-bit ones: LDM and
+ * STM with ^ in a privileged mode but a load of the PC (the user bank), SWIs, floating point, MSR and MRS of the SPSR,
+ * SWP, LDRD and STRD, coprocessors and media instructions. RISCOS_JIT26=0 leaves 26-bit code to the interpreter.
+ *
+ * What may change translated code:
  * - generated code's stores: they go through wtab, by 4 KiB granule (Gran), null where the granule holds translated
  *   code; there jit_wslow drops the blocks the store overwrites, and the block goes back to the interpreter after
  *   that store, so that a block writing its own instructions runs what it wrote, as the processor would;
@@ -31,11 +45,11 @@
  *   next runs (jit_enter) each block there is compared with the instructions it was made from, kept in wpool;
  * - the kernel replacing code (a module's loading and killing, mem_unmap, OS_SynchroniseCodeAreas, the 26-bit shim's
  *   scanf patch): jit_invalidate.
- * A block dropped three times by overwrites stays interpreted. 26-bit code (the shim's) is left to the interpreter,
- * and a change of the shim's ranges, which links were made under, flushes everything.
+ * A block dropped three times by overwrites stays interpreted. A change of the shim's ranges, which links and the
+ * 26-bit blocks were made under, flushes everything.
  *
  * RISCOS_JIT=0 turns it off; RISCOS_JIT_RANGE=rom keeps it to the ROM modules' range (stage 1's); RISCOS_JIT_HOT=n sets
- * the threshold; RISCOS_STATS reports what it did.
+ * the threshold; RISCOS_STATS reports what it did, and where 26-bit code went back to the interpreter, by kind.
  * Copyright (c) 2026, the OSSys authors. BSD-3-Clause. */
 #include "jit.h"
 #include <stdlib.h>
@@ -111,7 +125,12 @@ static int jit_dropped;                         /* a generated store dropped tra
  * is not mapped), so that a store elsewhere in a page holding code costs no more than in any other page. */
 static uint8_t **wtab;
 static uint32_t ranges26[4];                    /* the 26-bit shim's ranges the translations were made under */
-static struct { unsigned long blocks, modules, bytes, insns, entries, offered, chained, drops, flushes, never, failed, guarded, verified, changed; double secs; } st;
+static int no26;                                /* RISCOS_JIT26=0: 26-bit code left to the interpreter */
+/* A block is keyed by its address and the mode it runs in, in the address's low bits: 0 for the 32-bit modes, 1 for
+ * the 26-bit user mode, 3 for the 26-bit privileged modes. kbits is the block's while it is decoded and written. */
+static uint32_t kbits;
+static inline uint32_t mode_bits(uint32_t cpsr) { return (cpsr & 0x10) ? 0 : (cpsr & 3) ? 3 : 1; }
+static struct { unsigned long blocks, blocks26, entries26, modules, bytes, insns, entries, offered, chained, drops, flushes, never, failed, guarded, verified, changed; double secs; } st;
 
 static void flush_all(void);
 
@@ -121,6 +140,7 @@ static void configure(void) {
   if ((e = getenv("RISCOS_JIT")) && !strcmp(e, "0")) off = 1;
   if ((e = getenv("RISCOS_JIT_HOT")) && atoi(e) > 0) hot = atoi(e);
   if ((e = getenv("RISCOS_JIT_RANGE")) && !strcmp(e, "rom")) jit_lo = JIT_ROM_LO;   /* stage 1's range alone */
+  if ((e = getenv("RISCOS_JIT26")) && !strcmp(e, "0")) no26 = 1;
   jit_every = hot >= 32 ? 8 : 1;
 }
 
@@ -295,20 +315,25 @@ static int quiet26(Arm *s, uint32_t pc) {
     if (pc >> 28 && !(pc & 0x0C000003u) && (pc & PC26_MASK) - s->enter26_lo < s->enter26_hi - s->enter26_lo) return 0;
   }
   if ((m == MODE_SVC || m == MODE_IRQ) && (pc & PC26_MASK) - s->svc26_lo < s->svc26_hi - s->svc26_lo) return 0;
+  /* (The 26-bit privileged modes alike, FIQ26 with SVC26 and IRQ26: their blocks share a key, and the answer is then
+     the same for each; going to the interpreter where it would not act is never wrong.) */
+  if (m < 0x10 && (m & 3) && s->svc26_hi && pc - s->svc26_lo >= s->svc26_hi - s->svc26_lo) return 0;
   return 1;
 }
 
 /* ---- What generated code calls ------------------------------------------------------------------------------------ */
 
-/* The table index of the block at target, filling the link word at link (if not 0) and the cache; 0 if none. */
-static int32_t jit_chain(uint32_t target, uint32_t link) {
+/* The table index of the block at key (an address and its mode's bits), filling the link word at link (if not 0) and
+ * the cache; 0 if none. */
+static int32_t jit_chain(uint32_t key, uint32_t link) {
   Arm *s = cpu_;
-  if (target < jit_lo || !(s->cpsr & 0x10)) return 0;
+  uint32_t target = key & ~3u;
+  if (target < jit_lo || mode_bits(s->cpsr) != (key & 3)) return 0;
   if ((s->enter26_hi | s->svc26_hi) && !quiet26(s, target)) return 0;
-  Ent *e = find(target, 0);
+  Ent *e = find(key, 0);
   if (!e || e->fn <= 0) return 0;
   Map *m = &jmap[(target >> 2) & (MAPN - 1)];
-  m->key = target; m->fn = e->fn;
+  m->key = key; m->fn = e->fn;
   if (link) {
     int l = (int)((uint32_t *)(uintptr_t)link - link_fn);
     link_fn[l] = (uint32_t)e->fn;
@@ -331,6 +356,10 @@ static void jit_abort(uint32_t pc, uint32_t addr, uint32_t budget) {
   cpu_->count += jit_last - budget;
   arm_fault(cpu_, 0, pc, addr);
 }
+
+/* A 26-bit privileged mode's MOVS pc, LDM ^ with the PC, or TEQP: the PSR from v (the mode, I and F too, with the
+ * banked registers switched), the state already written back; the block then ends, the PC at pc. */
+static void jit_psr26(uint32_t v, uint32_t pc) { arm_psr26(cpu_, v); cpu_->r[15] = pc; }
 
 /* The carry out of a shift by a register (amt is already the register's low byte), as arm.c's shift_reg. */
 static uint32_t jit_shc(uint32_t v, uint32_t amt, uint32_t type, uint32_t cin) {
@@ -369,16 +398,24 @@ typedef struct {
   uint8_t need;                 /* flags written that something later may read */
   uint8_t mem;                  /* may abort */
   uint16_t ru, rw;              /* registers read, written (R15 left out) */
+  uint8_t x26, s26;             /* in a 26-bit block: X_PCW a PC written (s26: with the PSR), X_PSR TEQP and the like */
 } Ins;
+enum { X_NONE, X_PCW, X_PSR };
 
 static const uint8_t cond_reads[16] = { FZ, FZ, FC, FC, FN, FN, FV, FV, FC | FZ, FC | FZ, FN | FV, FN | FV, FN | FZ | FV, FN | FZ | FV, 0, 0 };
 
 #define BIT(r) ((r) == 15 ? 0 : 1u << (r))
 
+/* In a 26-bit block, whether STM stores the PC alone (under the shim: arm.c's LDM/STM), as the ranges stand: the
+ * translations are flushed when they change. */
+static int stm_pc_alone(void) { return (kbits & 2) ? cpu_->svc26_hi != 0 : cpu_->enter26_hi != 0; }
+
 /* Fills in what an instruction is, reads and writes; 0 if it is not translated. */
 static int classify(Ins *in) {
   uint32_t w = in->w, cond = w >> 28, op = (w >> 20) & 0xFF;
   in->kind = K_NO; in->pcw = in->reads = in->writes = in->live = in->need = in->mem = 0; in->ru = in->rw = 0;
+  in->x26 = in->s26 = 0;
+  int b26 = kbits & 1, user26 = kbits == 1;
   if (cond == 15) { in->kind = K_NOP; return 1; }      /* never, as arm.c: a no-op */
   in->reads = cond_reads[cond];
   uint32_t rn = (w >> 16) & 15, rd = (w >> 12) & 15, rs = (w >> 8) & 15, rm = w & 15;
@@ -429,8 +466,25 @@ static int classify(Ins *in) {
       uint32_t opc = (op >> 1) & 15, S = op & 1;
       int cmp = opc >= 8 && opc <= 11, logical = opc <= 1 || opc == 8 || opc == 9 || opc >= 12;
       int regsh = !imm && (w & 0x10);
-      if (rd == 15 && !cmp) { if (S) return 0; in->pcw = 1; }
       in->kind = K_DP;
+      if (b26) {
+        /* R15 as Rm carries the PSR; Rd = 15 writes the PC (with S, the PSR from the result too), and a comparison
+           with Rd = 15 the PSR alone (TEQP): from the result's bits, not as a comparison's flags. In a privileged
+           mode the PSR's I, F and mode may change: the block ends there, the helper switching the mode. */
+        if (!imm && rm == 15) in->reads |= FN | FZ | FC | FV;
+        /* (With S, the flags are also read: under the shim a value with I and F set leaves them as they were.) */
+        if (rd == 15) {
+          if (cmp) { in->x26 = X_PSR; if (user26) in->writes = FN | FZ | FC | FV; else in->pcw = 1; }
+          else { in->x26 = X_PCW; in->s26 = (uint8_t)S; in->pcw = 1; if (S) in->writes = in->reads = FN | FZ | FC | FV; }
+          if (opc != 13 && opc != 15) in->ru |= BIT(rn);
+          if (!imm) in->ru |= BIT(rm) | (regsh ? BIT(rs) : 0);
+          if (opc == 5 || opc == 6 || opc == 7) in->reads |= FC;
+          if (!imm && !regsh && ((w >> 5) & 3) == 3 && !((w >> 7) & 31)) in->reads |= FC;
+          if (regsh) in->reads |= FC;
+          return 1;
+        }
+      }
+      if (rd == 15 && !cmp) { if (S) return 0; in->pcw = 1; }
       if (opc != 13 && opc != 15) in->ru |= BIT(rn);
       if (!imm) in->ru |= BIT(rm) | (regsh ? BIT(rs) : 0);
       if (!cmp && rd != 15) in->rw = BIT(rd);
@@ -452,7 +506,8 @@ static int classify(Ins *in) {
       int load = op & 1, wb = !(op & 0x10) || (op & 2);
       if (wb && rn == 15) return 0;
       in->kind = K_LS; in->mem = 1;
-      if (load && rd == 15) in->pcw = 1;
+      if (load && rd == 15) { in->pcw = 1; if (b26) in->x26 = X_PCW; }
+      if (!load && rd == 15 && b26) in->reads |= FN | FZ | FC | FV;      /* R15 stored with its PSR */
       in->ru = BIT(rn) | ((op & 0x20) ? BIT(rm) : 0) | (load ? 0 : BIT(rd));
       in->rw = (wb ? BIT(rn) : 0) | (load ? BIT(rd) : 0);
       if ((op & 0x20) && ((w >> 5) & 3) == 3 && !((w >> 7) & 31)) in->reads |= FC;      /* RRX */
@@ -460,19 +515,27 @@ static int classify(Ins *in) {
     }
     case 4: {
       uint32_t list = w & 0xFFFF;
-      if ((op & 4) || rn == 15 || !list) return 0;    /* ^ (the user bank, or the SPSR) */
+      if (rn == 15 || !list) return 0;
+      /* ^: the user bank, or the SPSR, in the 32-bit modes and the 26-bit privileged ones (not translated); in the
+         26-bit user mode the user bank is the one in use. A load of the PC with ^ in a 26-bit mode is the return
+         with the flags (the PSR from the word). */
+      if ((op & 4) && !(b26 && ((op & 1) && (list & 0x8000)) ) && !user26) return 0;
       in->kind = K_LSM; in->mem = 1;
       if (op & 1) {
-        if (list & 0x8000) in->pcw = 1;
+        if (list & 0x8000) {
+          in->pcw = 1;
+          if (b26) { in->x26 = X_PCW; in->s26 = (op & 4) != 0; if (in->s26) in->writes = in->reads = FN | FZ | FC | FV; }
+        }
         in->ru = BIT(rn); in->rw = (uint16_t)((list & 0x7FFF) | ((op & 2) ? BIT(rn) : 0));
       } else {
         in->ru = (uint16_t)(BIT(rn) | (list & 0x7FFF)); in->rw = (op & 2) ? BIT(rn) : 0;
+        if ((list & 0x8000) && b26 && !stm_pc_alone()) in->reads |= FN | FZ | FC | FV;
       }
       return 1;
     }
     case 5:
       in->kind = K_B;
-      if (op & 0x10) in->rw = BIT(14);
+      if (op & 0x10) { in->rw = BIT(14); if (b26) in->reads |= FN | FZ | FC | FV; }   /* R14 with the PSR */
       return 1;
     default:
       return 0;
@@ -542,18 +605,19 @@ enum {
   W_SHRU64 = 0x88, W_WRAP = 0xa7, W_EXTS = 0xac, W_EXTU = 0xad, W_VOID = 0x40,
 };
 /* Types: a block (budget) -> budget; jit_chain (target, link) -> index, and jit_wslow (addr, size) -> page;
- * jit_abort (pc, addr, budget); jit_shc (v, amount, type, carry in) -> carry; jit_chk (addr, size). */
+ * jit_abort (pc, addr, budget); jit_shc (v, amount, type, carry in) -> carry; jit_chk (addr, size), and jit_psr26
+ * (v, pc). */
 enum { T_BLOCK, T_CHAIN, T_ABORT, T_SHC, T_CHK };
 /* Imported functions, by index. */
-enum { F_CHAIN, F_ABORT, F_SHC, F_WSLOW, F_CHK };
+enum { F_CHAIN, F_ABORT, F_SHC, F_WSLOW, F_PSR26, F_CHK };
 #ifdef JIT_CHECK
-#define NIMP 5
+#define NIMP 6
 #else
-#define NIMP 4
+#define NIMP 5
 #endif
 
 /* Locals: the budget (the parameter), R0 to R14, N Z C V, scratch; one i64. */
-enum { L_B, L_R, L_N = L_R + 15, L_Z, L_C, L_V, L_A, L_BV, L_RES, L_ADDR, L_PAGE, L_SC, L_T, L_FI, L_FA, L_X, L_Y, L_W, L_FN, L_SL, L_Q };
+enum { L_B, L_R, L_N = L_R + 15, L_Z, L_C, L_V, L_A, L_BV, L_RES, L_ADDR, L_PAGE, L_SC, L_T, L_FI, L_FA, L_X, L_Y, L_W, L_FN, L_SL, L_P, L_Q };
 #define NI32 (L_Q - 1)
 
 static Buf *c;                  /* the function being written */
@@ -578,6 +642,24 @@ static void STK(uint32_t at, uint32_t v) { K(0); K(v); MEM(W_STORE, 2, at); }  /
 /* A register's value, R15 as the instruction sees it (its address + 8, or + 12 with a shift by a register). */
 static void reg(uint32_t r, uint32_t pc) { if (r == 15) K(pc); else G(L_R + (int)r); }
 static void setreg(uint32_t r) { SET(L_R + (int)r); }
+/* R15 as a 26-bit mode reads it where it carries the PSR (arm_r15_26): pc with the flags, I, F and the mode. The
+ * block never changes I, F or the mode before its end, so the CPSR in memory has them. */
+static void r15_26(uint32_t pc) {
+  K(pc & PC26_MASK);
+  G(L_N); K(31); B(W_SHL); B(W_OR); G(L_Z); K(30); B(W_SHL); B(W_OR);
+  G(L_C); K(29); B(W_SHL); B(W_OR); G(L_V); K(28); B(W_SHL); B(W_OR);
+  K(0); MEM(W_LOAD, 2, ADDR(&cpu_->cpsr)); TEE(L_P); K(0xC0); B(W_AND); K(20); B(W_SHL); B(W_OR);
+  G(L_P); K(3); B(W_AND); B(W_OR);
+}
+/* A register as an operand that, in a 26-bit block, carries the PSR when it is R15. */
+static void reg26(uint32_t r, uint32_t pc) { if (r == 15 && (kbits & 1)) r15_26(pc); else reg(r, pc); }
+/* N, Z, C and V from bits 31 to 28 of local l. */
+static void flags_from(int l) {
+  G(l); K(31); B(W_SHRU); SET(L_N);
+  G(l); K(30); B(W_SHRU); K(1); B(W_AND); SET(L_Z);
+  G(l); K(29); B(W_SHRU); K(1); B(W_AND); SET(L_C);
+  G(l); K(28); B(W_SHRU); K(1); B(W_AND); SET(L_V);
+}
 
 /* A condition's truth, 0 or 1, from the flags' locals. */
 static void cond(uint32_t cc) {
@@ -618,7 +700,7 @@ static void exit_direct(uint32_t target) {
 #ifndef JIT_CHECK
   uint32_t l = ADDR(&link_fn[nlink++]);
   K(0); MEM(W_LOAD, 2, l); TEE(L_FN); IF(); G(L_B); G(L_FN); B(W_RETCALLIND); U(T_BLOCK); U(0); END();
-  K(target); K(l); B(W_CALL); U(F_CHAIN); TEE(L_FN); IF(); G(L_B); G(L_FN); B(W_RETCALLIND); U(T_BLOCK); U(0); END();
+  K(target | kbits); K(l); B(W_CALL); U(F_CHAIN); TEE(L_FN); IF(); G(L_B); G(L_FN); B(W_RETCALLIND); U(T_BLOCK); U(0); END();
 #endif
   G(L_B); B(W_RETURN);
 }
@@ -629,9 +711,9 @@ static void exit_indirect(void) {
   ST(ADDR(&cpu_->r[15]), L_T);
 #ifndef JIT_CHECK
   G(L_T); K(2); B(W_SHRU); K(MAPN - 1); B(W_AND); K(3); B(W_SHL); TEE(L_Y);
-  MEM(W_LOAD, 2, ADDR(&jmap[0].key)); G(L_T); B(W_EQ);
+  MEM(W_LOAD, 2, ADDR(&jmap[0].key)); G(L_T); if (kbits) { K(kbits); B(W_OR); } B(W_EQ);
   IF(); G(L_B); G(L_Y); MEM(W_LOAD, 2, ADDR(&jmap[0].fn)); B(W_RETCALLIND); U(T_BLOCK); U(0); END();
-  G(L_T); K(0); B(W_CALL); U(F_CHAIN); TEE(L_FN); IF(); G(L_B); G(L_FN); B(W_RETCALLIND); U(T_BLOCK); U(0); END();
+  G(L_T); if (kbits) { K(kbits); B(W_OR); } K(0); B(W_CALL); U(F_CHAIN); TEE(L_FN); IF(); G(L_B); G(L_FN); B(W_RETCALLIND); U(T_BLOCK); U(0); END();
 #endif
   G(L_B); B(W_RETURN);
 }
@@ -642,6 +724,42 @@ static void exit_untranslated(uint32_t x, uint32_t w) {
   writeback();
   STK(ADDR(&cpu_->r[15]), x);
   STK(ADDR(&jit_exit), (w & 0x0F000000u) == 0x0F000000u ? 3 : 2);
+  G(L_B); B(W_RETURN);
+}
+
+/* A 26-bit block's last instruction wrote the PC, the value in L_T (arm.c's pc26): under the shim, in the user mode,
+ * a value with I and F both set enters the 32-bit library in the 32-bit user mode (back to jit_enter, which looks the
+ * target up in that mode); with S (MOVS pc, LDM ^), the PSR from it: the flags, and in a privileged mode where I, F or
+ * the mode change, the helper, which switches the mode (back to jit_enter); else on to the target. */
+static void exit_pc26(int S) {
+  int user = kbits == 1;
+  if (S && !user) {
+    /* (I, F and the mode as they are, the common return: the flags alone, as in the user mode) */
+    G(L_T); K(0x0C000003u); B(W_AND);
+    K(0); MEM(W_LOAD, 2, ADDR(&cpu_->cpsr)); TEE(L_P); K(0xC0); B(W_AND); K(20); B(W_SHL); G(L_P); K(3); B(W_AND); B(W_OR);
+    B(W_NE); IF();
+      writeback();
+      G(L_T); G(L_T); K(PC26_MASK); B(W_AND); B(W_CALL); U(F_PSR26);
+      G(L_B); B(W_RETURN);
+    END();
+  }
+  if (user && cpu_->enter26_hi) {
+    G(L_T); K(0x0C000000u); B(W_AND); K(0x0C000000u); B(W_EQ); IF();
+      writeback();
+      K(0); K(0); MEM(W_LOAD, 2, ADDR(&cpu_->cpsr)); K(~0x1Fu); B(W_AND); K(MODE_USR); B(W_OR); MEM(W_STORE, 2, ADDR(&cpu_->cpsr));
+      K(0); G(L_T); K(~3u); B(W_AND); MEM(W_STORE, 2, ADDR(&cpu_->r[15]));
+      G(L_B); B(W_RETURN);
+    END();
+  }
+  if (S) flags_from(L_T);
+  G(L_T); K(PC26_MASK); B(W_AND); SET(L_T);
+  exit_indirect();
+}
+/* TEQP and the like in a 26-bit privileged mode, the result in L_RES: the PSR from it by the helper, which may change
+ * the mode, and the block ends after it. */
+static void exit_psr26(uint32_t next) {
+  writeback();
+  G(L_RES); K(next); B(W_CALL); U(F_PSR26);
   G(L_B); B(W_RETURN);
 }
 
@@ -695,7 +813,7 @@ static void op2(const Ins *in, int needc) {
   uint32_t rm = w & 15, type = (w >> 5) & 3;
   if (!(w & 0x10)) {
     uint32_t amt = (w >> 7) & 31;
-    reg(rm, in->addr + 8); SET(L_X);
+    reg26(rm, in->addr + 8); SET(L_X);
     switch (type) {
       case 0: G(L_X); if (amt) { K(amt); B(W_SHL); } break;
       case 1: if (amt) { G(L_X); K(amt); B(W_SHRU); } else K(0); break;
@@ -716,7 +834,7 @@ static void op2(const Ins *in, int needc) {
     return;
   }
   uint32_t rs = (w >> 8) & 15;
-  reg(rm, in->addr + 12); SET(L_X);
+  reg26(rm, in->addr + 12); SET(L_X);
   if (rs == 15) K((in->addr + 8) & 0xFF); else { G(L_R + (int)rs); K(0xFF); B(W_AND); }
   SET(L_Y);
   switch (type) {
@@ -750,11 +868,15 @@ static void dp(const Ins *in) {
   uint32_t w = in->w, op = (w >> 20) & 0xFF, opc = (op >> 1) & 15;
   uint32_t rn = (w >> 16) & 15, rd = (w >> 12) & 15;
   int regsh = !(w & (1u << 25)) && (w & 0x10);
-  uint8_t need = in->need;
+  uint8_t need = in->x26 ? 0 : in->need;           /* (a 26-bit PC or PSR write: the PSR from the result instead) */
   int logical = opc <= 1 || opc == 8 || opc == 9 || opc >= 12;
   op2(in, logical && (need & FC));
   SET(L_BV);
-  if (opc != 13 && opc != 15) { reg(rn, in->addr + (regsh ? 12 : 8)); SET(L_A); }
+  if (opc != 13 && opc != 15) {
+    if (rn == 15 && (kbits & 1)) K((in->addr + (regsh ? 12 : 8)) & PC26_MASK);
+    else reg(rn, in->addr + (regsh ? 12 : 8));
+    SET(L_A);
+  }
   switch (opc) {
     case 0: case 8: G(L_A); G(L_BV); B(W_AND); SET(L_RES); break;
     case 1: case 9: G(L_A); G(L_BV); B(W_XOR); SET(L_RES); break;
@@ -783,8 +905,8 @@ static void dp(const Ins *in) {
   }
   nz(need);
   if (logical && (need & FC)) { G(L_SC); SET(L_C); }
-  if (opc >= 8 && opc <= 11) return;
-  if (rd == 15) { G(L_RES); K(~3u); B(W_AND); SET(L_T); }
+  if (opc >= 8 && opc <= 11) { if (in->x26 == X_PSR && kbits == 1) flags_from(L_RES); return; }
+  if (rd == 15) { G(L_RES); if (!(kbits & 1)) { K(~3u); B(W_AND); } SET(L_T); }
   else { G(L_RES); setreg(rd); }
 }
 
@@ -826,7 +948,8 @@ static void ls(const Ins *in, int i) {
     }
   } else K(w & 0xFFF);
   SET(L_Y);
-  reg(rn, in->addr + 8); SET(L_A);
+  if (rn == 15 && (kbits & 1)) K((in->addr + 8) & PC26_MASK); else reg(rn, in->addr + 8);
+  SET(L_A);
   G(L_A); G(L_Y); B((op & 8) ? W_ADD : W_SUB); SET(L_W);
   G((op & 0x10) ? L_W : L_A); SET(L_ADDR);
   if (load) {
@@ -835,12 +958,12 @@ static void ls(const Ins *in, int i) {
     else { MEM(W_LOAD, 2, 0); G(L_ADDR); K(3); B(W_AND); K(3); B(W_SHL); B(W_ROTR); }
     SET(L_T);
     if (wb) { G(L_W); setreg(rn); }
-    if (rd == 15) { G(L_T); K(~3u); B(W_AND); SET(L_T); }
+    if (rd == 15) { if (!(kbits & 1)) { G(L_T); K(~3u); B(W_AND); SET(L_T); } }
     else { G(L_T); setreg(rd); }
   } else {
     host_st(L_ADDR, i, byte ? 0xFFFFFu : 0xFFFFCu, byte ? 1 : 4);
     stored(L_ADDR, byte ? 1 : 4);
-    reg(rd, in->addr + 12);
+    reg26(rd, in->addr + 12);
     if (byte) MEM(W_STORE8, 0, 0); else MEM(W_STORE, 2, 0);
     if (wb) { G(L_W); setreg(rn); }
     after_store(in, i);
@@ -888,7 +1011,7 @@ static void lsm(const Ins *in, int i) {
       G(L_A); K(first + 4 * k++); B(W_ADD); SET(L_ADDR);
       host(L_ADDR, i, 0xFFFFCu);
       MEM(W_LOAD, 2, 0);
-      if (r == 15) { K(~3u); B(W_AND); SET(L_T); }
+      if (r == 15) { if (!(kbits & 1)) { K(~3u); B(W_AND); } SET(L_T); }
       else if (r == rn && inl) SET(L_X);
       else setreg(r);
     }
@@ -901,7 +1024,7 @@ static void lsm(const Ins *in, int i) {
       G(L_A); K(first + 4 * k++); B(W_ADD); SET(L_ADDR);
       host_st(L_ADDR, i, 0xFFFFCu, 4);
       stored(L_ADDR, 4);
-      if (r == 15) K(in->addr + 12);
+      if (r == 15) { if ((kbits & 1) && !stm_pc_alone()) r15_26(in->addr + 12); else K(in->addr + 12); }
       else if (r == rn && !firstreg && wbf) { G(L_A); K(last); B(W_ADD); }
       else G(L_R + (int)r);
       MEM(W_STORE, 2, 0);
@@ -945,7 +1068,7 @@ static void body(const Ins *in, int i) {
       G(L_X); K(28); B(W_SHRU); K(1); B(W_AND); SET(L_V);
       break;
     }
-    case K_B: if (in->rw) { K(in->addr + 4); setreg(14); } break;
+    case K_B: if (in->rw) { if (kbits & 1) r15_26(in->addr + 4); else K(in->addr + 4); setreg(14); } break;
     default: break;
   }
 }
@@ -985,6 +1108,7 @@ static void emit(Buf *out, const Ins *in, int n, int end) {
     if (lastone && x->kind == K_B) {
       int32_t off = (int32_t)(x->w << 8) >> 6;
       uint32_t target = x->addr + 8 + (uint32_t)off;
+      if (kbits & 1) target &= PC26_MASK;
       if (cc != 14) { cond(cc); IF(); }
       body(x, i);
       exit_direct(target);
@@ -994,7 +1118,9 @@ static void emit(Buf *out, const Ins *in, int n, int end) {
     if (lastone) {                                     /* writes the PC */
       if (cc != 14) { cond(cc); IF(); }
       body(x, i);
-      exit_indirect();
+      if (x->x26 == X_PCW) exit_pc26(x->s26);
+      else if (x->x26 == X_PSR) exit_psr26(next);
+      else exit_indirect();
       if (cc != 14) { END(); exit_direct(next); }
       continue;
     }
@@ -1024,12 +1150,15 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 static void compile(void) {
   static Ins ins[BATCH][MAXN];
   int lens[BATCH], ends[BATCH], which[BATCH], nb = 0;
+  uint32_t kb[BATCH];
   if (nlink + BATCH * 2 > NLINK || nmod == NMOD || nblk + BATCH > NBLK || nwords + BATCH * MAXN > NWORDS) { flush_all(); return; }
   double t0 = now();
   for (int i = 0; i < npend; i++) {
     Ent *e = &ent[pend[i]];
     if (e->fn != FN_QUEUED) continue;
-    if (!(lens[nb] = decode(e->key, ins[nb], &ends[nb])) || !gran_of(e->key, 1)) { e->fn = FN_NEVER; st.never++; continue; }
+    kbits = e->key & 3;
+    if (((kbits & 1) && no26) || !(lens[nb] = decode(e->key & ~3u, ins[nb], &ends[nb])) || !gran_of(e->key, 1)) { e->fn = FN_NEVER; st.never++; continue; }
+    kb[nb] = kbits;
     which[nb++] = pend[i];
   }
   npend = 0;
@@ -1051,7 +1180,7 @@ static void compile(void) {
   byte_to(&sec, 0); byte_to(&sec, 0);
 #endif
   name_to(&sec, "env"); name_to(&sec, "table"); byte_to(&sec, 1); byte_to(&sec, 0x70); byte_to(&sec, 0); byte_to(&sec, 0);
-  static const uint8_t types[] = { T_CHAIN, T_ABORT, T_SHC, T_CHAIN, T_CHK };
+  static const uint8_t types[] = { T_CHAIN, T_ABORT, T_SHC, T_CHAIN, T_CHK, T_CHK };
   for (int k = 0; k < NIMP; k++) { char num[4] = { (char)('0' + k), 0 }; name_to(&sec, "fn"); name_to(&sec, num); byte_to(&sec, 0); uleb_to(&sec, types[k]); }
   section(&mod, 2, &sec);
   uleb_to(&sec, (uint32_t)nb);
@@ -1063,11 +1192,12 @@ static void compile(void) {
   int link0 = nlink;
   uleb_to(&code, (uint32_t)nb);
   for (int i = 0; i < nb; i++) {
+    kbits = kb[i];
     emit(&fn, ins[i], lens[i], ends[i]);
     uleb_to(&code, (uint32_t)fn.n); put(&code, fn.p, fn.n); fn.n = 0;
   }
   section(&mod, 10, &code);
-  uint32_t funcs[NIMP] = { ADDR(jit_chain), ADDR(jit_abort), ADDR(jit_shc), ADDR(jit_wslow)
+  uint32_t funcs[NIMP] = { ADDR(jit_chain), ADDR(jit_abort), ADDR(jit_shc), ADDR(jit_wslow), ADDR(jit_psr26)
 #ifdef JIT_CHECK
     , ADDR(jit_chk)
 #endif
@@ -1085,7 +1215,7 @@ static void compile(void) {
     for (int i = 0; i < nb; i++) {
       Ent *e = &ent[which[i]];
       Blk *k = &blk[nblk];
-      k->start = e->key; k->end = e->key + 4u * (uint32_t)lens[i]; k->ent = which[i]; k->mod = nmod; k->links = -1;
+      k->start = e->key & ~3u; k->end = k->start + 4u * (uint32_t)lens[i]; k->ent = which[i]; k->mod = nmod; k->links = -1;
       k->wofs = nwords;
       for (int j = 0; j < lens[i]; j++) wpool[nwords++] = ins[i][j].w;
       /* its granule guarded: stores there now take the slow path */
@@ -1094,6 +1224,7 @@ static void compile(void) {
       if (!g->n++) { uint32_t gi = k->start >> 12; wtab[gi] = 0; jit_gbits[gi >> 5] |= 1u << (gi & 31); mem_code[k->start >> PAGE_SHIFT]++; }
       e->fn = first + i; e->blk = nblk++;
       st.insns += (unsigned long)lens[i];
+      if (kb[i]) st.blocks26++;
     }
     nmod++; nlive += nb;
     st.blocks += (unsigned long)nb; st.modules++; st.bytes += mod.n;
@@ -1117,8 +1248,8 @@ static void mismatch(const Blk *k, const char *what, uint32_t got, uint32_t want
 
 /* The block at fn run, its stores undone, the same instructions interpreted from the same state, and the two
  * compared; the interpreter's result stands. */
-static uint32_t check(Arm *s, int32_t fn, uint32_t pc, uint32_t budget) {
-  Ent *e = find(pc, 0);
+static uint32_t check(Arm *s, int32_t fn, uint32_t pc, uint32_t key, uint32_t budget) {
+  Ent *e = find(key, 0);
   const Blk *k = &blk[e->blk];
   for (uint32_t a = k->start; a < k->end; a += 4)
     if (mem_rd32(a) != wpool[k->wofs + (a - k->start) / 4]) { mismatch(k, "an instruction changed under it", mem_rd32(a), wpool[k->wofs + (a - k->start) / 4]); break; }
@@ -1173,6 +1304,26 @@ static uint32_t check(Arm *s, int32_t fn, uint32_t pc, uint32_t budget) {
 }
 #endif
 
+/* What stops 26-bit translated code, for RISCOS_STATS: the instruction a block stopped before (going back to the
+ * interpreter for it), or one a block could not start at, by kind. */
+enum { S_SWI, S_CP, S_LSMU, S_PSR, S_SWP, S_DUAL, S_MEDIA, S_OTHER, NSTOP };
+static const char *const stop_name[NSTOP] = { "SWI", "coprocessor (FPA)", "LDM/STM ^ (user bank)", "MRS SPSR, MSR",
+  "SWP, LDREX/STREX", "LDRD/STRD", "media", "other" };
+static uint32_t raw32(uint32_t a) { uint32_t w = 0; uint8_t *p = mem_page[a >> PAGE_SHIFT]; if (p) memcpy(&w, p + (a & (PAGE_SIZE - 1) & ~3u), 4); return w; }
+static unsigned long stop26[NSTOP], never26[NSTOP];
+static int stop_kind(uint32_t w) {
+  uint32_t op = (w >> 20) & 0xFF;
+  if ((w & 0x0F000000u) == 0x0F000000u) return S_SWI;
+  if ((w & 0x0C000000u) == 0x0C000000u) return S_CP;
+  if ((w & 0x0E400000u) == 0x08400000u) return S_LSMU;
+  if ((w & 0x0E000010u) == 0x06000010u) return S_MEDIA;
+  if ((w & 0x0C000000u) == 0) {
+    if (!(op & 0x20) && (w & 0x90) == 0x90) return ((w >> 5) & 3) ? S_DUAL : S_SWP;
+    if ((op & 0x19) == 0x10) return S_PSR;
+  }
+  return S_OTHER;
+}
+
 /* ---- Entering ---------------------------------------------------------------------------------------------------- */
 
 uint32_t jit_enter(Arm *s, uint32_t pc, uint32_t budget) {
@@ -1188,38 +1339,48 @@ uint32_t jit_enter(Arm *s, uint32_t pc, uint32_t budget) {
   }
   for (;;) {
     jit_exit = 0;
-    if (pc < jit_lo || !(s->cpsr & 0x10)) return budget;
+    uint32_t key = pc | mode_bits(s->cpsr);
+    if (pc < jit_lo || ((key & 1) && no26)) return budget;
     if ((s->enter26_hi | s->svc26_hi) && !quiet26(s, pc)) return budget;
     Map *m = &jmap[(pc >> 2) & (MAPN - 1)];
-    int32_t fn = m->key == pc ? m->fn : 0;
+    int32_t fn = m->key == key ? m->fn : 0;
     if (!fn) {
       st.offered++;
-      Ent *e = find(pc, 1);
+      Ent *e = find(key, 1);
       if (!e) { if (ent_used >= ENTN / 4 * 3) flush_all(); return budget; }
       /* (Each call stands for jit_every entries: jit_wanted's ticket.) */
       if (e->fn == FN_NONE) {
         if ((e->count += jit_every) >= hot) { e->fn = FN_QUEUED; pend[npend++] = (int32_t)(e - ent); }
       } else if (e->fn == FN_QUEUED && e->count < 0xFFF0) e->count += jit_every;
       if (e->fn == FN_QUEUED && (npend == BATCH || e->count >= 4 * hot || hot == 1)) compile();
-      if (e->fn <= 0) return budget;
-      fn = e->fn; m->key = pc; m->fn = fn;
+      if (e->fn <= 0) { if (e->fn == FN_NEVER && (key & 1)) never26[stop_kind(raw32(pc))]++; return budget; }
+      fn = e->fn; m->key = key; m->fn = fn;
     }
     st.entries++;
+    if (key & 1) st.entries26++;
 #ifdef JIT_CHECK
-    budget = check(s, fn, pc, budget);
+    budget = check(s, fn, pc, key, budget);
 #else
     budget = ((uint32_t (*)(uint32_t))(uintptr_t)fn)(budget);
 #endif
-    if (jit_exit) return budget;
+    if (jit_exit) {
+      if ((key & 1) && (jit_exit == 2 || jit_exit == 3)) stop26[stop_kind(raw32(s->r[15]))]++;
+      return budget;
+    }
     pc = s->r[15];
   }
 }
 
 void jit_report(FILE *f) {
   if (off && !st.failed) { fprintf(f, "[riscos] the ARM translator: off\n"); return; }
-  fprintf(f, "[riscos] the ARM translator: %lu blocks (%lu instructions) in %lu modules, %lu bytes, %.1f ms compiling; "
-          "%lu entries from the interpreter (%lu looked up), %lu links made, %lu dropped (%lu by its own stores, %lu of %lu looked at again after other writes), %lu never, %lu flushes\n",
-          st.blocks, st.insns, st.modules, st.bytes, st.secs * 1e3, st.entries, st.offered, st.chained, st.drops, st.guarded, st.changed, st.verified, st.never, st.flushes);
+  fprintf(f, "[riscos] the ARM translator: %lu blocks (%lu of them 26-bit; %lu instructions) in %lu modules, %lu bytes, %.1f ms compiling; "
+          "%lu entries from the interpreter (%lu into 26-bit code; %lu looked up), %lu links made, %lu dropped (%lu by its own stores, %lu of %lu looked at again after other writes), %lu never, %lu flushes\n",
+          st.blocks, st.blocks26, st.insns, st.modules, st.bytes, st.secs * 1e3, st.entries, st.entries26, st.offered, st.chained, st.drops, st.guarded, st.changed, st.verified, st.never, st.flushes);
+  if (st.blocks26) {
+    fprintf(f, "[riscos] the ARM translator, 26-bit code left to the interpreter: stopped before (offered at, never translated):");
+    for (int k = 0; k < NSTOP; k++) if (stop26[k] || never26[k]) fprintf(f, " %s %lu (%lu);", stop_name[k], stop26[k], never26[k]);
+    fprintf(f, "\n");
+  }
 #ifdef JIT_CHECK
   fprintf(f, "[riscos] the ARM translator's check: %lu blocks run both ways, %lu mismatches; %lu of the blocks wrote their own code\n", jit_checked, jit_mismatches, jit_selfmod);
 #endif

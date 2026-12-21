@@ -17,7 +17,8 @@ static uint32_t exc_pc;
 
 void kernel_swi(Arm *s, uint32_t n) { if ((n & ~0x20000u) == 0x11) s->stop = 1; }
 void kernel_exception(Arm *s, int kind, uint32_t pc, uint32_t addr) { (void)addr; exc_kind = kind; exc_pc = pc; s->stop = 1; }
-void kernel_poll(Arm *s) { (void)s; }
+static int polls;                /* (a run that goes on past a few million instructions is stopped: a test gone astray) */
+void kernel_poll(Arm *s) { if (++polls > 16) s->stop = 1; }
 void kernel_enter26(Arm *s) { (void)s; }
 void kernel_leave26(Arm *s) { (void)s; }
 uint8_t *mem_lazy(uint32_t a) { (void)a; return 0; }      /* (no memory given when first touched here) */
@@ -39,7 +40,7 @@ static void run(const uint32_t *code, int n, uint32_t mode) {
 #endif
   arm_reset(&cpu);
   arm_set_mode(&cpu, mode);
-  exc_kind = -1;
+  exc_kind = -1; polls = 0;
   cpu.r[15] = 0x8000;
   arm_run(&cpu);
 }
@@ -56,8 +57,12 @@ static void run(const uint32_t *code, int n, uint32_t mode) {
 static uint32_t seed = 12345;
 static uint32_t rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
 static uint32_t rcond(void) { uint32_t r = rnd() % 4; return r ? 14u : rnd() % 15; }
+/* In a 26-bit mode (r26) also: BL, R15 stored with its PSR (STR, STM), and what writes the PC or the PSR from a value
+ * (MOV pc, lr; MOVS pc, lr; LDR pc; LDM ^ with the PC; TEQP and the like), which end a block. r14 returns are left
+ * out of a block that has made a BL, whose return would come back to them for ever. */
+static int r26, made_bl;
 static uint32_t rins(void) {
-  uint32_t c = rcond() << 28, k = rnd() % 16;
+  uint32_t c = rcond() << 28, k = rnd() % (r26 ? 20 : 16);
   uint32_t rd = rnd() % 13, rn = rnd() % 13, rm = rnd() % 13, rs = rnd() % 13, base = 8 + rnd() % 5;
   if (k < 7) {                                            /* data processing */
     uint32_t op = rnd() % 16, S = (op >= 8 && op <= 11) ? 1 : rnd() % 2, o2;
@@ -100,27 +105,54 @@ static uint32_t rins(void) {
     case 2: return c | 0x0128F000u | rm;                                  /* MSR CPSR_f, Rm */
     default: return c | 0x0328F000u | ((rnd() % 16) << 8) | (rnd() & 0xFF); /* MSR CPSR_f, #imm */
   }
+  if (k == 16) { made_bl = 1; return c | 0x0B000000u; }   /* BL over the next instruction */
+  if (k == 17) return rnd() % 2 ? c | 0x0580F000u | (base << 16) | ((rnd() % 64) * 4)       /* STR pc, [base, #n] */
+                                 : c | 0x08808000u | (base << 16) | (rnd() & 0x1FFF);        /* STMIA base, {..., pc} */
+  if (k == 18) {                                          /* TEQP and the like: a comparison with Rd = 15 */
+    uint32_t op = 8 + rnd() % 4, o2 = rnd() % 2 ? (1u << 25) | ((rnd() % 16) << 8) | (rnd() & 0xFF) : ((rnd() % 32) << 7) | ((rnd() % 4) << 5) | rm;
+    if (rnd() % 4 == 0) rn = 15;
+    return c | (op << 21) | (1u << 20) | (rn << 16) | (15u << 12) | o2;
+  }
+  if (k == 19) switch (rnd() % (made_bl ? 2 : 4)) {
+    case 0: return c | 0x059DF000u;                                     /* LDR pc, [r13] */
+    case 1: return c | 0x08DD8000u | (rnd() & 0x0FFF);                  /* LDMIA r13, {..., pc}^ */
+    case 2: return c | 0x01B0F00Eu;                                     /* MOVS pc, lr */
+    default: return c | 0x01A0F00Eu;                                    /* MOV pc, lr */
+  }
   return c | 0x0A000000u;                                  /* B over the next instruction */
 }
 
-static void random_blocks(int n) {
+static void random_blocks(int n, uint32_t mode) {
   static uint32_t code[24];
   unsigned long before = jit_mismatches;
+  r26 = mode < 0x10;
   for (int i = 0; i < n; i++) {
     int len = 1 + (int)(rnd() % 20);
+    made_bl = 0;
     for (int j = 0; j < len; j++) code[j] = rins();
     code[len] = EXIT; code[len + 1] = EXIT;    /* (a branch last skips one) */
     if (!mem_page[0]) mem_map(0, 1u << 20);
     memset(mem_page[0], 0, 1u << 20);
     for (uint32_t a = 0x40000; a < 0x42000; a += 4) mem_wr32(a, rnd());
     for (int j = 0; j <= len + 1; j++) mem_wr32(0x8000 + 4u * (uint32_t)j, code[j]);
+    /* (Where the PC writes go: the EXIT after the block, with any PSR bits; under the shim's ranges, a third of the
+       time, a value with I and F set goes to the 32-bit user mode, at an address not mapped: an abort.) */
+    uint32_t back = 0x8000 + 4u * (uint32_t)len;
+    for (uint32_t a = 0x41000; a < 0x41040; a += 4) mem_wr32(a, back | (rnd() & 0xFC000003u));
     jit_configure(0, 1);
     arm_reset(&cpu);
-    arm_set_mode(&cpu, MODE_USR);
+    arm_set_mode(&cpu, mode);
+    cpu.enter26_lo = cpu.enter26_hi = cpu.svc26_lo = cpu.svc26_hi = 0;
+    if (r26 && rnd() % 3 == 0) {
+      if (mode == MODE_USR26) { cpu.enter26_lo = 0x8000; cpu.enter26_hi = 0x100000; }
+      else { cpu.svc26_lo = 0x8000; cpu.svc26_hi = 0x100000; }
+    }
     for (int r = 0; r < 13; r++) cpu.r[r] = r >= 8 ? 0x40000 + (rnd() & 0x1FFC) : rnd() % 3 ? rnd() : rnd() % 40;
     cpu.r[13] = 0x41000;
+    cpu.r[14] = back | (rnd() & 0xFC000003u);
+    for (int b = 0; b < 6; b++) { cpu.bank_r13[b] = 0x41000; cpu.bank_r14[b] = back | (rnd() & 0xFC000003u); }  /* (a mode a TEQP enters) */
     arm_set_flags(&cpu, rnd());
-    exc_kind = -1;
+    exc_kind = -1; polls = 0;
     cpu.r[15] = 0x8000;
     arm_run(&cpu);
   }
@@ -279,7 +311,12 @@ int main(int argc, char **argv) {
 #ifdef JIT_CHECK
   if (jit_mismatches) { failures++; printf("FAIL the translator's check: %lu mismatches in %lu blocks\n", jit_mismatches, jit_checked); }
   checks++;
-  if (argc > 2 && !strcmp(argv[1], "random")) random_blocks(atoi(argv[2]));
+  if (argc > 2 && !strcmp(argv[1], "random")) {
+    /* the 32-bit user mode, then the 26-bit user and SVC modes */
+    random_blocks(atoi(argv[2]), MODE_USR);
+    random_blocks(atoi(argv[2]) / 2, MODE_USR26);
+    random_blocks(atoi(argv[2]) / 2, MODE_SVC26);
+  }
   printf("translator: %lu blocks run both ways (%lu wrote their own code)\n", jit_checked, jit_selfmod);
 #endif
 #endif

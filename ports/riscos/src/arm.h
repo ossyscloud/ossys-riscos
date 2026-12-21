@@ -91,6 +91,9 @@ void arm_set_flags(Arm *s, uint32_t nzcv);          /* bits 31-28 */
 static inline int arm_is26(Arm *s) { return !(s->cpsr & 0x10); }
 /* R15 as a 26-bit program sees it: PC with the flags, I, F and mode. */
 uint32_t arm_r15_26(Arm *s, uint32_t pc);
+/* The PSR written from a 26-bit R15 value, as MOVS pc, LDM ^ with the PC and TEQP do (the flags; in a privileged mode
+ * I, F and the mode too). */
+void arm_psr26(Arm *s, uint32_t v);
 /* Raises an abort (kind as in Arm.abort_kind, 4 a floating-point exception) from inside an instruction. */
 __attribute__((noreturn)) void arm_fault(Arm *s, int kind, uint32_t pc, uint32_t addr);
 /* Runs from s->r[15] (the address of the next instruction) until a stop trap. */

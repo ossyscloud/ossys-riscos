@@ -128,6 +128,8 @@ static void set_psr26(Arm *s, uint32_t v) {
   s->cpsr = psr;
 }
 
+void arm_psr26(Arm *s, uint32_t v) { set_psr26(s, v); }
+
 /* A PC written in a 26-bit mode. Under the 26-bit shim (enter26_hi set) a value with I and F both set, in the 26-bit
  * user mode, is no 26-bit return (a user mode's have them clear) but an address in the 32-bit library that the library
  * put in the program's frame (the stack extension's exit): it is entered in the 32-bit user mode. */
