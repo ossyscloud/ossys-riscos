@@ -9,6 +9,8 @@
     ["label", "", "How the RISC OS personality runs its programs (BASIC, applications, games). A change applies to programs started from then on.", "", null],
     ["tick", "personalities.riscos.map-all", "Give programs all their memory at start", "off", null],
     ["label", "", "A program is given memory as it uses it, which keeps each task to some 20 MiB. Tick this for one that misbehaves so: each task then has its whole application space, module area, screen and dynamic areas from the start, some 95 to 130 MiB.", "", null],
+    ["tick", "personalities.riscos.translate", "Translate ARM code as it runs", "on", null],
+    ["label", "", "Code that runs often is translated to WebAssembly, which makes BASIC, fonts and drawing some three times as fast. Untick this to leave everything to the interpreter, for a program that misbehaves with it.", "", null],
     ["choice", "personalities.riscos.desktop-font", "Desktop font", "System font", [["System font", ""], ["Homerton.Medium", "Homerton.Medium"]]],
     ["label", "", "The font RISC OS programs are told the desktop uses. RISC OS 5's own is Homerton.Medium; the system font suits programs older than RISC OS 3.5. Icon text is drawn in the system font either way.", "", null]
   ]

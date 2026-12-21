@@ -11,7 +11,7 @@ applications...) run on it.
 
 Hot code in the ROM modules' range is translated to WebAssembly while it runs
 (`src/jit.c`, the base's ADR 0097): BASIC and the FontManager run about three
-times as fast. `RISCOS_JIT=0` in a program's environment turns the translator
+times as fast. Configure ▸ RISC OS has a tick for it; `RISCOS_JIT=0` in a program's environment turns the translator
 off, `RISCOS_JIT_HOT=n` sets how many entries make a block hot, and
 `RISCOS_STATS=1` reports what it did. `RISCOS_JIT_CHECK=1` makes the recipe
 also build a checking `riscos` that runs every translated block both ways and

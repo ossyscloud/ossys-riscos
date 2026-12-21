@@ -44,12 +44,14 @@ static const char *turned_off(void) {
 
 /* Configure ▸ RISC OS's choices, those not given for this run: "Give programs all their memory at start" (the option
  * personalities.riscos.map-all, "on") and "Desktop font" (personalities.riscos.desktop-font, "Homerton.Medium", or
- * unset for the system font). */
-static void configure_chosen(int *map_all, int *desktop_font) {
+ * unset for the system font), and "Translate ARM code as it runs" (personalities.riscos.translate, "off" to leave
+ * everything to the interpreter). */
+static void configure_chosen(int *map_all, int *desktop_font, int *translate) {
   ossys_handle w; const char *v;
   if (ossys_lookup(OSSYS_DESKTOP_WIMP, &w) != 0) return;
   v = 0; if (map_all) *map_all = ossys_desktop_wimp_get_option(w, "personalities.riscos.map-all", &v) == 0 && v && !strcmp(v, "on");
   v = 0; if (desktop_font) *desktop_font = ossys_desktop_wimp_get_option(w, "personalities.riscos.desktop-font", &v) == 0 && v && !strcmp(v, "Homerton.Medium");
+  v = 0; if (translate) *translate = !(ossys_desktop_wimp_get_option(w, "personalities.riscos.translate", &v) == 0 && v && !strcmp(v, "off"));
   ossys_drop(w);
 }
 #endif
@@ -185,7 +187,10 @@ int main(int argc, char **argv) {
   if (all && *all) mem_all = atoi(all) != 0;
   if (df && *df) desktop_outline = atoi(df) != 0;
 #ifdef __wasm__
-  if (!(all && *all) || !(df && *df)) configure_chosen(all && *all ? 0 : &mem_all, df && *df ? 0 : &desktop_outline);
+  /* (The translator: RISCOS_JIT for one run, else Configure's choice, passed on as jit.c reads it.) */
+  const char *jt = getenv("RISCOS_JIT"); int translate = 1;
+  if (!(all && *all) || !(df && *df) || !(jt && *jt)) configure_chosen(all && *all ? 0 : &mem_all, df && *df ? 0 : &desktop_outline, jt && *jt ? 0 : &translate);
+  if (!translate) setenv("RISCOS_JIT", "0", 1);
 #endif
   vdu_init();
   kernel_init();
