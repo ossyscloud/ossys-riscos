@@ -664,6 +664,22 @@ test("a text file double-clicked goes to the ROM's !Edit while it runs, else to 
   await expect(ossysEdit).toHaveCount(1, { timeout: 30_000 });
 });
 
+// StrongED, from the RISC OS system files, is offered text files as Edit is (the component's table of text editors).
+test("a text file double-clicked goes to StrongED while it runs", async ({ page }) => {
+  test.setTimeout(240_000);
+  await boot(page);
+  const term = await openTerminal(page);
+  test.skip(!/yes/.test(await sh(page, term, "test -d '/usr/systems/riscos/riscos/Utilities/Text/StrongED/!StrongED' && echo yes || echo no")), "StrongED is not in this image");
+  await sh(page, term, "printf 'Opened by StrongED\\n' > /home/r4s-note.txt; RISCOS_WIMP_LOG=/tmp/r4s.log riscos Run 'Unix:/usr.systems.riscos.riscos.Utilities.Text.StrongED.!StrongED' </dev/null & echo $! > /tmp/r4s.pid");
+  await expect(page.locator('#iconbar .icon[data-icon-name="StrongED"]')).toBeVisible({ timeout: 120_000 });
+  await page.locator('#iconbar .icon[data-icon-name="Files"]').click();
+  await item(viewerOf(page, "/home"), "r4s-note.txt").dblclick();
+  await expect(page.locator('.window[data-kind="canvas"]').filter({ has: page.locator(".title", { hasText: "r4s-note" }) })).toHaveCount(1, { timeout: 30_000 });
+  await term.locator(".titlebar .title").click();
+  expect(await sh(page, term, "grep -c -e 'text files: offered' -e DataOpen /tmp/r4s.log")).toMatch(/^[2-9]/);
+  await sh(page, term, "kill $(cat /tmp/r4s.pid)");
+});
+
 // A task's pointer shape (a sprite of its own made shape 2 by OS_SpriteOp 36, hot spot 3,5) is the pointer over its
 // window, as a CSS cursor of the sprite's picture with the hot spot; OS_Byte 106,1 gives the desktop's own back.
 test("a RISC OS task's pointer shape is the pointer over its window, with its hot spot", async ({ page }) => {

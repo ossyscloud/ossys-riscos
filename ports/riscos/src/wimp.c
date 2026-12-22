@@ -1599,6 +1599,7 @@ err_t swi_wimp(uint32_t n) {
       wlog("Wimp_Initialise version %u, \"%s\", messages:%s", version, s1, all_msgs ? " all" : ml);
       wimp_inited = 1;
       wimp_start();
+      if (be == &wimp_ossys_backend) wimp_ossys_initialised();
       tasks_join();
       task_handle = tasks_slot() == 0xF ? 0x00010001u : ((uint32_t)tasks_slot() << 24) | 0x10001u;
       polled_since_start = 0;

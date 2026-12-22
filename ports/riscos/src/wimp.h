@@ -131,6 +131,8 @@ typedef struct {
 #define WIMP_BACKEND_TASK 0x7F010001u   /* the task handle the back end's stand-in answers as */
 
 extern const WimpBackend wimp_record_backend, wimp_screen_backend, wimp_ossys_backend;
+/* OSSys's windows: a task has given Wimp_Initialise its name (wimp_ossys.c: a text editor claims text files). */
+void wimp_ossys_initialised(void);
 extern const WimpBackend *be;
 
 /* The core, for the back ends and the channel (wimp.c). */

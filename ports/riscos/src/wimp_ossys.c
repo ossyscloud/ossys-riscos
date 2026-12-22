@@ -1081,7 +1081,10 @@ static void data_load(uint32_t window, int32_t icon, int32_t x, int32_t y, const
 
 /* A text file the desktop offers the task (the Filer's double-click, another program's open): Message_DataOpen of type
  * &FFF, as RISC OS's Filer broadcasts it, so that Edit opens it in a window of its own. */
-static ossys_handle text_claim;                                   /* text files claimed (be_start), while the task is Edit */
+static ossys_handle text_claim;                                   /* text files claimed (be_start), while the task is a text editor */
+/* The tasks, by the names they give Wimp_Initialise, that are offered text files first while they run: RISC OS's
+ * Edit, StrongED and Zap (each sent Message_DataOpen of type &FFF, which each opens). */
+static const char *const TEXT_EDITORS[] = { "Edit", "StrongED", "Zap" };
 static void data_open(const char *host) {
   char ro[1100]; fs_ro_name(host, ro, sizeof ro);
   uint32_t w[60]; memset(w, 0, sizeof w);
@@ -1508,6 +1511,22 @@ static void name_task(void) {
   else wlog("  (the task is \"%s\" in the task bar, sprite %s)", name, sprite[0] ? sprite : "as it was");
 }
 
+/* A RISC OS text editor running (TEXT_EDITORS: Edit, StrongED, Zap): text files opened on the desktop are offered to
+ * it first, as RISC OS's Filer broadcasts Message_DataOpen before running a file (OSSys's Filer offers a file to
+ * whoever claimed its type, before starting its own Edit for it). The claim goes with the process. Asked at each
+ * Wimp_Initialise once the back end is started: an editor's !Run may start a module's task first (StrongED's
+ * Desktop_KeyExtend), so the editor is not always the first task of its process. */
+void wimp_ossys_initialised(void) {
+  if (!started || text_claim) return;
+  for (size_t i = 0; i < sizeof TEXT_EDITORS / sizeof *TEXT_EDITORS; i++) {
+    if (strcasecmp(task_name, TEXT_EDITORS[i])) continue;
+    static const char *types[] = { "txt" }; ossys_desktop_error_t err;
+    if (ossys_desktop_wimp_claim_files(desk, (ossys_string_list_t){ types, 1 }, &text_claim, &err) != 0) text_claim = 0;
+    wlog("  (text files: %s)", text_claim ? "offered to the task first" : "not claimed");
+    break;
+  }
+}
+
 static int be_start(void) {
   if (started) return 0;
   if (getenv("RISCOS_SCREEN") && !strcmp(getenv("RISCOS_SCREEN"), "none")) return -1;
@@ -1523,14 +1542,7 @@ static int be_start(void) {
   { ossys_desktop_error_t err; if (ossys_desktop_wimp_watch_clipboard(desk, &cb.watch, &err) != 0) cb.watch = 0; }
   /* Saves to and from other programs through a pipe, not a file in /tmp, where both take part (desktop 0.30.0). */
   { static ossys_handle transfers; ossys_desktop_error_t err; if (ossys_desktop_wimp_use_transfers(desk, true, true, &transfers, &err) != 0) transfers = 0; }
-  /* RISC OS's Edit running: text files opened on the desktop are offered to it first, as RISC OS's Filer broadcasts
-   * Message_DataOpen before running a file (OSSys's Filer offers a file to whoever claimed its type, before starting
-   * its own Edit for it). The claim goes with the process. */
-  if (!strcasecmp(task_name, "Edit")) {
-    static const char *types[] = { "txt" }; ossys_desktop_error_t err;
-    if (ossys_desktop_wimp_claim_files(desk, (ossys_string_list_t){ types, 1 }, &text_claim, &err) != 0) text_claim = 0;
-    wlog("  (text files: %s)", text_claim ? "offered to the task first" : "not claimed");
-  }
+  wimp_ossys_initialised();
   /* Tasks names the task (the process is riscos) by its first thread's name, given as prctl would give it. */
   ossys_handle pr;
   if (task_name[0] && ossys_lookup(OSSYS_KERNEL_PROCESS, &pr) == 0) { ossys_kernel_error_t kerr; ossys_kernel_process_name_thread(pr, (uint32_t)getpid(), task_name, &kerr); ossys_drop(pr); }
@@ -1556,5 +1568,6 @@ const WimpBackend wimp_ossys_backend = {
 
 static int be_start(void) { return -1; }
 const WimpBackend wimp_ossys_backend = { .name = "ossys", .start = be_start };
+void wimp_ossys_initialised(void) {}
 
 #endif

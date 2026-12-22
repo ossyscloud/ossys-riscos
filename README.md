@@ -293,11 +293,13 @@ pointer over its windows, in the pointer's colours, with their hot spots; the
 Wimp's `ptr_default` is the desktop's own pointer. Off its windows, and when
 the task ends, the pointer is the desktop's again.
 
-**Text files to RISC OS's Edit.** While the ROM's !Edit runs, it claims text
-files on the desktop: a text file double-clicked, or opened by another program,
-is given to it as Message_DataOpen of type &FFF, and it opens the file in a
-window of its own. When it is not running, OSSys's Edit opens the file, as
-before.
+**Text files to RISC OS's editors.** While the ROM's !Edit, StrongED or Zap
+runs (a table of their task names in `wimp_ossys.c`, `TEXT_EDITORS`), it
+claims text files on the desktop: a text file double-clicked, or opened by
+another program, is given to it as Message_DataOpen of type &FFF, and it opens
+the file in a window of its own. When none is running, OSSys's Edit opens the
+file, as before. (Zap was not tried: started here it stops before its task
+starts.)
 
 ## Tests
 
