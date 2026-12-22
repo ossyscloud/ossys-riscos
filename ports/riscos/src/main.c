@@ -233,6 +233,25 @@ int main(int argc, char **argv) {
   if (!vars_file && !loaded_file && !sprites_dir) shared_start();
   /* An application's !Run, a file opened by an application and a task another started are the desktop's. */
   if (started_by_wimp) in_desktop = 1;
+  /* So is an application run by name (riscos Run <dir>.!App, as a shell starts one): its !Run is written for the
+   * desktop. Outside it the SharedCLibrary does not grow a program's slot by Wimp_SlotSize, and Zap's configuration
+   * program, given 256K by its !Run, runs out of memory there ("Out of memory", then no Messages for Zap's module). */
+  if (!run_file && !open_app && !given_command && !in_desktop && !strncasecmp(command, "Run ", 4)) {
+    char name[1024], host[2100]; const char *n = command + 4;
+    while (*n == ' ') n++;
+    size_t nl = strlen(n);
+    if (*n == '"' && nl > 1 && n[nl - 1] == '"') { n++; nl -= 2; }
+    if (nl < sizeof name && !memchr(n, ' ', nl)) {
+      memcpy(name, n, nl); name[nl] = 0;
+      uint32_t type;
+      const char *leaf = name;
+      for (const char *c = name; *c; c++) if (*c == '.' || *c == ':' || *c == '/') leaf = c + 1;
+      if (leaf[0] == '!' && !fs_resolve(name, host, sizeof host - 12, &type, 1) && is_dir(host)) {
+        strcat(host, "/!Run,feb");
+        if (!access(host, R_OK)) in_desktop = 1;
+      }
+    }
+  }
   snprintf(start_command, sizeof start_command, "%s", command);
   start_app = open_app;
   if (getenv("RISCOS_STATS")) atexit(stats_at_exit);

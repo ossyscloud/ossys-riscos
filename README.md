@@ -298,8 +298,11 @@ runs (a table of their task names in `wimp_ossys.c`, `TEXT_EDITORS`), it
 claims text files on the desktop: a text file double-clicked, or opened by
 another program, is given to it as Message_DataOpen of type &FFF, and it opens
 the file in a window of its own. When none is running, OSSys's Edit opens the
-file, as before. (Zap was not tried: started here it stops before its task
-starts.)
+file, as before. Zap runs from a shell too (`riscos Run
+'Unix:/usr.systems.riscos.riscos.Utilities.Text.Zap.!Zap'`): an application
+run by name so is the desktop's, as one the Filer starts, so the
+SharedCLibrary grows its programs' slots by Wimp_SlotSize (Zap's configuration
+program, given 256K by its `!Run`, needs some 390K).
 
 ## Tests
 
