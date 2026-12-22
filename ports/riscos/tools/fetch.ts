@@ -162,6 +162,18 @@ const TOOLS: Record<string, string> = {
   'HardDisc4/Apps/!Squash/Squash': 'squash,ff8',
 };
 
+// The printer drivers, from RISC OS Open's stable hard disc image (its !Printers, Apache 2.0), for the add-on: PDriver
+// (the sharer, whose SWIs the drivers serve) and PDriverPS (the PostScript driver), unchanged, with the files PDriverPS
+// reads (the prologues and the paper sizes), which the personality names as !Printers would (System:Printers.ps...).
+// Their Index lines are written here (the modules are squeezed: their headers are not readable as they are); neither
+// has *commands, and PDriverPS no SWIs of its own.
+const PRINTERS = 'HardDisc4/Printing/!Printers/';
+export const PRINT_MODULES: Record<string, string[]> = {
+  'Modules/PDriver': ['PDriver', 'PDriver,ffa', '80140', 'PDriver', 'Info,SetInfo,CheckFeatures,PageSize,SetPageSize,SelectJob,CurrentJob,FontSWI,EndJob,AbortJob,Reset,GiveRectangle,DrawPage,GetRectangle,CancelJob,ScreenDump,EnumerateJobs,SetPrinter,CancelJobWithError,SelectIllustration,InsertIllustration,DeclareFont,DeclareDriver,RemoveDriver,SelectDriver,EnumerateDrivers,MiscOp,MiscOpForDriver,SetDriver,JPEGSWI', '', ''],
+  'Modules/PDriverPS': ['PDriverPS', 'PDriverPS,ffa', '0', '', '', '', ''],
+};
+export const PRINT_FILES = ['ps/PSFiles/PSprolog', 'ps/PSFiles/Level1/PSprolog2', 'ps/PSFiles/Level2/PSprolog2', 'ps/PSFiles/PSepilog', 'ps/Paper/a4', 'ps/Paper/letter'];
+
 // 26-bit C programs for the shim's tests (Apache 2.0), from RISC OS Open's IOMD source tree, when that archive has been
 // put in .cache/riscos/dl by hand (it is large, and its address changes with each build): makegen, and SpriteExtend's
 // test programs with the sprite file they read, and the Wimp's test application (a 26-bit desktop task). Without it,
@@ -230,6 +242,17 @@ async function main(): Promise<void> {
   const sulib = await cached(join(dl, SULIB_ZIP), SULIB_ZIP_URL, SULIB_ZIP_SHA256);
   writeFileSync(join(dir, SULIB_INDEX[1]!), unzipEntry(sulib, SULIB_ENTRY));
   index.push(SULIB_INDEX.join('\t'));
+  const hd4 = await cached(join(dl, 'HardDisc4.5.30.zip'), HD4_ZIP_URL, HD4_ZIP_SHA256);
+  for (const [from, line] of Object.entries(PRINT_MODULES)) {
+    writeFileSync(join(dir, line[1]!), unzipEntry(hd4, PRINTERS + from));
+    index.push(line.join('\t'));
+  }
+  const printers = join(out, 'Printers');
+  rmSync(printers, { recursive: true, force: true });
+  for (const f of PRINT_FILES) {
+    mkdirSync(dirname(join(printers, f)), { recursive: true });
+    writeFileSync(join(printers, f), unzipEntry(hd4, PRINTERS + f));
+  }
   writeFileSync(join(dir, 'Index'), index.join('\n') + '\n');
   writeFileSync(join(out, 'LICENCE'), LICENCE_NOTE);
   // Kept beside the modules, so that whatever packs them (the development image, the tests) takes it too.
@@ -237,7 +260,6 @@ async function main(): Promise<void> {
   if (font) writeFileSync(join(dir, 'SystemFont'), font);
   console.log(`${mods.length} modules into ${dir}`);
   if (!('no-tools' in args)) {
-    const hd4 = await cached(join(dl, 'HardDisc4.5.30.zip'), HD4_ZIP_URL, HD4_ZIP_SHA256);
     const tools = resolve(root, '.cache/riscos/Tools');
     mkdirSync(tools, { recursive: true });
     for (const [from, to] of Object.entries(TOOLS)) writeFileSync(join(tools, to), unzipEntry(hd4, from));

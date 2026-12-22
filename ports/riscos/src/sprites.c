@@ -423,7 +423,24 @@ static int sprext_ready(void) {
 
 static int sprext_reason(uint32_t op) { return op == 17 || (op >= 35 && op <= 38 && op != 36) || (op >= 50 && op <= 53) || (op >= 55 && op <= 58) || op == 65; }
 
+static err_t spriteop(void);
+static int in_spritev;
+static err_t spritev_default(void *a) { (void)a; return spriteop(); }
+
+/* While a printer driver is on, OS_SpriteOp goes through SpriteV whole, to the driver first (it plots what is plotted,
+ * and passes the rest on), as RISC OS sends it whenever SpriteV has a claimant besides its own; the call as it was
+ * at the chain's end. (Otherwise only what SpriteExtend does goes there, below.) */
 err_t swi_spriteop(void) {
+  if (printer_on && !in_spritev && vector_has_claimants(0x1F)) {
+    in_spritev = 1;
+    int claimed = call_vector_through(0x1F, spritev_default, 0);
+    in_spritev = 0;
+    if (claimed) return (cpu.cpsr & PSR_V) ? cpu.r[0] : 0;
+  }
+  return spriteop();
+}
+
+static err_t spriteop(void) {
   uint32_t r0 = cpu.r[0], op = r0 & 255, how = r0 & 0x300;
   /* (A sprite plotted through a table of bytes into more than 256 colours, or into fewer through one made for more, is
    * plotted here, the table read as it was made: see made[].) */
@@ -518,7 +535,26 @@ err_t swi_spriteop(void) {
       return 0;
     }
     case 34: return sprite_plot_at(area, s, (int32_t)cpu.r[3], (int32_t)cpu.r[4], (int)cpu.r[5], 0, 0, 0);
-    case 36: return 0;                                  /* the pointer's shape: OSSys's pointer stays */
+    case 36: {                                          /* the pointer's shape (wimp.c): R3 its number and flags */
+      uint32_t f = cpu.r[3], tt = cpu.r[7];
+      if (!(f & 0x20) && sp.palette && sp.npal >= 4 && sp.log2bpp <= 1)   /* (bit 5: the colours left as they are) */
+        for (int c = 1; c < 4; c++) pointer_palette(c, mem_rd32(sp.palette + 8u * (uint32_t)c) >> 8);
+      if (!(f & 0x10)) {                                /* (bit 4: the shape left as it is) */
+        int w = sp.w > 128 ? 128 : sp.w, h = sp.h > 128 ? 128 : sp.h;
+        uint8_t *idx = malloc((size_t)(w * h));
+        if (!idx) return 0;
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+          uint32_t p = spix(&sp, x, y);
+          idx[y * w + x] = smask(&sp, x, y) < 128 ? 0 : (uint8_t)((tt && sp.log2bpp <= 3 ? mem_rd8(tt + p) : p) & 3);
+        }
+        char nm[13] = ""; for (int i = 0; i < 12; i++) nm[i] = (char)mem_rd8(s + 4 + (uint32_t)i);
+        pointer_define((int)(f & 15), idx, w, h, (int)cpu.r[4], (int)cpu.r[5], sp.xeig > 1 ? 1 << (sp.xeig - 1) : 1,
+                       sp.yeig > 1 ? 1 << (sp.yeig - 1) : 1, nm);
+        free(idx);
+      }
+      if (!(f & 0x40)) pointer_select((int)(f & 15));  /* (bit 6: the shape chosen left as it is) */
+      return 0;
+    }
     case 37: {                                          /* as SpriteExtend does it */
       int32_t f = (int32_t)cpu.r[3];
       if (f == -1) { cpu.r[3] = sp.palette ? (uint32_t)sp.npal : 0; cpu.r[4] = sp.palette; cpu.r[5] = sp.mode; return 0; }

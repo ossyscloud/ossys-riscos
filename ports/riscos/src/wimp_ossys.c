@@ -38,6 +38,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #ifdef __wasm__
 #include <ossys.h>
@@ -1078,6 +1079,19 @@ static void data_load(uint32_t window, int32_t icon, int32_t x, int32_t y, const
   }
 }
 
+/* A text file the desktop offers the task (the Filer's double-click, another program's open): Message_DataOpen of type
+ * &FFF, as RISC OS's Filer broadcasts it, so that Edit opens it in a window of its own. */
+static ossys_handle text_claim;                                   /* text files claimed (be_start), while the task is Edit */
+static void data_open(const char *host) {
+  char ro[1100]; fs_ro_name(host, ro, sizeof ro);
+  uint32_t w[60]; memset(w, 0, sizeof w);
+  w[5] = 0xFFF;
+  size_t l = strlen(ro); if (l > 200) l = 200;
+  memcpy(&w[6], ro, l);
+  wlog("  (a text file opened: DataOpen %s)", ro);
+  wimp_message(17, 5, w, 6 + (int)((l + 4) / 4), 0);
+}
+
 /* Another program's save handed over through a pipe (desktop 0.30.0): read whole, then offered to the task as another
  * task's save is, DataSave of its size, and given by RAMFetch or into the file its DataSaveAck names (clip_in). */
 static void transfer_in(uint32_t n, const char *path, const uint32_t at[4]) {
@@ -1390,6 +1404,8 @@ static void take(const ossys_desktop_input_event_t *ie) {
       for (int k = 0; k < nstack && !found; k++) if (ow[stack[k]].h && !wins[stack[k]].as_menu) { Box v = win_visible(&wins[stack[k]]); w[0] = wins[stack[k]].handle; w[1] = (uint32_t)-1; w[2] = (uint32_t)(v.x0 + 32); w[3] = (uint32_t)(v.y1 - 32); found = 1; }
       for (int k = 0; k < MAXBAR && !found; k++) if (bar[k].h) { w[1] = (uint32_t)bar_handle(k); found = 1; }
       if (!found) return;
+      /* (Offered because the task claimed text files, below: anything but a save, which comes by /tmp, opens.) */
+      if (ev->index <= 0 && text_claim && ev->text[0] == '/' && strncmp(ev->text, "/tmp/", 5)) { data_open(ev->text); return; }
       if (ev->index > 0) transfer_in((uint32_t)ev->index, ev->text, w);
       else data_load(w[0], (int32_t)w[1], (int32_t)w[2], (int32_t)w[3], ev->text);
       return;
@@ -1507,6 +1523,14 @@ static int be_start(void) {
   { ossys_desktop_error_t err; if (ossys_desktop_wimp_watch_clipboard(desk, &cb.watch, &err) != 0) cb.watch = 0; }
   /* Saves to and from other programs through a pipe, not a file in /tmp, where both take part (desktop 0.30.0). */
   { static ossys_handle transfers; ossys_desktop_error_t err; if (ossys_desktop_wimp_use_transfers(desk, true, true, &transfers, &err) != 0) transfers = 0; }
+  /* RISC OS's Edit running: text files opened on the desktop are offered to it first, as RISC OS's Filer broadcasts
+   * Message_DataOpen before running a file (OSSys's Filer offers a file to whoever claimed its type, before starting
+   * its own Edit for it). The claim goes with the process. */
+  if (!strcasecmp(task_name, "Edit")) {
+    static const char *types[] = { "txt" }; ossys_desktop_error_t err;
+    if (ossys_desktop_wimp_claim_files(desk, (ossys_string_list_t){ types, 1 }, &text_claim, &err) != 0) text_claim = 0;
+    wlog("  (text files: %s)", text_claim ? "offered to the task first" : "not claimed");
+  }
   /* Tasks names the task (the process is riscos) by its first thread's name, given as prctl would give it. */
   ossys_handle pr;
   if (task_name[0] && ossys_lookup(OSSYS_KERNEL_PROCESS, &pr) == 0) { ossys_kernel_error_t kerr; ossys_kernel_process_name_thread(pr, (uint32_t)getpid(), task_name, &kerr); ossys_drop(pr); }

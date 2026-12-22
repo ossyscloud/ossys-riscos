@@ -752,8 +752,27 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     const r = runNative(dir, ["BASIC", "-quit", "$.auto"], { RISCOS_WIMP: "record", RISCOS_WIMP_LOG: join(dir, "auto.log") });
     expect(r.stderr).toBe("");
     expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("22402\n-1 -1\n-1\n0 0 0 -3\nA0806\n0\n0\n");
-    const on = "(the pointer: ptr_autoscrv, 9 x 31, hot spot 4,15)", off = "(the pointer: the task's own again)";
+    const on = "(the pointer: ptr_autoscrv, 9 x 31, hot spot 4,15)", off = "(the pointer: the desktop's own)";
     expect(readFileSync(join(dir, "auto.log"), "utf8").split("\n").filter((l) => l.includes("(the pointer")).map((l) => l.trim())).toEqual([on, off, on, off]);
+  }, 60_000);
+
+  // A task's own pointer shapes: a sprite of its own made shape 2 by OS_SpriteOp 36 with its hot spot, shape 1 (the
+  // Wimp's ptr_default, the desktop's own pointer) chosen again by OS_Byte 106, which gives the old number, shape 3 by
+  // Wimp_SetPointerShape from two bits a pixel, and none.
+  it("takes a task's pointer shapes: OS_SpriteOp 36 with its hot spot, OS_Byte 106 and Wimp_SetPointerShape", () => {
+    writeFileSync(join(dir, "ptr,fff"), [
+      'SYS "Wimp_Initialise",310,&4B534154,"T"', "DIM a% 2000,d% 8:!a%=2000:a%!8=16", 'SYS "OS_SpriteOp",256+9,a%',
+      'SYS "OS_SpriteOp",256+15,a%,"hand",0,10,6,(2<<27)+(90<<14)+(90<<1)+1',
+      'SYS "OS_SpriteOp",256+60,a%,"hand",0 TO r0%,r1%,r2%,r3%:GCOL 3:RECTANGLE FILL 4,4,8,8:SYS "OS_SpriteOp",r0%,r1%,r2%,r3%',
+      'SYS "OS_SpriteOp",256+36,a%,"hand",2,3,5,0,0', 'SYS "OS_Byte",106,1 TO ,old%:PRINT ;old%',
+      "d%?0=&1B:d%?1=&E4", 'SYS "Wimp_SetPointerShape",3,d%,1,2,1,0', 'SYS "OS_Byte",106,0', 'SYS "Wimp_CloseDown":END', "",
+    ].join("\n"));
+    const r = runNative(dir, ["BASIC", "-quit", "$.ptr"], { RISCOS_WIMP: "record", RISCOS_WIMP_LOG: join(dir, "ptr.log") });
+    expect(r.stderr).toBe("");
+    expect(r.stdout.replace(/Program renumbered\n/, "")).toBe("2\n");
+    expect(readFileSync(join(dir, "ptr.log"), "utf8").split("\n").filter((l) => l.includes("(the pointer")).map((l) => l.trim())).toEqual([
+      "(the pointer: shape 2, hand, 10 x 6, hot spot 3,5)", "(the pointer: the desktop's own)",
+      "(the pointer: shape 3, the task's, 4 x 2, hot spot 1,0)", "(the pointer: none)"]);
   }, 60_000);
 
   // A file found by a path string (OS_File 12, OS_Find with bits 0 and 1 set to 1), as an overlay manager loads its
@@ -1052,6 +1071,91 @@ describe.skipIf(!haveGcc || !haveModules)("RISC OS 5's C modules and the Wimp's 
     expect(r.stderr).toBe("");
     expect(r.stdout).toMatch(/ 38400 25600 294400 217600\n$/);
     expect(sha256(readFileSync(join(dir, "dfscreen,ff9")))).toBe(DRAWFILE_SUM);
+  }, 60_000);
+
+  // With Homerton.Medium as the desktop font, the Wimp's own text is in it: Wimp_TextOp 1 measures as the Font Manager
+  // does (Font_ScanString at 12 point), and an icon's text is painted by the Font Manager, anti-aliased, as wide as
+  // Wimp_TextOp says, right-aligned to the same width; with the system font, 16 OS units a character as before.
+  it("draws icon text in the outline desktop font, as wide as Wimp_TextOp measures it", () => {
+    writeFileSync(join(dir, "df,fff"), [
+      "DIM w% 300,b% 300:FOR i%=0 TO 296 STEP 4:w%!i%=0:NEXT",
+      'SYS "Wimp_TextOp",1,"Homerton text",0 TO tw%', 'SYS "Font_FindFont",,"Homerton.Medium",192,192,0,0 TO f%',
+      'SYS "Font_ScanString",f%,"Homerton text",&100,&7FFFFFFF,&7FFFFFFF TO ,,,x%:PRINT tw%;" ";(x%+200) DIV 400',
+      'SYS "Wimp_Initialise",310,&4B534154,"T"',
+      "w%!0=200:w%!4=200:w%!8=1000:w%!12=800:w%!24=-1:w%!28=&FF000002:w%!32=&00070207:w%!44=-1000:w%!48=1200:w%!84=2",
+      'w%!88=20:w%!92=-120:w%!96=780:w%!100=-20:w%!104=&07000021:$(w%+108)="Homerton text"',
+      'w%!120=20:w%!124=-320:w%!128=780:w%!132=-220:w%!136=&07000221:$(w%+140)="Homerton text"',
+      'SYS "Wimp_CreateWindow",,w% TO h%:!b%=h%:SYS "Wimp_GetWindowState",,b%:SYS "Wimp_OpenWindow",,b%',
+      'REPEAT:SYS "Wimp_Poll",0,b% TO r%:IF r%=1 THEN SYS "Wimp_RedrawWindow",,b% TO m%:WHILE m%:SYS "Wimp_GetRectangle",,b% TO m%:ENDWHILE',
+      "UNTIL r%=0", 'SYS "Wimp_CloseDown":END', "",
+    ].join("\n"));
+    writeFileSync(join(dir, "df.script"), "null\nnull\nnull\n");
+    const run = (font: string) => runNative(dir, ["BASIC", "-quit", "$.df"], { RISCOS_WIMP: "screen", RISCOS_DESKTOP_FONT: font,
+      RISCOS_WIMP_SCRIPT: join(dir, "df.script"), RISCOS_SCREENSAVE: "$.dfscreen" });
+    // The columns (OS units) of a row band holding anything but the white background, and how many grey (anti-aliased) pixels.
+    const ink = (y0: number, y1: number) => {
+      const px = readFileSync(join(dir, "dfscreen,ff9"));
+      let first = 9999, last = -1, grey = 0;
+      for (let y = y0; y < y1; y += 2) for (let x = 200; x < 1000; x += 2) {
+        const o = 56 + ((767 - (y >> 1)) * 1024 + (x >> 1)) * 4, v = px[o]!;
+        if (v === 255 && px[o + 1] === 255) continue;
+        first = Math.min(first, x); last = Math.max(last, x + 2);
+        if (v > 0 && v < 255) grey++;
+      }
+      return { first, last, grey };
+    };
+    let r = run("1");
+    expect(r.stderr).toBe("");
+    const [tw, scan] = r.stdout.replace(/Program renumbered\n/, "").trim().split(" ").map(Number);
+    expect(tw).toBe(scan);
+    expect(tw).toBeGreaterThan(120);
+    expect(tw).toBeLessThan(16 * 13);
+    const left = ink(680, 780), right = ink(480, 580);
+    expect(left.grey).toBeGreaterThan(20);                            // the Font Manager's anti-aliasing
+    expect(left.first).toBeGreaterThanOrEqual(224);                   // from the icon's left, 4 in
+    // (The ink is the advance width less the side bearings: a few OS units less.)
+    expect(left.last - left.first).toBeLessThanOrEqual(tw!);
+    expect(left.last - left.first).toBeGreaterThan(tw! - 16);
+    expect(left.first - 224).toBeLessThan(8);
+    expect(right.last).toBeLessThanOrEqual(980 - 12);                 // right-aligned, ending 12 in
+    expect(right.last).toBeGreaterThan(980 - 12 - 8);
+    expect(right.last - right.first).toBe(left.last - left.first);
+    r = run("0");
+    expect(r.stdout).toMatch(/^\s*208 /m);                               // the system font: 16 a character
+    expect(ink(680, 780).grey).toBe(0);
+  }, 60_000);
+
+  // Printing as !Draw prints: to printer:, through PDriver and RISC OS 5's own PostScript driver, PDriverPS, chosen and
+  // set up at PDriver's first use without !Printers; the job, closed, goes to OSSys's lpr (here kept, RISCOS_PRINT_TO).
+  // What draws reaches the driver through its vectors: the Draw module's paths (DrawV), the VDU's (WrchV, OS_Plot as
+  // VDU 25) and the FontManager's text, Homerton printed in the printer's Helvetica.
+  it.skipIf(!existsSync(new URL("PDriverPS,ffa", modules)))("prints a Draw file, a line and text through PDriverPS, a PostScript job for lpr", () => {
+    writeFileSync(join(dir, "pic,aff"), drawFile());
+    mkdirSync(join(dir, "jobs"), { recursive: true });
+    writeFileSync(join(dir, "prpic,fff"), [
+      'SYS "OS_File",5,"pic" TO ,,,,len%', "DIM d% len%,r% 16,m% 16,p% 8", 'SYS "OS_File",16,"pic",d%,0',
+      'f%=OPENOUT("printer:"):SYS "PDriver_SelectJob",f%,"Picture"',
+      "r%!0=0:r%!4=0:r%!8=1300:r%!12=900:m%!0=&10000:m%!4=0:m%!8=0:m%!12=&10000:p%!0=36000:p%!4=72000",
+      'SYS "PDriver_GiveRectangle",1,r%,m%,p%,&FFFFFF00:SYS "PDriver_DrawPage",1,r%,0,0 TO more%',
+      'SYS "Font_FindFont",,"Homerton.Medium",24*16,24*16,0,0 TO fh%',
+      'WHILE more%:SYS "DrawFile_Render",0,d%,len%,0,0',
+      'SYS "ColourTrans_SetGCOL",&FF000000,,,0,0:MOVE 100,50:DRAW 1200,50',
+      'SYS "Font_Paint",fh%,"OSSys prints",&10,200,880:SYS "PDriver_GetRectangle",,r% TO more%:ENDWHILE',
+      'SYS "PDriver_EndJob",f%:CLOSE#f%:PRINT "printed"', "",
+    ].join("\n"));
+    const r = runNative(dir, ["-quit", "prpic"], { RISCOS_PRINT_TO: join(dir, "jobs") });
+    expect(r.stderr).toBe("");
+    expect(r.stdout).toMatch(/printed\n$/);
+    const ps = readFileSync(join(dir, "jobs", "Picture"), "latin1");
+    expect(ps.startsWith("%!PS-Adobe-")).toBe(true);
+    expect(ps).toMatch(/^%%Title: Picture$/m);
+    expect(ps).toMatch(/^%%Pages: 1$/m);
+    const page = ps.slice(ps.indexOf("%%Page: "));
+    expect(page).toMatch(/^255 0 0 C GS\n.*\n51200 51200 M\n/m);    // the Draw file's red triangle, from DrawV
+    expect(page).toMatch(/^38400 192000 M\n294400 217600 L\n/m);    // and its line
+    expect(page).toMatch(/^0 0 255 C 1200 50 100 50 Li$/m);          // the blue from ColourV, drawn as VDU 25 by WrchV
+    expect(page).toMatch(/^\/Helvetica 384 384 Fn\n\(OSSys prints\)/m); // the text, in the printer's font
+    expect(ps).toMatch(/^%%DocumentFonts: Helvetica$/m);
   }, 60_000);
 
   it("starts the Toolbox and its object modules, which answer for a window, a menu and an icon-bar icon", () => {

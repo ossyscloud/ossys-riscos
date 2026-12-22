@@ -10,7 +10,9 @@
 // the same way each time (names sorted, fixed times, owners and modes), so the same inputs give the same SHA-256. It
 // holds:
 //   System/Modules/...   RISC OS 5's modules from the ROM (their fonts and the ROM applications' resources are inside
-//                        them: ROMFonts, Messages), with the Index and the system font the program reads
+//                        them: ROMFonts, Messages), with the Index and the system font the program reads, and the
+//                        printer drivers PDriver and PDriverPS from the hard disc image's !Printers
+//   System/Printers/...  the files PDriverPS reads: its PostScript prologues and paper sizes (!Printers' ps directory)
 //   Tools/26bit/...      the 26-bit test programs, when fetch.ts found them (a pinned copy)
 //   Manifest.json        every component: name, file, size, sha256, origin, licence
 //   LICENCE              what the terms are, and where each notice is
@@ -24,9 +26,9 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { SRC_TAR, SRC_TAR_SHA256, SULIB_COPYRIGHT, SULIB_ZIP, SULIB_ZIP_SHA256, SULIB_ZIP_URL, unzipEntry } from './fetch.ts';
+import { HD4_ZIP_URL, PRINT_FILES, PRINT_MODULES, SRC_TAR, SRC_TAR_SHA256, SULIB_COPYRIGHT, SULIB_ZIP, SULIB_ZIP_SHA256, SULIB_ZIP_URL, unzipEntry } from './fetch.ts';
 
-export const ADDON_VERSION = '5.30-2';
+export const ADDON_VERSION = '5.30-3';
 export const ADDON_FILE = `riscos-addon-${ADDON_VERSION}.tar`;
 const MTIME = 1798761600; // 1 January 2027, for every entry
 const SRC_ROOT = 'IOMDHAL/RiscOS/';
@@ -34,6 +36,7 @@ const APACHE_URL = 'https://www.apache.org/licenses/LICENSE-2.0.txt';
 const APACHE_SHA256 = 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30';
 const ORIGIN_ROM = 'RISC OS Open, IOMD ROM 5.30 (https://www.riscosopen.org/zipfiles/platform/riscpc/IOMD-Soft.5.30.zip)';
 const ORIGIN_SRC = `RISC OS Open, IOMD source tree 5.31 (${SRC_TAR})`;
+const ORIGIN_HD4 = `RISC OS Open, the stable hard disc image 5.30, its !Printers (${HD4_ZIP_URL})`;
 const ORIGIN_SULIB = `the GCCSDK developers, the package SharedUnixLibrary 1.16-1 (${SULIB_ZIP_URL})`;
 
 /** Notices beside the Apache licence: the file in the source tree, and the modules (by title) they cover. */
@@ -140,8 +143,14 @@ export async function buildAddon(cache: string, out: string): Promise<{ file: st
   for (const line of index.toString('latin1').split('\n')) {
     if (!line || line.startsWith('#')) continue;
     const [title, file] = line.split('\t') as [string, string];
-    const ours = title === 'SharedUnixLibrary' ? { origin: ORIGIN_SULIB, licence: 'BSD-3-Clause (Licences/SharedUnixLibrary)' } : { origin: ORIGIN_ROM, licence: licenceOf(title) };
+    const printing = Object.values(PRINT_MODULES).some((l) => l[0] === title);
+    const ours = title === 'SharedUnixLibrary' ? { origin: ORIGIN_SULIB, licence: 'BSD-3-Clause (Licences/SharedUnixLibrary)' } : printing ? { origin: ORIGIN_HD4, licence: 'Apache-2.0' } : { origin: ORIGIN_ROM, licence: licenceOf(title) };
     add(`System/Modules/${file}`, readFileSync(join(modDir, file)), { name: title, ...ours });
+  }
+  for (const f of PRINT_FILES) {
+    const p = join(cache, 'System/Printers', f);
+    if (!existsSync(p)) throw new Error(`${p}: run tools/fetch.ts first`);
+    add(`System/Printers/${f}`, readFileSync(p), { name: `PDriverPS's ${f}`, origin: ORIGIN_HD4, licence: 'Apache-2.0' });
   }
   if (existsSync(join(modDir, 'SystemFont'))) add('System/Modules/SystemFont', readFileSync(join(modDir, 'SystemFont')), { name: 'System font (the Kernel\'s)', origin: ORIGIN_ROM, licence: 'Apache-2.0' });
   const old = join(cache, 'Tools/26bit');
@@ -164,7 +173,9 @@ export async function buildAddon(cache: string, out: string): Promise<{ file: st
     '',
     'These files are RISC OS 5\'s, unchanged, from RISC OS Open (https://www.riscosopen.org): the modules of the IOMD',
     'ROM image 5.30 (with the ROM fonts and the ROM applications\' resources inside them) and, under Tools/26bit, 26-bit',
-    'test programs from the IOMD source tree 5.31. RISC OS Open publishes them under the Apache License, Version 2.0',
+    'test programs from the IOMD source tree 5.31, and, from the stable hard disc image 5.30\'s !Printers, the printer',
+    'drivers PDriver and PDriverPS (System/Modules) with PDriverPS\'s prologues and paper sizes (System/Printers).',
+    'RISC OS Open publishes them under the Apache License, Version 2.0',
     '(Licences/Apache-2.0; https://www.riscosopen.org/content/documents/licences). Some components carry further notices',
     'that their licences ask to keep; each is in Licences/ under the component\'s name:',
     ...NOTICES.filter((n) => !missing.includes(n.src)).map((n) => `  ${n.file}: ${n.licence}, for ${n.modules.join(', ')} (RISC OS Open's ${n.src})`),

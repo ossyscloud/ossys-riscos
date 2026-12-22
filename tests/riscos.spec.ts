@@ -610,3 +610,70 @@ test("!RISCOS is in Utilities for the group's members, and opens /usr/systems/ri
   await app.dblclick();
   await expect(item(viewerOf(page, "/usr/systems/riscos/riscos"), "!Boot")).toBeVisible({ timeout: 20_000 });
 });
+
+// Printing (PDriver and RISC OS 5's PDriverPS, set up at the first PDriver call): a BASIC program's job to printer:
+// goes to lpr as PostScript, and with Ghostscript (the optional ossys-agpl) reaches the page as a PDF to print; without
+// it, the program is told why.
+test("a RISC OS print job to printer: goes through lpr to the page's print, a PDF", async ({ page, browserName }) => {
+  test.skip(browserName !== "chromium", "Chromium prints from a frame");
+  test.setTimeout(180_000);
+  await page.addInitScript(() => {
+    const seen: string[] = [];
+    (window as unknown as { __printed: string[] }).__printed = seen;
+    (window as unknown as { __ossysPrint: (frame: HTMLIFrameElement, name: string) => void }).__ossysPrint = (frame, name) => {
+      void fetch(frame.src).then((r) => r.arrayBuffer()).then((b) => seen.push(`${name} ${new TextDecoder().decode(b.slice(0, 5))}`));
+    };
+  });
+  await boot(page);
+  const term = await openTerminal(page);
+  test.skip(!/yes/.test(await sh(page, term, "test -f /usr/systems/riscos/system/System/Modules/Index && echo yes || echo no")), "the RISC OS modules are not in this image");
+  const gs = /yes/.test(await sh(page, term, "test -x /usr/bin/gs && echo yes || echo no"));
+  await sh(page, term, "printf '%s\\n' 'f%=OPENOUT(\"printer:\"):SYS \"PDriver_SelectJob\",f%,\"Lines\"' 'DIM r% 16,m% 16,p% 8:r%!8=1300:r%!12=900:m%!0=&10000:m%!12=&10000:p%!0=36000:p%!4=72000' 'SYS \"PDriver_GiveRectangle\",1,r%,m%,p%,&FFFFFF00:SYS \"PDriver_DrawPage\",1,r%,0,0 TO more%' 'WHILE more%:MOVE 100,100:DRAW 900,900:SYS \"PDriver_GetRectangle\",,r% TO more%:ENDWHILE' 'SYS \"PDriver_EndJob\",f%:CLOSE#f%:PRINT \"printed\"' > /home/r4p-job,fff");
+  const out = await sh(page, term, "sleep 3; riscos -quit '$.r4p-job' 2>&1 | tail -1", 90_000);
+  if (!gs) { expect(out).toMatch(/Can't print: .*Ghostscript/); return; }
+  expect(out).toBe("printed\n");
+  const ask = page.locator(".window.ask-open");
+  await expect(ask).toContainText("Lines.pdf", { timeout: 30_000 });
+  await ask.locator("button", { hasText: "Print..." }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __printed: string[] }).__printed)).toEqual(["Lines.pdf %PDF-"]);
+});
+
+// A text file opened on the desktop (a double-click in a viewer) while RISC OS's Edit runs is offered to it first, as
+// RISC OS's Filer broadcasts Message_DataOpen, and it opens the file in a window of its own; with it gone, OSSys's Edit
+// opens it.
+test("a text file double-clicked goes to the ROM's !Edit while it runs, else to OSSys's Edit", async ({ page }) => {
+  test.setTimeout(240_000);
+  await boot(page);
+  const term = await openTerminal(page);
+  test.skip(!/yes/.test(await sh(page, term, "test -f /usr/systems/riscos/system/System/Modules/Index && echo yes || echo no")), "the RISC OS modules are not in this image");
+  await sh(page, term, "printf 'Opened by DataOpen\\n' > /home/r4d-note.txt; RISCOS_WIMP_LOG=/tmp/r4d.log riscos Run 'Resources:$.Apps.!Edit' </dev/null & echo $! > /tmp/r4d.pid");
+  const icon = page.locator('#iconbar .icon[data-icon-name="Edit"]');
+  await expect(icon).toBeVisible({ timeout: 90_000 });
+  await page.locator('#iconbar .icon[data-icon-name="Files"]').click();
+  const home = viewerOf(page, "/home");
+  await item(home, "r4d-note.txt").dblclick();
+  const riscosEdit = page.locator('.window[data-kind="canvas"]').filter({ has: page.locator(".title", { hasText: "r4d-note" }) });
+  await expect(riscosEdit).toHaveCount(1, { timeout: 30_000 });
+  await term.locator(".titlebar .title").click();
+  await expect.poll(() => sh(page, term, "grep -c 'DataOpen' /tmp/r4d.log"), { timeout: 20_000 }).toMatch(/^[1-9]/);
+  await sh(page, term, "kill $(cat /tmp/r4d.pid)");
+  await expect(icon).toHaveCount(0, { timeout: 30_000 });
+  await term.locator(".titlebar .back").click();
+  await item(home, "r4d-note.txt").dblclick();
+  const ossysEdit = page.locator('.window:not([data-kind="canvas"])').filter({ has: page.locator(".title", { hasText: "r4d-note.txt" }) });
+  await expect(ossysEdit).toHaveCount(1, { timeout: 30_000 });
+});
+
+// A task's pointer shape (a sprite of its own made shape 2 by OS_SpriteOp 36, hot spot 3,5) is the pointer over its
+// window, as a CSS cursor of the sprite's picture with the hot spot; OS_Byte 106,1 gives the desktop's own back.
+test("a RISC OS task's pointer shape is the pointer over its window, with its hot spot", async ({ page }) => {
+  test.setTimeout(180_000);
+  await boot(page);
+  const term = await openTerminal(page);
+  test.skip(!/yes/.test(await sh(page, term, "test -f /usr/systems/riscos/system/System/Modules/Index && echo yes || echo no")), "the RISC OS modules are not in this image");
+  await sh(page, term, "printf '%s\\n' 'SYS \"Wimp_Initialise\",310,&4B534154,\"Pointer\"' 'DIM a% 2000,w% 100,b% 64:!a%=2000:a%!8=16:SYS \"OS_SpriteOp\",256+9,a%' 'SYS \"OS_SpriteOp\",256+15,a%,\"hand\",0,10,6,(2<<27)+(90<<14)+(90<<1)+1' 'SYS \"OS_SpriteOp\",256+60,a%,\"hand\",0 TO r0%,r1%,r2%,r3%:GCOL 3:RECTANGLE FILL 4,4,8,8:SYS \"OS_SpriteOp\",r0%,r1%,r2%,r3%' 'FOR i%=0 TO 96 STEP 4:w%!i%=0:NEXT:w%!0=200:w%!4=200:w%!8=600:w%!12=500:w%!24=-1:w%!28=&FF000002:w%!32=&00070207:w%!44=-300:w%!48=400:w%!56=&19' 'SYS \"Wimp_CreateWindow\",,w% TO !b%:SYS \"Wimp_GetWindowState\",,b%:SYS \"Wimp_OpenWindow\",,b%' 'SYS \"OS_SpriteOp\",256+36,a%,\"hand\",2,3,5,0,0' 'T%=TIME:REPEAT:SYS \"Wimp_Poll\",0,b% TO r%:UNTIL TIME-T%>3000' > /home/r4p-ptr,fff; riscos -quit '$.r4p-ptr' </dev/null &");
+  const win = page.locator('.window[data-kind="canvas"]').filter({ has: page.locator(".title", { hasText: "Pointer" }) });
+  await expect(win).toHaveCount(1, { timeout: 90_000 });
+  // (10 by 6 pixels at 90 dpi: one of the page's pixels each.)
+  await expect.poll(() => win.locator("canvas").evaluate((c) => (c as HTMLElement).style.cursor), { timeout: 20_000 }).toMatch(/^url\("?data:image\/png;base64,[^)]+"?\) 3 5, auto$/);
+});

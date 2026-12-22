@@ -115,7 +115,28 @@ static void dispatch(uint8_t code) {
   if (!(screen_on && (win_is_open() || win_wimp_mode)) && tgt.is_screen) control(code);
 }
 
+static void wrch_own(uint8_t c);
+
+/* While a printer driver is on and claims WrchV, each character goes through the vector to it (OS_WriteC's default,
+ * the VDU below, at the chain's end), as RISC OS sends it whenever WrchV is claimed; the caller's registers are kept.
+ * A character a claimant writes itself goes to the VDU. An error a claimant gives back is kept for OS_WriteC's caller. */
+static int in_wrchv;
+err_t wrchv_err;
+static err_t wrch_default(void *a) { (void)a; wrch_own((uint8_t)cpu.r[0]); return 0; }
 void vdu_wrch(uint8_t c) {
+  if (printer_on && !in_wrchv && vector_has_claimants(3)) {
+    uint32_t r[13], v = cpu.cpsr & PSR_V; memcpy(r, cpu.r, sizeof r);
+    cpu.r[0] = c; in_wrchv = 1;
+    call_vector_through(3, wrch_default, 0);
+    in_wrchv = 0;
+    if ((cpu.cpsr & PSR_V) && !wrchv_err) wrchv_err = cpu.r[0];
+    memcpy(cpu.r, r, sizeof r); cpu.cpsr = (cpu.cpsr & ~PSR_V) | v;
+    return;
+  }
+  wrch_own(c);
+}
+
+static void wrch_own(uint8_t c) {
   if (taskwin_on) { taskwin_out(c); return; }   /* (a task window's: to the task showing it) */
   if (qwant) {
     queue[qhave++] = c;
@@ -251,7 +272,18 @@ static err_t read_line(uint32_t buf, uint32_t max, uint32_t lo, uint32_t hi, uin
   }
 }
 
+static err_t swi_vdu_out(uint32_t n);
 err_t swi_vdu(uint32_t n) {
+  if (printer_on) {                                          /* (what a printer driver's WrchV gave back, if anything) */
+    wrchv_err = 0;
+    err_t e = swi_vdu_out(n);
+    if (wrchv_err && (n <= 0x03 || n == 0x46 || n == 0x45)) return wrchv_err;
+    return e;
+  }
+  return swi_vdu_out(n);
+}
+
+static err_t swi_vdu_out(uint32_t n) {
   switch (n) {
     case 0x00: vdu_wrch((uint8_t)cpu.r[0]); return 0;
     case 0x01: {                                               /* OS_WriteS: the string after the SWI */
@@ -285,7 +317,7 @@ err_t swi_vdu(uint32_t n) {
       return 0;
     }
     case 0x45:
-      if (taskwin_on) {                                        /* OS_Plot with the output redirected: as VDU 25 */
+      if (taskwin_on || (printer_on && vector_has_claimants(3))) {   /* OS_Plot with the output redirected: as VDU 25 */
         vdu_wrch(25); vdu_wrch((uint8_t)cpu.r[0]);
         vdu_wrch((uint8_t)cpu.r[1]); vdu_wrch((uint8_t)(cpu.r[1] >> 8)); vdu_wrch((uint8_t)cpu.r[2]); vdu_wrch((uint8_t)(cpu.r[2] >> 8));
         return 0;

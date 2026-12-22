@@ -836,11 +836,14 @@ static void click(int i, int icon, int32_t x, int32_t y, int buttons) {
 
 static void caret_at_click(int i, int icon, int32_t x) {
   const uint8_t *ic = wins[i].icons[icon];
-  char t[256]; int n = icon_text_of(ic, t, sizeof t);
+  char t[256]; int n = icon_shown_text(ic, t, sizeof t);
   int32_t ix0 = rdw(ic, 0) + win_wx(&wins[i]), ix1 = rdw(ic, 8) + win_wx(&wins[i]);
   uint32_t f = (uint32_t)rdw(ic, 16);
-  int32_t tx = (f & 8) ? (ix0 + ix1) / 2 - n * 8 : (f & 0x200) ? ix1 - 12 - n * 16 : ix0 + 12;
-  int idx = (int)((x - tx + 8) / 16); if (idx < 0) idx = 0; if (idx > n) idx = n;
+  int own = (f & 0x40) != 0;                                     /* (a font handle of its own: the system font here) */
+  int32_t tx = icon_text_left(ic, ix0, ix1, own ? 16 * n : text_width(t, n));
+  int idx = own ? (int)((x - tx + 8) / 16) : text_index_at(t, n, x - tx);
+  if (idx < 0) idx = 0;
+  if (idx > n) idx = n;
   caret_to(i, icon, 0, 0, 0x1000028, idx, 1);
 }
 
@@ -1038,11 +1041,12 @@ static void as_status(void) {
  * palette's last three: cyan, dark blue, red; colour 0 shows through); otherwise the task's own again. The sprites are
  * two bits a pixel; each pixel is as big as one of a mode with square pixels at 90 dpi, scaled as for the mode. */
 static int as_shown;
+static void task_pointer(int again);
 static void as_pointer(uint32_t st) {
   int on = (st & 0x100) && (st & (st << 4) & 0xF0000u) && (st & 3);
   if (on == as_shown) return;
   as_shown = on;
-  if (!on) { wlog("  (the pointer: the task's own again)"); if (be->shape) be->shape(0, 0, 0, 0, 0); return; }
+  if (!on) { task_pointer(1); return; }                 /* (the task's own again) */
   static const char *names[3] = { "ptr_autoscrh", "ptr_autoscrv", "ptr_autoscr" };
   static const uint32_t colours[4] = { 0, 0xFFFF00u, 0x990000u, 0x0000FFu };   /* &BBGGRR */
   const char *name = names[(st & 3) - 1];
@@ -1068,6 +1072,81 @@ static void as_pointer(uint32_t st) {
   wlog("  (the pointer: %s, %d x %d, hot spot %d,%d)", name, w * sx, h * sy, hx, hy);
   if (be->shape) be->shape(rgba, w * sx, h * sy, hx, hy);
   free(rgba);
+}
+
+/* The task's own pointer shapes, 1 to 4, as RISC OS's kernel keeps them: each programmed by OS_SpriteOp 36 (and
+ * Wimp_SpriteOp 36), Wimp_SetPointerShape or OS_Word 21,0, two bits a pixel in the pointer's colours 1 to 3 (0 shows
+ * through), and one of them chosen by OS_Byte 106 (0: none). The one chosen is the pointer over the task's windows (the
+ * back end's shape), so that it is the desktop's own again once the pointer leaves them, and when the task ends; the
+ * Wimp's autoscroll pointer goes over it while it is on. Shape 1 is the Wimp's ptr_default, the desktop's own pointer,
+ * until a task programs it with another. */
+static struct { uint8_t *idx; int w, h, hx, hy, sx, sy, deflt; unsigned gen; char name[13]; } shapes[5] = { [1] = { .deflt = 1 } };
+static uint32_t ptr_pal[4] = { 0, 0xFFFF00u, 0x990000u, 0x0000FFu };   /* &BBGGRR: the Wimp's palette's last three */
+static int ptr_number = 1;
+static unsigned ptr_gen;
+
+static void task_pointer(int again) {
+  static int shown_n = -1; static unsigned shown_gen;
+  int n = ptr_number & 0x7F;
+  if (n > 4) n = 1;
+  if (as_shown) return;
+  if (!again && n == shown_n && shapes[n].gen == shown_gen) return;
+  shown_n = n; shown_gen = shapes[n].gen;
+  if (n && (!shapes[n].idx || shapes[n].deflt)) { wlog("  (the pointer: the desktop's own)"); if (be->shape) be->shape(0, 0, 0, 0, 0); return; }
+  if (!n) { static const uint8_t none[4]; wlog("  (the pointer: none)"); if (be->shape) be->shape(none, 1, 1, 0, 0); return; }
+  int w = shapes[n].w * shapes[n].sx, h = shapes[n].h * shapes[n].sy;
+  uint8_t *rgba = calloc((size_t)(w * h), 4);
+  if (!rgba) return;
+  for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+    int c = shapes[n].idx[(y / shapes[n].sy) * shapes[n].w + x / shapes[n].sx];
+    if (!c) continue;
+    uint8_t *d = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4;
+    d[0] = (uint8_t)ptr_pal[c]; d[1] = (uint8_t)(ptr_pal[c] >> 8); d[2] = (uint8_t)(ptr_pal[c] >> 16); d[3] = 255;
+  }
+  int hx = shapes[n].hx * shapes[n].sx, hy = shapes[n].hy * shapes[n].sy;
+  wlog("  (the pointer: shape %d, %s, %d x %d, hot spot %d,%d)", n, shapes[n].name[0] ? shapes[n].name : "the task's", w, h, hx, hy);
+  if (be->shape) be->shape(rgba, w, h, hx, hy);
+  free(rgba);
+}
+
+void pointer_define(int n, const uint8_t *idx, int w, int h, int hx, int hy, int sx, int sy, const char *name) {
+  if (n < 1 || n > 4 || w < 1 || h < 1) return;
+  if (sx < 1) sx = 1;
+  if (sy < 1) sy = 1;
+  while (w * sx > 128 && sx > 1) sx >>= 1;           /* (the page takes a pointer of 128 by 128 at most) */
+  while (h * sy > 128 && sy > 1) sy >>= 1;
+  if (w * sx > 128) w = 128 / sx;
+  if (h * sy > 128) h = 128 / sy;
+  uint8_t *copy = malloc((size_t)(w * h));
+  if (!copy) return;
+  memcpy(copy, idx, (size_t)(w * h));
+  free(shapes[n].idx);
+  shapes[n].idx = copy; shapes[n].w = w; shapes[n].h = h; shapes[n].hx = hx; shapes[n].hy = hy;
+  shapes[n].sx = sx; shapes[n].sy = sy; shapes[n].gen = ++ptr_gen;
+  snprintf(shapes[n].name, sizeof shapes[n].name, "%s", name ? name : "");
+  shapes[n].deflt = name && !strcasecmp(name, "ptr_default");
+  if (n == (ptr_number & 0x7F)) task_pointer(0);
+}
+void pointer_palette(int c, uint32_t bbggrr) {
+  if (c < 1 || c > 3 || ptr_pal[c] == (bbggrr & 0xFFFFFFu)) return;
+  ptr_pal[c] = bbggrr & 0xFFFFFFu;
+  for (int n = 1; n <= 4; n++) shapes[n].gen = ++ptr_gen;   /* (shown again in its new colours) */
+  task_pointer(0);
+}
+void pointer_program(uint32_t n, uint32_t data, uint32_t width, uint32_t height, uint32_t hx, uint32_t hy) {
+  if (n < 1 || n > 4 || !data || data == 0xFFFFFFFFu || width < 1 || width > 32 || height < 1 || height > 128) return;
+  int w = (int)width * 4, h = (int)height;
+  uint8_t idx[128 * 128];
+  for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
+    idx[y * w + x] = (uint8_t)(mem_rd8(data + (uint32_t)(y * (int)width + x / 4)) >> (2 * (x & 3)) & 3);
+  uint32_t xe = 1, ye = 1; kernel_mode_variable(4, &xe); kernel_mode_variable(5, &ye);
+  pointer_define((int)n, idx, w, h, (int)hx, (int)hy, xe > 1 ? 1 << (xe - 1) : 1, ye > 1 ? 1 << (ye - 1) : 1, 0);
+}
+int pointer_select(int n) {
+  int old = ptr_number;
+  ptr_number = n & 0xFF;
+  task_pointer(0);
+  return old;
 }
 
 int wimp_autoscrolling(void) { return (as.state & 3) != 0; }
@@ -1385,7 +1464,7 @@ static uint32_t whole_task(uint32_t h) {
   return h && !(h >> 16) && h == (task_handle & 0xFFFF) && wimp_by_handle(h) < 0 ? task_handle : h;
 }
 
-static uint32_t textop_fg;                                         /* Wimp_TextOp 0's text colour */
+static uint32_t textop_fg, textop_bg = 0xFFFFFF00u;               /* Wimp_TextOp 0's text and background colours */
 
 static err_t send_message(void) {
   uint32_t reason = cpu.r[0], b = cpu.r[1], to = cpu.r[2];
@@ -1818,7 +1897,12 @@ err_t swi_wimp(uint32_t n) {
       if (wins[i].open && be->opened) be->opened(i, 0);
       return 0;
     }
-    case 24: wlog("Wimp_SetPointerShape %u", cpu.r[0]); return 0;
+    case 24: {                                          /* Wimp_SetPointerShape: RISC OS 2's, as OS_Word 21,0 */
+      wlog("Wimp_SetPointerShape %u", cpu.r[0]);
+      pointer_program(cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3], cpu.r[4], cpu.r[5]);
+      pointer_select((int)cpu.r[0]);
+      return 0;
+    }
     case 25: return open_template(cpu.r[1]);
     case 26: wlog("Wimp_CloseTemplate"); free(tfile); tfile = 0; return 0;
     case 27: return load_template();
@@ -1900,6 +1984,10 @@ err_t swi_wimp(uint32_t n) {
       str_at(cpu.r[2], s1, sizeof s1);
       uint32_t op = cpu.r[0] & 0xFF;
       uint32_t r1 = cpu.r[1];
+      if (op == 36 && !(cpu.r[3] & 0x20)) {                       /* (the pointer's colours first the Wimp's own) */
+        static const uint32_t wimp_ptr[3] = { 0xFFFF00u, 0x990000u, 0x0000FFu };
+        for (int c = 1; c < 4; c++) pointer_palette(c, wimp_ptr[c - 1]);
+      }
       cpu.r[0] = 0x100 | op; cpu.r[1] = pool;
       err_t e = swi_call(0x2E);
       if (e && rompool) { cpu.r[0] = 0x100 | op; cpu.r[1] = rompool; e = swi_call(0x2E); }
@@ -2025,10 +2113,10 @@ err_t swi_wimp(uint32_t n) {
     }
     case 57: {                                                    /* TextOp */
       uint32_t r = cpu.r[0] & 0xFF;
-      if (r == 1) {                                               /* the width of a string in the desktop font (the system font) */
+      if (r == 1) {                                               /* the width of a string in the desktop font */
         char t[256]; mem_str(t, sizeof t, cpu.r[1], 0); int l = (int)strlen(t);
         if ((int32_t)cpu.r[2] > 0 && l > (int)cpu.r[2]) l = (int)cpu.r[2];
-        cpu.r[0] = (uint32_t)(l * 16);
+        cpu.r[0] = (uint32_t)text_width(t, l);
         wlog("Wimp_TextOp 1 \"%s\" -> %u", t, cpu.r[0]);
         return 0;
       }
@@ -2036,14 +2124,22 @@ err_t swi_wimp(uint32_t n) {
         char t[256]; mem_str(t, sizeof t, cpu.r[1], 0);
         wlog("Wimp_TextOp 2 \"%s\" at %d,%d", t, (int32_t)cpu.r[4], (int32_t)cpu.r[5]);
         /* In the colour TextOp 0 set; into a sprite, when output is switched to one (a task drawing its icon so). */
-        if (!tgt.is_screen) { draw_text_sprite((int32_t)cpu.r[4], (int32_t)cpu.r[5] - 8, t, (int)strlen(t), textop_fg); return 0; }
+        int l = (int)strlen(t), right = (cpu.r[0] & 0x40000000u) != 0;
+        if ((int32_t)cpu.r[2] > 0 && l > (int)cpu.r[2]) l = (int)cpu.r[2];
+        int32_t x = (int32_t)cpu.r[4] - (right ? text_width(t, l) : 0);   /* (bit 30: R4 the right end) */
+        if (!tgt.is_screen) { draw_text_sprite(x, (int32_t)cpu.r[5] - 8, t, l, textop_fg); return 0; }
         int32_t g0, g1, g2, g3; vdu_gwindow(&g0, &g1, &g2, &g3);
         ensure_screen();
         clip = (Box){ g0 << cur_mode.xeig, g1 << cur_mode.yeig, (g2 + 1) << cur_mode.xeig, (g3 + 1) << cur_mode.yeig };
-        draw_text((int32_t)cpu.r[4], (int32_t)cpu.r[5] - 8, t, (int)strlen(t), textop_fg);
+        /* (In the desktop font its baseline at R5, as RISC OS's: the system font's cell from 8 below it.) */
+        if (wimp_font()) draw_text_font(x, (int32_t)cpu.r[5] - 8, t, l, textop_fg, textop_bg);
+        else draw_text(x, (int32_t)cpu.r[5] - 8, t, l, textop_fg);
         return 0;
       }
-      if (r == 0) textop_fg = cpu.r[1] == 0xFFFFFFFFu ? 0 : cpu.r[1] & 0xFFFFFF00u;   /* the colours: R1 the text's (&BBGGRR00) */
+      if (r == 0) {                                               /* the colours: R1 the text's, R2 the background's (&BBGGRR00) */
+        textop_fg = cpu.r[1] == 0xFFFFFFFFu ? 0 : cpu.r[1] & 0xFFFFFF00u;
+        textop_bg = cpu.r[2] == 0xFFFFFFFFu ? 0xFFFFFF00u : cpu.r[2] & 0xFFFFFF00u;
+      }
       wlog("Wimp_TextOp %u &%X &%X", r, cpu.r[1], cpu.r[2]);
       return 0;
     }

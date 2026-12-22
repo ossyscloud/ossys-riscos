@@ -1431,7 +1431,6 @@ err_t screen_osbyte(uint32_t a, uint32_t x, uint32_t y, int *handled) {
     }
     case 250: cpu.r[1] = (uint32_t)drv_bank; return 0;
     case 251: cpu.r[1] = (uint32_t)disp_bank; return 0;
-    case 106: return 0;
     case 114: cpu.r[1] = shadow_state ? 0 : 1; shadow_state = x == 0; return 0;   /* the next mode change shadowed: 0 */
     case 117: cpu.r[1] = (v.vdu5 ? 0x20 : 0) | (paged ? 0x04 : 0) | (cursor_on ? 0 : 0x40); return 0;
     case 134: {

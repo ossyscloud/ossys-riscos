@@ -319,6 +319,15 @@ static err_t insert(Mod *m, const uint8_t *data, uint32_t len, const char *tail)
   m->loading = 0;
   if (e) { if (!m->romaddr) heap_free(m->is26 ? MOD26_BASE : RMA_BASE, b); m->base = 0; return e; }
   if (verbose) fprintf(stderr, "[riscos] %s at &%08X\n", m->title, b);
+  /* A module started while a printer driver is on (the FontManager, first used by what is being printed) is told so,
+   * as it would have been had it been there, as in a ROM, when the driver said so. */
+  uint32_t svc = printer_on ? hdr(m, 12) : 0;
+  if (svc) {
+    uint32_t regs[16]; memcpy(regs, cpu.r, sizeof regs);
+    cpu.r[1] = 0x41; cpu.r[2] = 0xFFFFFFFFu; cpu.r[12] = m->pw;
+    call_arm(m->base + svc, MODE_SVC);
+    memcpy(cpu.r, regs, sizeof regs);
+  }
   /* Others may want to know: Service_ModuleStarted would go here. */
   return 0;
 }
@@ -379,6 +388,10 @@ static err_t ensure_loaded(Mod *m) {
       if (c && !c->base) { err_t ce = ensure_loaded(c); if (ce && verbose) fprintf(stderr, "[riscos] %s: %s\n", classes[i], errmsg(ce)); }
     }
   }
+  /* The printer drivers: PDriver shares the PDriver SWIs among the drivers that declare themselves to it, and
+   * PostScript's, PDriverPS (no SWIs of its own), is made the current printer, set up as !Printers would set it up for
+   * a PostScript printer, so that a program prints without !Printers having been run (print.c). */
+  if (!e && !strcmp(m->title, "PDriver")) print_driver_start();
   /* The ROM's voices (no SWIs of their own) install themselves with SoundChannels as it starts, as in a ROM. */
   if (!e && !strcmp(m->title, "SoundChannels")) {
     static const char *const voices[] = { "WaveSynth", "StringLib", "Percussion", 0 };
@@ -494,7 +507,10 @@ err_t module_swi(uint32_t number, int *found) {
     uint32_t r10 = cpu.r[10], r11 = cpu.r[11], r12 = cpu.r[12];
     uint32_t caller = cpu.cpsr;
     cpu.r[11] = number & 63; cpu.r[12] = m->pw;
-    if (m->is26) cpu.cpsr &= ~PSR_V;      /* (a 26-bit handler returns with the flags of its R14: V set is an error) */
+    /* A handler is entered with V clear, as RISC OS's dispatcher's comparisons leave it: one that returns without
+     * touching V (the FontManager's Font_ListFonts) must not give back the caller's V as an error. (A 26-bit handler
+     * returns with the flags of its R14, where V set is an error.) */
+    cpu.cpsr &= ~PSR_V;
     uint32_t psr = call_arm(m->base + h, MODE_SVC);
     cpu.r[10] = r10; cpu.r[11] = r11; cpu.r[12] = r12;
     /* The handler's flags go back to the caller (C, and V for an error). */

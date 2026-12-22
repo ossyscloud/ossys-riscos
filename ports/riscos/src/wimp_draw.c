@@ -107,6 +107,87 @@ void draw_text_sprite(int32_t x, int32_t y, const char *s, int n, uint32_t rgb) 
   text_glyphs(&tgt, g0, tgt.h - 1 - g3, g2, tgt.h - 1 - g1, x, y, s, n, rgb);
 }
 
+/* ------------------------------------------------------------------------------------------------ the desktop font */
+
+/* With Homerton.Medium as the desktop font (Configure ▸ RISC OS), the Wimp's own text (icons' text, writable icons'
+ * carets, Wimp_TextOp) is in it, painted and measured by the Font Manager, as RISC OS 5's Wimp does with WimpFont 8:
+ * its handle (0 with the system font, or if it cannot be found), its bounding box's bottom and top (OS units), and the
+ * string given to the Font Manager in the kernel's buffers. Each call keeps the task's registers, its current font and
+ * its font colours, as the Wimp's `remembercurrentfont` does. */
+#define FONT_TEXT (KBUF_BASE + 0x5C00)          /* (0x300 bytes) */
+static int32_t font_y0, font_y1;
+
+uint32_t wimp_font(void) {
+  static int known; static uint32_t h;
+  if (!desktop_outline) return 0;
+  if (known) return h;
+  known = 1;
+  h = desktop_font_handle();
+  if (h) {
+    uint32_t r[16], psr = cpu.cpsr; memcpy(r, cpu.r, sizeof r);
+    cpu.r[0] = h; cpu.cpsr &= ~PSR_V;
+    if (!swi_call(0x40084u)) { font_y0 = (int32_t)cpu.r[2]; font_y1 = (int32_t)cpu.r[4]; }   /* Font_ReadInfo */
+    else h = 0;
+    memcpy(cpu.r, r, sizeof r); cpu.cpsr = psr;
+  }
+  return h;
+}
+
+/* The width of n characters of s (OS units): in the desktop font, or 16 a character in the system font. */
+int32_t text_width(const char *s, int n) {
+  uint32_t h = wimp_font();
+  if (!h || n <= 0) return n > 0 ? 16 * n : 0;
+  if (n > 0x2FF) n = 0x2FF;
+  uint32_t r[16], psr = cpu.cpsr; memcpy(r, cpu.r, sizeof r);
+  mem_write(FONT_TEXT, s, (uint32_t)n); mem_wr8(FONT_TEXT + (uint32_t)n, 0);
+  cpu.r[0] = h; cpu.r[1] = FONT_TEXT; cpu.r[2] = 0x180; cpu.r[3] = cpu.r[4] = 0x7FFFFFFF; cpu.r[7] = (uint32_t)n;
+  cpu.cpsr &= ~PSR_V;
+  err_t e = swi_call(0x400A1u);                                   /* Font_ScanString: R3 the width, millipoints */
+  int32_t w = e ? 16 * n : ((int32_t)cpu.r[3] + 200) / 400;       /* (400 millipoints an OS unit) */
+  memcpy(cpu.r, r, sizeof r); cpu.cpsr = psr;
+  return w;
+}
+
+/* The character boundary of s nearest dx OS units from its start. */
+int text_index_at(const char *s, int n, int32_t dx) {
+  if (!wimp_font()) { int i = (int)((dx + 8) / 16); return i < 0 ? 0 : i > n ? n : i; }
+  int best = 0; int32_t bd = dx < 0 ? -dx : dx;
+  for (int i = 1; i <= n; i++) {
+    int32_t d = text_width(s, i) - dx; if (d < 0) d = -d;
+    if (d < bd) { bd = d; best = i; }
+  }
+  return best;
+}
+
+/* n characters of s with the bottom left of the system font's cell at x, y (the outline font's baseline placed so that
+ * its bounding box is centred in that cell), in rgb, anti-aliased against bg (&BBGGRR00), clipped to the clip box. */
+void draw_text_font(int32_t x, int32_t y, const char *s, int n, uint32_t rgb, uint32_t bg) {
+  uint32_t h = wimp_font();
+  if (!h) { draw_text(x, y, s, n, rgb); return; }
+  if (!screen_on || n <= 0) return;
+  if (n > 0x2FF) n = 0x2FF;
+  uint32_t r[16], psr = cpu.cpsr; memcpy(r, cpu.r, sizeof r);
+  cpu.cpsr &= ~PSR_V;
+  uint32_t was = 0, wbg = 0, wfg = 0, woff = 0;
+  if (!swi_call(0x4008Bu)) { was = cpu.r[0]; wbg = cpu.r[1]; wfg = cpu.r[2]; woff = cpu.r[3]; }   /* Font_CurrentFont */
+  int g[4], o[2]; vdu_gwindow(&g[0], &g[1], &g[2], &g[3]); vdu_origin(&o[0], &o[1]);
+  draw_gwindow(clip);
+  cpu.r[0] = h; cpu.r[1] = bg; cpu.r[2] = rgb; cpu.r[3] = 14; cpu.cpsr &= ~PSR_V;
+  swi_call(0x4074Fu);                                             /* ColourTrans_SetFontColours */
+  mem_write(FONT_TEXT, s, (uint32_t)n); mem_wr8(FONT_TEXT + (uint32_t)n, 0);
+  int32_t base = y + 16 - (font_y0 + font_y1) / 2;
+  cpu.r[0] = h; cpu.r[1] = FONT_TEXT; cpu.r[2] = 0x190; cpu.r[3] = (uint32_t)x; cpu.r[4] = (uint32_t)base; cpu.r[7] = (uint32_t)n;
+  cpu.cpsr &= ~PSR_V;
+  swi_call(0x40086u);                                             /* Font_Paint: OS units, a length, the handle */
+  vdu_set_gwindow(g[0], g[1], g[2], g[3], o[0], o[1]);
+  if (was) {                                                      /* (the task's current font and colours again) */
+    cpu.r[0] = was; cpu.cpsr &= ~PSR_V; swi_call(0x4008Au);       /* Font_SetFont */
+    cpu.r[0] = 0; cpu.r[1] = wbg; cpu.r[2] = wfg; cpu.r[3] = woff; cpu.cpsr &= ~PSR_V; swi_call(0x40092u);   /* Font_SetFontColours */
+  }
+  memcpy(cpu.r, r, sizeof r); cpu.cpsr = psr;
+  draw_damage(box_and((Box){ x - 8, base + font_y0 - 4, x + text_width(s, n) + 8, base + font_y1 + 4 }, clip));
+}
+
 void draw_copy(Box src, int32_t dx, int32_t dy) {
   Target t = scr();
   Box keep = clip; clip = (Box){ -0x7FFFFFF, -0x7FFFFFF, 0x7FFFFFF, 0x7FFFFFF };
@@ -234,6 +315,23 @@ int valid_command(const char *v, char cmd, char *out, int size) {
   return 0;
 }
 
+/* An icon's text as it is shown (the D command's character for each, hidden), and where a line of it tw wide starts in
+ * an icon from x0 to x1 without a sprite, as draw_icon places it: for the caret and a click to agree with what is drawn. */
+int icon_shown_text(const uint8_t *ic, char *buf, int size) {
+  int n = icon_text_of(ic, buf, size);
+  char v[256], arg[64]; icon_validation(ic, v, sizeof v);
+  if (valid_command(v, 'D', arg, sizeof arg) && arg[0]) for (int i = 0; i < n; i++) buf[i] = arg[0];
+  return n;
+}
+int32_t icon_text_left(const uint8_t *ic, int32_t x0, int32_t x1, int32_t tw) {
+  uint32_t f = (uint32_t)rdw(ic, 16);
+  char v[256], arg[64]; icon_validation(ic, v, sizeof v);
+  int rtype = valid_command(v, 'R', arg, sizeof arg) ? atoi(arg) : 0;
+  int in = rtype ? (rtype == 3 || rtype == 4 || rtype == 6 ? 8 : 4) : (f & 4) ? 2 : 0;
+  x0 += in; x1 -= in;
+  return (f & 8) ? (x0 + x1 - tw) / 2 : (f & 0x200) ? x1 - tw - 12 : x0 + (rtype || (f & 4) ? 8 : 4);
+}
+
 void draw_icon(const Win *win, int k, const uint8_t *ic, int32_t ox, int32_t oy) {
   (void)k;
   uint32_t f = (uint32_t)rdw(ic, 16);
@@ -280,7 +378,10 @@ void draw_icon(const Win *win, int k, const uint8_t *ic, int32_t ox, int32_t oy)
   int have_sprite = sname[0] && !((sarea ? 0 : sprite_size(sname, &sw, &sh)) && 1);
   if (sname[0] && sarea) { uint32_t a, s; have_sprite = !sprite_find(sname, sarea, &a, &s); if (have_sprite) size_of(s, &sw, &sh); }
   if (have_sprite && (f & 0x800)) { sw /= 2; sh /= 2; }
-  int32_t tw = 16 * n;
+  /* (An icon with a font handle of its own, bit 6, keeps the system font here; the rest are in the desktop font.) */
+  int own_font = (f & 0x40) != 0;
+  uint32_t tbg = (f & 0x20) ? (sel && !rtype ? wimp_rgb(fg) : wimp_rgb(bg)) : win && win->def[35] != 255 ? wimp_rgb(win->def[35]) : wimp_rgb(0);
+  int32_t tw = own_font ? 16 * n : text_width(text, n);
   int32_t sx, sy, tx, ty;
   if (have_sprite && n) {
     if (f & 8) { sx = (inner.x0 + inner.x1 - (int32_t)sw) / 2; sy = inner.y1 - (int32_t)sh; tx = (inner.x0 + inner.x1 - tw) / 2; ty = inner.y0 + 4; }
@@ -297,12 +398,12 @@ void draw_icon(const Win *win, int k, const uint8_t *ic, int32_t ox, int32_t oy)
     /* The L command: the text formatted over as many lines as it needs, broken at spaces, each line arg OS units below
      * the last (40 when not given), the lines placed as one line would be (centred, right or left; the block centred
      * upright when the icon is). */
-    int pitch = atoi(arg) > 0 ? atoi(arg) : 40, most = (inner.x1 - inner.x0 - 16) / 16, starts[64], lens[64], lines = 0;
-    if (most < 1) most = 1;
+    int pitch = atoi(arg) > 0 ? atoi(arg) : 40, room = inner.x1 - inner.x0 - 16, starts[64], lens[64], lines = 0;
     for (int p = 0; p < n && lines < 64;) {
       while (p < n && text[p] == ' ') p++;
       if (p >= n) break;
-      int e = p + most < n ? p + most : n;
+      int e = p + 1;                                              /* (as many characters as fit, at least one) */
+      while (e < n && (own_font ? 16 * (e + 1 - p) : text_width(text + p, e + 1 - p)) <= room) e++;
       if (e < n) { int s = e; while (s > p && text[s] != ' ') s--; if (s > p) e = s; }
       starts[lines] = p; lens[lines] = e - p;
       while (lens[lines] && text[p + lens[lines] - 1] == ' ') lens[lines]--;
@@ -310,11 +411,13 @@ void draw_icon(const Win *win, int k, const uint8_t *ic, int32_t ox, int32_t oy)
     }
     int32_t y = (f & 16) ? (inner.y0 + inner.y1 + (lines - 1) * pitch - 32) / 2 : inner.y1 - 4 - 32;
     for (int i = 0; i < lines; i++, y -= pitch) {
-      int32_t w = 16 * lens[i], x = (f & 8) ? (inner.x0 + inner.x1 - w) / 2 : (f & 0x200) ? inner.x1 - w - 12 : inner.x0 + (rtype || (f & 4) ? 8 : 4);
-      draw_text(x & ~1, y & ~1, text + starts[i], lens[i], trgb);
+      int32_t w = own_font ? 16 * lens[i] : text_width(text + starts[i], lens[i]), x = (f & 8) ? (inner.x0 + inner.x1 - w) / 2 : (f & 0x200) ? inner.x1 - w - 12 : inner.x0 + (rtype || (f & 4) ? 8 : 4);
+      if (own_font) draw_text(x & ~1, y & ~1, text + starts[i], lens[i], trgb);
+      else draw_text_font(x & ~1, y & ~1, text + starts[i], lens[i], trgb, tbg);
     }
   }
-  else if (n) draw_text(tx & ~1, ty & ~1, text, n, trgb);
+  else if (n && own_font) draw_text(tx & ~1, ty & ~1, text, n, trgb);
+  else if (n) draw_text_font(tx & ~1, ty & ~1, text, n, trgb, tbg);
   if (sel && !(f & 0x20) && !rtype && (f & 1) && !have_sprite) {   /* selected, unfilled: inverted by EOR */
     Target t = scr(); int x0, y0, x1, y1;
     if (to_pixels(&t, inner, &x0, &y0, &x1, &y1) && t.log2bpp == 5)
@@ -334,13 +437,12 @@ static int caret_box(Box *b) {
   if (caret_icon >= 0 && caret_icon < w->nicons) {
     const uint8_t *ic = w->icons[caret_icon];
     uint32_t f = (uint32_t)rdw(ic, 16);
-    char t[256]; int n = icon_text_of(ic, t, sizeof t);
+    char t[256]; int n = icon_shown_text(ic, t, sizeof t);
     int32_t x0 = rdw(ic, 0) + win_wx(w), x1 = rdw(ic, 8) + win_wx(w), y0 = rdw(ic, 4) + win_wy(w), y1 = rdw(ic, 12) + win_wy(w);
-    char v[256], arg[16]; icon_validation(ic, v, sizeof v);
-    int pad = (valid_command(v, 'R', arg, sizeof arg) || (f & 4)) ? 12 : 8;
-    int32_t tx = (f & 8) ? (x0 + x1 - 16 * n) / 2 : (f & 0x200) ? x1 - 16 * n - 16 : x0 + pad;
+    int own = (f & 0x40) != 0;
+    int32_t tx = icon_text_left(ic, x0, x1, own ? 16 * n : text_width(t, n));
     int idx = caret_index < 0 || caret_index > n ? n : caret_index;
-    x = tx + 16 * idx - 2; h = 40; y = (f & 16) ? (y0 + y1 - h) / 2 : y0 + 2;
+    x = tx + (own ? 16 * idx : text_width(t, idx)) - 2; h = 40; y = (f & 16) ? (y0 + y1 - h) / 2 : y0 + 2;
   } else {
     x = caret_x + win_wx(w); y = caret_y + win_wy(w); h = caret_h & 0xFFFF;
     if (!h) h = 40;

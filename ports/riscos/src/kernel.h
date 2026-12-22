@@ -209,6 +209,20 @@ int vector_claimed_in(uint32_t vec, uint32_t lo, uint32_t hi);
 int call_vector(uint32_t vec);                                   /* through its claimants, with cpu.r[]: 1 if one claimed it */
 int call_vector_through(uint32_t vec, err_t (*dflt)(void *), void *arg);   /* the same, with the default routine */
 void service_call(uint32_t service);                              /* to every module, with cpu.r[] */
+/* A printer driver is on (Service_Print, R2 non-zero, until it says off): while it is, what draws goes through the
+ * vectors it claims, WrchV (OS_WriteC and the rest, OS_Plot as VDU 25) and SpriteV (OS_SpriteOp), as on RISC OS. */
+/* The pointer's shapes (wimp.c): one programmed (1 to 4; idx its pixels' colours, 0 to 3, w by h; each pixel sx by sy
+ * of the page's; name the sprite's, "ptr_default" being the desktop's own pointer), the pointer's colours 1 to 3
+ * (&BBGGRR), and the one chosen (OS_Byte 106: 0 none; the old one is returned). pointer_program takes RISC OS's form
+ * of two bits a pixel at an address, a row width bytes (OS_Word 21,0, Wimp_SetPointerShape); data 0 or -1 changes
+ * nothing. */
+void pointer_define(int n, const uint8_t *idx, int w, int h, int hx, int hy, int sx, int sy, const char *name);
+void pointer_palette(int c, uint32_t bbggrr);
+int pointer_select(int n);
+void pointer_program(uint32_t n, uint32_t data, uint32_t width, uint32_t height, uint32_t hx, uint32_t hy);
+extern int printer_on;
+err_t print_job(const char *host, const char *title);             /* a printer: job closed, handed to OSSys (print.c) */
+void print_driver_start(void);                                     /* PDriver loaded: its PostScript driver chosen (print.c) */
 err_t module_ensure(const char *title);
 int module_help(const char *topic);
 int module_loaded_command(const char *name);

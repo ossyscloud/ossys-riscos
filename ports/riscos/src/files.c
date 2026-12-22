@@ -408,8 +408,10 @@ static err_t resolve(const char *name, Obj *o, int must_exist, int depth) {
       return 0;
     }
     if (!strcasecmp(pre, "Unix")) {                /* a host directory, then RISC OS components: Unix:/a/b/Rest.Of */
-      /* The host part ends at the last '/' before the first '.', so the RISC OS part may hold names with '/'. */
+      /* The host part ends at the last '/' before the first '.', so the RISC OS part may hold names with '/'. A '.'
+       * just after a '/' starts a host name (/workspace/.cache), never a RISC OS one, which is never empty. */
       const char *dot = strchr(rest, '.'), *s = 0;
+      while (dot && dot > rest && dot[-1] == '/') dot = strchr(dot + 1, '.');
       for (const char *q = rest; *q && (!dot || q < dot); q++) if (*q == '/') s = q;
       if (!s) return resolve_in(fs_csd, rest, o, must_exist);
       char base[1024]; size_t n = (size_t)(s - rest); if (n >= sizeof base) n = sizeof base - 1;
@@ -419,6 +421,9 @@ static err_t resolve(const char *name, Obj *o, int must_exist, int depth) {
     /* FileSwitch's null: device, whatever follows it: what is written there is thrown away, and reading it finds its
      * end at once (a C program's "> null:Log" on its command line). */
     if (!strcasecmp(pre, "null")) { o->res = 0; snprintf(o->host, sizeof o->host, "/dev/null"); return 0; }
+    /* SystemDevices' printer: (and printer#<stream>:): what is written there is a print job, kept in a file of /tmp
+     * and handed to OSSys's lpr when it is closed (print.c). */
+    if (!strcasecmp(pre, "printer") || !strncasecmp(pre, "printer#", 8)) { o->res = 0; snprintf(o->host, sizeof o->host, "printer:"); return 0; }
     if (is_fs_name(pre)) {
       if (*rest == ':') { rest++; const char *d = strchr(rest, '.'); rest = d ? d + 1 : rest + strlen(rest); if (*rest == '$') rest++; if (*rest == '.') rest++; return resolve_in(fs_root, rest, o, must_exist); }
       return resolve_in(fs_csd, rest, o, must_exist);
@@ -539,7 +544,7 @@ static void catinfo(const Obj *o, Cat *c) {
 static uint32_t files_gen = 1;
 #define FILES_CHANGED() (files_gen++)
 
-typedef struct { int used, fd, res; uint32_t data, ext, ptr; int write, owned, held, img; uint32_t cap; char *img_host, *img_inner; uint8_t *mem; uint32_t memlen, memcap; int memdirty; int nul; uint8_t *rb; uint32_t rbat, rblen, rbgen; char name[2048]; } Handle;
+typedef struct { int used, fd, res; uint32_t data, ext, ptr; int write, owned, held, img; uint32_t cap; char *img_host, *img_inner; uint8_t *mem; uint32_t memlen, memcap; int memdirty; int nul, print; uint8_t *rb; uint32_t rbat, rblen, rbgen; char name[2048]; } Handle;
 static Handle handles[256];
 
 static err_t hclosed(void) { return mkerr(0xDE, "Channel not open"); }
@@ -569,6 +574,7 @@ static err_t hclose(Handle *h) {
   if (!h->res) close(h->fd);
   if (h->owned) heap_free(RMA_BASE, h->data);
   h->used = 0;
+  if (h->print) { h->print = 0; err_t pe = print_job(h->name, 0); if (!e) e = pe; }
   return e;
 }
 
@@ -699,6 +705,14 @@ static err_t os_find(void) {
     snprintf(h->name, sizeof h->name, "Resources:$.%s", o.respath);
     cpu.r[0] = (uint32_t)slot; return 0;
   }
+  if (!strcmp(o.host, "printer:")) {
+    if (in || !out) return mkerr(0xC0, "printer: can only be written to");
+    char tmp[] = "/tmp/riscos-print-XXXXXX";
+    int fd = mkstemp(tmp);
+    if (fd < 0) return mkerr(0xC1, "Can't open printer: %s", strerror(errno));
+    h->used = 1; h->fd = fd; h->write = 1; h->print = 1; snprintf(h->name, sizeof h->name, "%s", tmp);
+    cpu.r[0] = (uint32_t)slot; return 0;
+  }
   if (!strcmp(o.host, "/dev/null")) {
     h->used = 1; h->nul = 1; h->fd = -1; h->write = !in; snprintf(h->name, sizeof h->name, "%s", o.host);
     cpu.r[0] = (uint32_t)slot; return 0;
@@ -825,6 +839,7 @@ static err_t os_args(void) {
       char name[2048];
       if (h->res) snprintf(name, sizeof name, "%s", h->name);
       else if (h->nul) snprintf(name, sizeof name, "null:");
+      else if (h->print) snprintf(name, sizeof name, "printer:");
       else {
         const char *p = h->name + strlen(fs_root);
         snprintf(name, sizeof name, "HostFS::Home.$");

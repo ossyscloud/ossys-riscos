@@ -552,7 +552,8 @@ static err_t os_byte(void) {
       if (a == 14) events_on |= bit; else events_on &= ~bit;
       async_update(); return 0;
     }
-    case 4: case 9: case 10: case 11: case 12: case 15: case 21: case 19: case 106: case 112: case 113:
+    case 106: cpu.r[1] = (uint32_t)pointer_select((int)x); return 0;   /* the pointer's shape chosen (wimp.c) */
+    case 4: case 9: case 10: case 11: case 12: case 15: case 21: case 19: case 112: case 113:
     case 114: case 118: case 120: case 138: case 153: case 202: case 225: case 226: case 227: case 228:
       cpu.r[1] = 0; return 0;
     case 70: cpu.r[1] = x == 127 || x == 1 ? 1 : 0; return 0;  /* the country: the UK's (1), the only one present */
@@ -651,7 +652,12 @@ static err_t os_word(void) {
     case 15: return 0;                                /* setting the clock is refused quietly */
     case 10: { uint8_t z[8] = { 0 }; mem_write(b + 1, z, 8); return 0; }   /* character definitions */
     case 11: { mem_wr32(b + 1, 0); return 0; }
-    case 21: return 0;                                /* the pointer: not yet */
+    case 21:                                          /* the pointer: 0 defines a shape (wimp.c), the rest not yet */
+      if (mem_rd8(b) == 0) {
+        uint32_t data = 0; for (int i = 0; i < 4; i++) data |= (uint32_t)mem_rd8(b + 6 + (uint32_t)i) << (8 * i);
+        pointer_program(mem_rd8(b + 1), data, mem_rd8(b + 2), mem_rd8(b + 3), mem_rd8(b + 4), mem_rd8(b + 5));
+      }
+      return 0;
     default: return 0;
   }
 }
@@ -1403,6 +1409,7 @@ static err_t swi_os(uint32_t n) {
     case 0x2B: return cpu.r[0];                              /* OS_GenerateError: as an error from this SWI */
     case 0x2C: if (escape_flag) cpu.cpsr |= PSR_C; else cpu.cpsr &= ~PSR_C; return 0;
     case 0x30:
+      if (cpu.r[1] == 0x41) printer_on = cpu.r[2] != 0;     /* Service_Print: a printer driver on or off */
       service_call(cpu.r[1]);
       if (cpu.r[1] == 0x43) international();                 /* the kernel's own claim, after any module's */
       return 0;

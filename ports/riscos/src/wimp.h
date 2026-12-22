@@ -176,6 +176,12 @@ void draw_fill(Box b, uint32_t rgb);                 /* rgb as &BBGGRR00 */
 void draw_frame(Box b, uint32_t rgb, int width);
 void draw_slab(Box b, int in, uint32_t face);        /* a 3D border, raised or sunk */
 void draw_text(int32_t x, int32_t y, const char *s, int n, uint32_t rgb);  /* the system font, 16 by 32, x, y its bottom left */
+int icon_shown_text(const uint8_t *ic, char *buf, int size);      /* (wimp_draw.c) the text as shown, D hiding it */
+int32_t icon_text_left(const uint8_t *ic, int32_t x0, int32_t x1, int32_t tw);   /* where a line tw wide starts */
+uint32_t wimp_font(void);                                         /* the desktop font's handle, 0 for the system font */
+int32_t text_width(const char *s, int n);                         /* OS units, in the desktop font */
+int text_index_at(const char *s, int n, int32_t dx);              /* the boundary nearest dx from the start */
+void draw_text_font(int32_t x, int32_t y, const char *s, int n, uint32_t rgb, uint32_t bg);  /* in the desktop font, as draw_text */
 void draw_text_sprite(int32_t x, int32_t y, const char *s, int n, uint32_t rgb);  /* the same into the sprite output goes to */
 int draw_sprite(const char *name, int32_t x, int32_t y, int half, uint32_t *w, uint32_t *h);  /* from the pools; 0 if found */
 int sprite_size(const char *name, uint32_t *w, uint32_t *h);   /* OS units; 0 if found */

@@ -111,6 +111,11 @@ the user's /home. Where it is fetched from is a build-time setting:
   with them may be released only with them inside that directory and the
   access map given to the gate.
 
+The add-on also carries RISC OS 5's printer driver: PDriver and PDriverPS (the
+PostScript driver) from RISC OS Open's HardDisc4 image (Apache-2.0, as the
+ROM), with the few files of its `!Printers` that PDriverPS reads (its prologues,
+epilogue and two paper sizes, in `System/Printers`).
+
 The add-on also carries SharedUnixLibrary (`System/Modules/SharedULib,ffa`),
 the support module every UnixLib program asks for: GCCSDK's, under UnixLib's
 revised BSD licence, fetched by `fetch.ts` from riscos.info's package index
@@ -260,8 +265,39 @@ without ever setting one is given RISC OS 5's desktop font, Homerton.Medium at
 font a task has not set is the Wimp's. Configure ▸ RISC OS's "Desktop font"
 (`personalities.riscos.desktop-font`, read when a task starts; or
 `RISCOS_DESKTOP_FONT=1` for one run, `0` the other way) makes Homerton.Medium
-the desktop font that Wimp_ReadSysInfo 8 and CMOS's WimpFont report; icon text
-is drawn in the system font either way.
+the desktop font that Wimp_ReadSysInfo 8 and CMOS's WimpFont report, and the
+font the Wimp draws its own text in: icons' text (placed, aligned and cut as
+before, by its width in the font), a writable icon's caret and the place a
+click puts it, and Wimp_TextOp's widths and painting, all through the Font
+Manager. An icon with a font handle of its own (flag bit 6) keeps the system
+font. With the system font as the desktop font, all of it is as before.
+
+**Printing.** A program prints as on RISC OS: the first PDriver call loads
+PDriver and PDriverPS, and the PostScript driver is chosen and set up as
+!Printers would (300 dpi, colour, A4, PostScript level 2, the standard
+PostScript fonts as the printer's own: Homerton prints in Helvetica, Trinity in
+Times, Corpus in Courier), with nothing for the user to run. `printer:` is a
+file in /tmp; closed, it is handed to OSSys's `lpr` (titled by the job's
+`%%Title`), which gives it to the browser's print dialog. lpr makes PostScript
+PDF with Ghostscript, which is in the optional component ossys-agpl: without
+it the program's close of `printer:` fails with "Can't print: PostScript needs
+Ghostscript (gs)...". `RISCOS_PRINT_TO=<dir>` keeps each job, as PostScript, in a
+directory instead (the tests' way); `RISCOS_PRINTER=0` leaves PDriver without a
+driver, as RISC OS is before !Printers runs. While a driver is on, the VDU's
+output (WrchV) and sprite plotting (SpriteV) go through their vectors, which
+the driver claims; otherwise they do not, and cost nothing more.
+
+**The pointer.** A task's own pointer shapes (OS_SpriteOp and Wimp_SpriteOp 36,
+Wimp_SetPointerShape, OS_Word 21,0; the shape chosen by OS_Byte 106) are the
+pointer over its windows, in the pointer's colours, with their hot spots; the
+Wimp's `ptr_default` is the desktop's own pointer. Off its windows, and when
+the task ends, the pointer is the desktop's again.
+
+**Text files to RISC OS's Edit.** While the ROM's !Edit runs, it claims text
+files on the desktop: a text file double-clicked, or opened by another program,
+is given to it as Message_DataOpen of type &FFF, and it opens the file in a
+window of its own. When it is not running, OSSys's Edit opens the file, as
+before.
 
 ## Tests
 
@@ -288,7 +324,8 @@ tests, the 26-bit shim, RISC OS 5's C modules and ROM applications natively,
 what a session's tasks share, BASIC, C programs and the screen on the whole stack), `tests/addon.test.ts`
 (the add-on built, fetched, checked and refused), `tests/riscos.spec.ts` (BBC
 BASIC at the console, RISC OS files and applications in the Filer, the ROM's
-!Edit, !Help and !Paint on the desktop, `!RISCOS` in Utilities). `tests/riscos.test.ts` also reads the image as
+!Edit, !Help and !Paint on the desktop, `!RISCOS` in Utilities, printing to the
+page, text files given to the ROM's !Edit). `tests/riscos.test.ts` also reads the image as
 built as a member of `riscos` and as anyone else (`!RISCOS` there and readable, or absent), with the gate's access map. `ports/riscos/tools/bench.ts` times
 two builds of `riscos` against each other on BASIC workloads.
 

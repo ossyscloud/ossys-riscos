@@ -200,6 +200,7 @@ int main(int argc, char **argv) {
     modules_init(mods);
     /* System:Modules.X finds them when the directory is called Modules (the add-on's layout). */
     char p[1100]; snprintf(p, sizeof p, "Unix:%s", mods);
+    size_t pl = strlen(p); while (pl > 6 && p[pl - 1] == '/') p[--pl] = 0;    /* (named with a slash at its end) */
     char *slash = strrchr(p, '/');
     if (slash && !strcasecmp(slash + 1, "Modules")) { slash[1] = 0; vars_set("System$Path", p, 4); }
     /* Messages first: the ROM's text and resources, in ResourceFS, which MessageTrans and the rest read. */
