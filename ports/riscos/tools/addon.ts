@@ -56,8 +56,13 @@ const APACHE_SRC = 'Sources/Kernel/LICENSE'; // the full Apache License 2.0, as 
 
 const sha256 = (b: Uint8Array): string => createHash('sha256').update(b).digest('hex');
 
-/** A text from RISC OS Open's source tree: the unpacked tree in dl/src, else the tarball (Python reads bzip2). */
+/** The licence texts the add-on carries, kept here (../notices, by their paths in RISC OS Open's source tree), so that the build needs no source archive for them. */
+const KEPT = resolve(dirname(new URL(import.meta.url).pathname), '..', 'notices');
+
+/** A text from RISC OS Open's source tree: the copy kept in ../notices, else the unpacked tree in dl/src, else the tarball (Python reads bzip2). */
 function sourceText(dl: string, path: string): Uint8Array | null {
+  const kept = join(KEPT, path);
+  if (existsSync(kept)) return readFileSync(kept);
   const unpacked = join(dl, 'src', SRC_ROOT, path);
   if (existsSync(unpacked)) return readFileSync(unpacked);
   const tar = join(dl, SRC_TAR);
@@ -208,7 +213,7 @@ async function main(): Promise<void> {
   const root = resolve(process.env.OSSYS_ROOT ?? '.');
   const r = await buildAddon(resolve(root, args.cache ?? '.cache/riscos'), resolve(root, args.out ?? '.cache/riscos/addon'));
   console.log(`${r.file}: ${r.size} bytes, ${r.components} components, sha256 ${r.sha256}`);
-  for (const m of r.missing) console.log(`notice missing (put ${SRC_TAR} into .cache/riscos/dl): ${m}`);
+  for (const m of r.missing) console.log(`notice missing (it belongs in ports/riscos/notices): ${m}`);
   if (!('no-lock' in args)) {
     writeFileSync(join(pkg, 'addon.lock'), JSON.stringify({ file: ADDON_FILE, version: ADDON_VERSION, size: r.size, sha256: r.sha256 }, null, 2) + '\n');
     console.log(`wrote ${join(pkg, 'addon.lock')}`);

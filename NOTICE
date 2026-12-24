@@ -97,3 +97,10 @@ another's). The base's licences recipe reads this list into
 it stops that recipe.
 
     riscos            BSD-3-Clause (OSSys's own); RISC OS 5's modules, fonts and sprites Apache-2.0, with their components' own notices; SharedUnixLibrary its own BSD-style licence
+
+ports/riscos/notices
+    Licence texts of RISC OS Open's components, unchanged, kept by their paths
+    in RISC OS Open's source tree: the add-on carries them beside the modules
+    they cover (Apache-2.0, BSD-3-Clause, BSD-4-Clause and the Independent
+    JPEG Group's licence, as each says). RISC OS Open's source archive is now
+    needed only for the 26-bit test programs, and is optional.
