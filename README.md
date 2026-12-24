@@ -63,6 +63,17 @@ recipe installs in `/usr/lib/personalities/riscos`: Configure lists it only
 while the personality is there, the user's and on). This component's manifest
 is `ports/riscos/personality.json`.
 
+## What it may reach of /home/!Boot (24 Dec 2026)
+
+FileSwitch holds `/home/!Boot` read-only for every confined personality, by any
+spelling, and hides its `snapshots` and `Recovery` (ADR 0108). The manifest
+(0.15.3) names RISC OS's own two directories there read-write:
+`Choices/emulators/RISCOS` (Choices$Write) and `Resources/emulators/RISCOS`
+(the add-on). The Filer applies from `riscos --boot` only `filer sprites`
+(with the prefix `riscos_`) and `filer type ... /usr/bin/riscos ...` lines,
+runs nothing it prints, and a RISC OS program's windows carry "RISC OS" in
+their title bars. A claim of file types from it takes plain types only.
+
 ## How it is built
 
 `pnpm ports`, in the base, runs its one recipe, `ports/riscos/build.sh`

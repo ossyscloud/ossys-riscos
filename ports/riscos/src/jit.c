@@ -65,6 +65,7 @@ uint32_t *jit_gbits, jit_ring[JIT_RINGN], jit_nring;
 
 uint32_t jit_lo = ~0u;
 void mem_touch(uint32_t a, uint32_t n) { (void)a; (void)n; }
+void mem_touch_write(uint32_t a, uint32_t n) { (void)a; (void)n; }
 void jit_sync_page(uint32_t p) { (void)p; }
 uint32_t jit_enter(Arm *s, uint32_t pc, uint32_t budget) { (void)s; (void)pc; return budget; }
 void jit_invalidate(uint32_t lo, uint32_t hi) { (void)lo; (void)hi; }
@@ -277,6 +278,14 @@ void mem_touch(uint32_t a, uint32_t n) {
      its reads, which are many, MessageTrans's and ResourceFS's among them, need no looking again.) */
   if (!ready || !n || a >= JIT_ROM_LO) return;
   uint64_t end = (uint64_t)a + n + (n == 1 ? 4096 : 0);
+  if (end > 0x100000000ull) end = 0x100000000ull;
+  for (uint64_t g = a >> 12; g <= (end - 1) >> 12; g++) mark((uint32_t)g);
+}
+/* The kernel's writes by mem_write, mem_wr32 and mem_wr8, the ROM modules' range included: a SWI may be asked to put a
+   program's bytes there (OS_File's load, OS_GBPB), and a block translated from what was there must not run again. */
+void mem_touch_write(uint32_t a, uint32_t n) {
+  if (!ready || !n) return;
+  uint64_t end = (uint64_t)a + n;
   if (end > 0x100000000ull) end = 0x100000000ull;
   for (uint64_t g = a >> 12; g <= (end - 1) >> 12; g++) mark((uint32_t)g);
 }

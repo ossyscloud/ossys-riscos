@@ -28,6 +28,7 @@ extern uint32_t *jit_gbits, jit_ring[JIT_RINGN], jit_nring;
 /* The kernel's own reads and writes of guest memory (mem_ptr, mem_write) where code is translated: the granules they
  * may change are looked at again before translated code next runs (jit.c). */
 void mem_touch(uint32_t a, uint32_t n);
+void mem_touch_write(uint32_t a, uint32_t n);   /* the kernel's writes, the ROM modules' range included */
 
 /* Processor modes, as the PSR's low five bits. Below 0x10 are the 26-bit modes. */
 enum { MODE_USR26 = 0x00, MODE_FIQ26 = 0x01, MODE_IRQ26 = 0x02, MODE_SVC26 = 0x03,

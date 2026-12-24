@@ -32,9 +32,9 @@ int mem_mapped(uint32_t base, uint32_t size) {
   return 1;
 }
 uint32_t mem_rd32(uint32_t a) { uint8_t *p = mem_ptr(a & ~3u); uint32_t v = 0; if (p) memcpy(&v, p, 4); return v; }
-void mem_wr32(uint32_t a, uint32_t v) { uint8_t *p = mem_ptr(a & ~3u); if (p) memcpy(p, &v, 4); }
+void mem_wr32(uint32_t a, uint32_t v) { if (a >= 0xFC000000u) mem_touch_write(a & ~3u, 4); uint8_t *p = mem_ptr(a & ~3u); if (p) memcpy(p, &v, 4); }
 uint8_t mem_rd8(uint32_t a) { uint8_t *p = mem_ptr(a); return p ? *p : 0; }
-void mem_wr8(uint32_t a, uint8_t v) { uint8_t *p = mem_ptr(a); if (p) *p = v; }
+void mem_wr8(uint32_t a, uint8_t v) { if (a >= 0xFC000000u) mem_touch_write(a, 1); uint8_t *p = mem_ptr(a); if (p) *p = v; }
 int mem_read(void *dst, uint32_t a, uint32_t n) {
   uint8_t *d = dst;
   while (n) {
@@ -46,7 +46,7 @@ int mem_read(void *dst, uint32_t a, uint32_t n) {
 }
 int mem_write(uint32_t a, const void *src, uint32_t n) {
   const uint8_t *d = src;
-  if (n > 1) mem_touch(a, n);                       /* (the whole range: mem_ptr marks where it starts) */
+  if (n > 1 || a >= 0xFC000000u) mem_touch_write(a, n);   /* (the whole range, the ROM modules' too: mem_ptr marks where it starts) */
   while (n) {
     uint8_t *p = mem_ptr(a); if (!p) return 0;
     uint32_t k = PAGE_SIZE - (a & (PAGE_SIZE - 1)); if (k > n) k = n;

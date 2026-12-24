@@ -1,7 +1,7 @@
 {
   "name": "riscos",
   "title": "RISC OS programs",
-  "version": "0.15.2",
+  "version": "0.15.3",
   "kind": "confined",
   "group": "riscos",
   "program": "/usr/bin/riscos",
@@ -11,7 +11,7 @@
   ],
   "reach": {
     "interfaces": ["ossys:kernel/process", "ossys:desktop/wimp", "ossys:audio/output", "ossys:net/local", "ossys:kernel/modules", "ossys:system/personalities"],
-    "files": { "/home": "rw", "/tmp": "rw", "/usr/systems/riscos": "ro", "/apps": "ro", "/usr/share/ghostscript": "ro" },
+    "files": { "/home": "rw", "/home/!Boot/Choices/emulators/RISCOS": "rw", "/home/!Boot/Resources/emulators/RISCOS": "rw", "/tmp": "rw", "/usr/systems/riscos": "ro", "/apps": "ro", "/usr/share/ghostscript": "ro" },
     "starts": ["/usr/bin/riscos", "/bin/curl", "/bin/wget", "/bin/lpr", "/usr/bin/gs"],
     "commands": ["iconsprites", "servefs"],
     "network": true,

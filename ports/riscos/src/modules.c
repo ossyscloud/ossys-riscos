@@ -123,6 +123,7 @@ static uint8_t *unsqueeze(const uint8_t *d, uint32_t len, uint32_t *out_len) {
   const uint8_t *tab = end - tsize, *code = tab - esize;
   uint32_t *shorts = calloc(nshort + nlong + 1, 4), *longs = shorts + nshort;
   uint8_t *m = malloc(dsize + 1);
+  if (m) m[dsize] = 0;   /* (a terminator past the end, for describe's names) */
   const uint8_t *rest = shorts && m ? sqz_table(tab, end, shorts, nshort, 1) : 0;
   int ok = rest && sqz_table(rest, end, longs, nlong, 0);
   uint8_t *at = m + dsize;
@@ -149,8 +150,10 @@ static uint8_t *read_host(const char *path, uint32_t *len) {
   int fd = sh_open(path, O_RDONLY, 0); if (fd < 0) return 0;
   struct stat st; if (fstat(fd, &st)) { close(fd); return 0; }
   uint8_t *d = malloc((size_t)st.st_size + 1);
+  if (!d) { close(fd); return 0; }
   ssize_t n = read(fd, d, (size_t)st.st_size); close(fd);
   if (n != st.st_size) { free(d); return 0; }
+  d[n] = 0;   /* (a terminator past the end: describe reads names that a module may leave unterminated) */
   *len = (uint32_t)n;
   uint32_t ulen; uint8_t *u = unsqueeze(d, *len, &ulen);
   if (u) { free(d); *len = ulen; return u; }
