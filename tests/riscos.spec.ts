@@ -262,6 +262,9 @@ test("the ROM's !Help, a Toolbox application, in OSSys windows", async ({ page }
   // (The Toolbox's own event for each choice, which it sends itself as a message.)
   await term.locator(".title").click();
   expect(await typeCommand(page, text, "grep -c 'Wimp_Poll.* -> User_Message action &44EC0' /tmp/r4c-help.log")).toMatch(/^[3-9]\n/);
+  // (Nothing was moved: the desktop's report of where it made the Info box, a frame late, is no move of the user's. Taken
+  // for one, it queued an Open_Window_Request that opened the box again after Escape had closed it, out of the menu.)
+  expect(await typeCommand(page, text, "grep -c 'the desktop moved' /tmp/r4c-help.log")).toMatch(/^0\n/);
 });
 
 // The ROM's !Edit in OSSys's own windows. Its icon on the icon bar, a click opens a text

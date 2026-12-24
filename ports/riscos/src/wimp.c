@@ -62,6 +62,21 @@ typedef struct { uint32_t reason; uint8_t block[256]; } Event;
 static Event queue[64]; static int nqueue;
 static int quit_sent;
 
+/* A window closed (by the task, or by the Wimp with the menu tree it was opened in) has nothing left waiting that asks
+ * it to open: on RISC OS an Open_Window_Request is only ever for a window that is open. One left in the queue by the
+ * desktop's move or raise would otherwise open it again after it closed: a menu's dialogue box then came back as a
+ * window of its own, which Escape and a click elsewhere no longer close. */
+static void drop_open_requests(int i) {
+  uint32_t h = wins[i].handle;
+  for (int k = 0; k < nqueue;) {
+    if (queue[k].reason == 2 && (uint32_t)rdw(queue[k].block, 0) == h) {
+      memmove(queue + k, queue + k + 1, sizeof queue[0] * (size_t)(nqueue - k - 1)); nqueue--;
+      wlog("  (Open_Window_Request for &%X dropped: closed)", h);
+    } else k++;
+  }
+  wins[i].held = 0;
+}
+
 /* ------------------------------------------------------------------------------------------------ the log */
 
 void wlog(const char *fmt, ...) {
@@ -516,6 +531,7 @@ static void close_win(int i) {
   if (rwin == i) rwin = -1;
   if (caret_win == i) caret_win = -1;
   if (menu_win == i) menu_win = -1;
+  drop_open_requests(i);
   if (!was) return;
   int kids[MAXWIN], n = 0;
   for (int k = 0; k < nstack; k++) { int j = stack[k]; if (j != i && wins[j].used && wins[j].nest_in == i + 1) { kids[n++] = j; wins[j].nest_order = k; } }
@@ -657,6 +673,7 @@ void wimp_close_menus_window_only(void) {
   if (menu_win < 0) return;
   int mw = menu_win; Win *w = &wins[mw];
   menu_win = -1;
+  drop_open_requests(mw);
   if (w->open) { Box o = wimp_outline(mw); w->open = 0; w->ninval = 0; stack_remove(mw); if (be->closed) be->closed(mw); if (be->shared_screen) wimp_expose(o); }
 }
 

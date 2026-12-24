@@ -456,6 +456,9 @@ static void be_opened(int i, int first) {
       ossys_desktop_window_set_furniture(o->h, fu, &done);
     }
     o->vis = v; o->sx = sx; o->sy = sy;
+    /* (The desktop reports where it made the window a frame later, and that may come after the task has moved it on, a
+       menu's dialogue box to the menu's place: it is the echo of this place, not the user's move.) */
+    asked_at(o, desk_x(v), desk_y(v));
     wlog("  (OSSys window %u for &%X: %dx%d at %d,%d%s%s)", o->id, w->handle, sw, sh, desk_x(v), desk_y(v), o->popup ? ", a popup" : "", w->as_menu ? ", a dialogue box" : "");
     if (w->as_menu) ossys_desktop_window_focus(o->h);
   } else {
