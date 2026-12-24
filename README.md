@@ -74,6 +74,12 @@ spelling, and hides its `snapshots` and `Recovery` (ADR 0108). The manifest
 runs nothing it prints, and a RISC OS program's windows carry "RISC OS" in
 their title bars. A claim of file types from it takes plain types only.
 
+The rest of `/home` is RISC OS's to read and write (the manifest names `/home`
+read-write, and the owner kept it so on 24 Dec 2026): the confinement runs
+RISC OS programs apart from the rest of the system (their own processes and
+terminals, nothing of OSSys's tree but what the manifest names), not away from
+the user's files.
+
 ## How it is built
 
 `pnpm ports`, in the base, runs its one recipe, `ports/riscos/build.sh`
