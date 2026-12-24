@@ -87,3 +87,13 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Programs' licences, by recipe
+
+The licence of what each recipe here builds, as the image carries it (the
+program's own; several where a recipe builds several, or links in
+another's). The base's licences recipe reads this list into
+/usr/share/doc/SOURCES.json and the Source code page; a recipe missing from
+it stops that recipe.
+
+    riscos            BSD-3-Clause (OSSys's own); RISC OS 5's modules, fonts and sprites Apache-2.0, with their components' own notices; SharedUnixLibrary its own BSD-style licence
