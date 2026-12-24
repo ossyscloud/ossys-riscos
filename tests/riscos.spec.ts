@@ -251,6 +251,8 @@ test("the ROM's !Help, a Toolbox application, in OSSys windows", async ({ page }
   await page.locator('.menu .entry[data-text="Info"]').click();
   const info = page.locator('.window[data-kind="canvas"]').filter({ has: page.locator(".title", { hasText: "About this program" }) });
   await expect(info).toHaveCount(1, { timeout: 30_000 });
+  // (Escape goes to the window with the caret: pressed before the new window has it, it went elsewhere.)
+  await expect(info.getByRole("textbox")).toBeFocused({ timeout: 10_000 });
   await page.keyboard.press("Escape");
   await expect(info).toHaveCount(0, { timeout: 20_000 });
   await icon.click({ button: "right" });
